@@ -2,6 +2,9 @@
 
 Сценарии: вход и исполнение, цели, стоп у брокера и его срабатывание, потерянные ответы на заявку и
 стоп-заявку, рестарт с досверкой, снятие входа. Ожидания — как у ``LiveBroker`` на Т-Инвест до переноса.
+
+Отчёт брокера проводится через ``settle``: стрим и шаг обслуживания. У Т-Инвест сделки приходят в отчёте
+стрима, у Финама (add-finam-orders) — досверкой заявки на шаге обслуживания; итог один.
 """
 
 from __future__ import annotations
@@ -58,10 +61,16 @@ class Contour:
     def service(self, seconds: float = 0) -> None:
         self.broker.service(self.clock.advance(seconds))
 
+    def settle(self, report) -> bool:
+        """Отчёт стрима и шаг обслуживания; ``True`` — строка журнала нашлась по отчёту."""
+        found = self.broker.ingest(report)
+        self.service()
+        return found
+
     def filled(self, lots: int = 2) -> str:
         action, _ = self.open(lots)
         key = order_key(action.command_id)
-        self.broker.ingest(self.venue.fill(key, lots, "2.846"))
+        self.settle(self.venue.fill(key, lots, "2.846"))
         self.drain()
         return key
 
@@ -71,7 +80,7 @@ def test_entry_fill_becomes_execution_with_broker_prefix(venue, tmp_path):
     action, answer = c.open()
     assert answer.status is ExecutionStatus.ACK and answer.reason == "accepted"
     assert [(call[3], call[4], call[5]) for call in venue.posts("limit")] == [("BUY", 2, D("2.845"))]
-    c.broker.ingest(venue.fill(order_key(action.command_id), 2, "2.846"))
+    c.settle(venue.fill(order_key(action.command_id), 2, "2.846"))
     events = c.drain()
     assert [(e.status, e.filled_quantity, e.price) for e in events] == [(ExecutionStatus.FILL, 2, D("2.846"))]
     assert events[0].execution_id.startswith(f"{venue.fills_prefix}:")
@@ -94,7 +103,7 @@ def test_target_fill_is_target_execution(venue, tmp_path):
     c.filled()
     c.service()
     target = next(call[2] for call in venue.posts("limit") if call[3] == "SELL")
-    c.broker.ingest(venue.fill(target, 1, "2.912"))
+    c.settle(venue.fill(target, 1, "2.912"))
     events = c.drain()
     assert [(e.reason, e.filled_quantity, e.price) for e in events] == [("tp:tp-1", 1, D("2.912"))]
     c.service()
@@ -106,7 +115,7 @@ def test_broker_stop_trigger_closes_trade(venue, tmp_path):
     c.filled()
     c.service()
     stop_id, report = venue.trigger("2.810")
-    assert c.broker.ingest(report) is False             # нашего ключа у порождённой заявки нет
+    assert c.settle(report) is False                    # строки журнала у порождённой заявки нет
     c.service(1)
     events = c.drain()
     assert [(e.reason, e.filled_quantity, e.price) for e in events] == [("protective", 2, D("2.810"))]

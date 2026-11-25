@@ -259,7 +259,7 @@ def render_broker_account(event) -> str:
             lines.append(f"Отказов брокера подряд: {detail.get('count', 0)}")
             lines.extend(escape(f"  {reason}") for reason in detail.get("reasons") or ())
             lines.append("Новые входы и доборы запрещены. Выходы и стопы работают.")
-            resource = "account" if event.get("contour") == "account" else "sandbox"
+            resource = event.get("contour") or "sandbox"     # путь ресурса API = номер контура на брокере
             lines.append(f"Снять: разобраться с причиной и отправить POST /api/v1/{resource}/guards/reset.")
     elif kind == "guard_cleared":
         guard = event.get("guard")

@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.14.0
+  version: 2.15.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -45,6 +45,12 @@ info:
       втором брокере: тот же ресурс, что `/api/v1/account`, пока только на
       чтение; `broker` (`tinvest` / `finam`) у контуров вида «счёт»,
       `account_link: maintenance` — брокер в плановом окне обслуживания.
+    * `/api/v1/finam` (2.15.0, add-finam-orders) — «Счёт Финам» торгует при
+      `[contours.finam] orders = true`: команды состава, `guards/reset`, стоп у
+      брокера в позициях; сравнения до Ф4 нет. Поле `orders` у `account` и
+      `finam` — включены ли заявки настройкой. Привязка, активная в одном
+      живом контуре (`account` или `finam`), не принимается в другой —
+      `422 BINDINGS_REJECTED` «Привязка уже торгует в контуре …».
     Общие части (целевое и текущее состояние, процесс, участник
     состава, ошибки) — общие схемы. Будущий контур «Счёт» встанет рядом на
     них же.
@@ -104,7 +110,7 @@ tags:
   - name: Счёт
     description: Контур на брокерском счёте робота (2.11.0, add-account-contour); с 2.12.0 (enable-live-trading) — заявки по привязкам из состава песочницы, если [contours.account] orders = true.
   - name: Счёт Финам
-    description: Контур на счёте робота у брокера Финам (2.14.0, add-finam-contour) — тот же ресурс, что «Счёт»; пока только читает счёт и сверяет его, команды состава отвечают 409 ACCOUNT_READ_ONLY.
+    description: Контур на счёте робота у брокера Финам (2.14.0, add-finam-contour; 2.15.0, add-finam-orders) — тот же ресурс, что «Счёт»; при `[contours.finam] orders = false` только читает счёт и команды состава отвечают 409 ACCOUNT_READ_ONLY, при `orders = true` торгует привязками.
   - name: Свечи
     description: Свечи рядов рыночной базы ядра для графиков UI — только чтение.
   - name: Индикаторы
@@ -1551,7 +1557,8 @@ paths:
       tags: [Счёт Финам]
       summary: Запустить или остановить «Счёт Финам»
       description: |
-        **Запустить** `{"mode": "on"}`; с `bindings` — `409 ACCOUNT_READ_ONLY`: контур пока только читает счёт.
+        **Запустить** `{"mode": "on"}`; с `bindings` — состав, как у «Счёта» (при `orders = false` —
+        `409 ACCOUNT_READ_ONLY`; привязка не из песочницы или активная в «Счёте» — `422 BINDINGS_REJECTED`).
 
         **Остановить** `{"mode": "no_entries"}` или `{"mode": "close_all", "confirm": true}`.
         Без `confirm` у `close_all` — `409 CONFIRM_REQUIRED`. Оба режима
@@ -1622,7 +1629,8 @@ paths:
       summary: Добавить привязки из состава песочницы
       description: |
         Принимаются только привязки, которые сейчас в составе песочницы
-        (путь эмуляция → песочница → счёт); иначе `422 BINDINGS_REJECTED`.
+        (путь эмуляция → песочница → счёт) и не активны в «Счёте» (одна
+        привязка — один живой контур); иначе `422 BINDINGS_REJECTED`.
         Подтверждение не нужно. При `[contours.finam] orders = false` —
         `409 ACCOUNT_READ_ONLY`.
       operationId: addFinamBindings
@@ -1701,6 +1709,34 @@ paths:
         '412': {$ref: '#/components/responses/RevisionChanged'}
         '422': {$ref: '#/components/responses/BindingsRejected'}
 
+  /api/v1/finam/guards/reset:
+    post:
+      tags: [Счёт Финам]
+      summary: Снять предохранитель «отказы брокера подряд»
+      description: Как у «Счёта» (2.15.0, add-finam-orders); «дневной убыток» командой не снимается — `409 GUARD_NOT_RESETTABLE`.
+      operationId: resetFinamGuards
+      security:
+        - ControlToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/GuardsResetRequest'}
+      responses:
+        '202':
+          description: Поколение сброса записано.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Account'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '409':
+          description: '`GUARD_NOT_RESETTABLE`, `NOT_RUNNING`.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+
   /api/v1/finam/reconcile:
     get:
       tags: [Счёт Финам]
@@ -1735,7 +1771,7 @@ paths:
   /api/v1/finam/positions:
     get:
       tags: [Счёт Финам]
-      summary: Открытые позиции журнала «Счёта Финам» (пока пусто)
+      summary: Открытые позиции журнала «Счёта Финам» со стопом у брокера
       operationId: getFinamPositions
       security:
         - ControlToken: []
@@ -4057,6 +4093,7 @@ components:
           type: array
           items: {$ref: '#/components/schemas/BindingMember'}
         broker: {type: string, nullable: true, enum: [tinvest, finam, null], description: 'Брокер контура (2.14.0): `tinvest` — Т-Инвест, `finam` — Финам.'}
+        orders: {type: boolean, description: 'Заявки включены настройкой `[contours.<номер>] orders` (2.15.0): виден и у остановленного контура.'}
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
     AccountCurrent:
@@ -4160,6 +4197,7 @@ components:
           type: array
           items: {$ref: '#/components/schemas/BindingMember'}
         broker: {type: string, nullable: true, enum: [tinvest, finam, null], description: 'Брокер контура (2.14.0): `tinvest` — Т-Инвест, `finam` — Финам.'}
+        orders: {type: boolean, description: 'Заявки включены настройкой `[contours.finam] orders` (2.15.0): виден и у остановленного контура.'}
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
     FinamCurrent:

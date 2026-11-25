@@ -1,7 +1,7 @@
-"""Сессия Финама контура на брокере (add-finam-contour, решения 3 и 5).
+"""Сессия Финама контура на брокере (add-finam-contour, решения 3 и 5; add-finam-orders).
 
-``FinamSession`` — ``BrokerSession`` только на чтение: правило счёта, факты допуска, снимок. Торговой
-связки у неё нет (Ф3): контур с ``orders = true`` на ней не собирается. ``adapter`` собирает фабрику сессий
+``FinamSession`` — ``TradingSession``: правило счёта, факты допуска, снимок, капитал, имена и торговая связка
+``FinamPort``. Контур с ``orders = false`` пользуется только чтением. ``adapter`` собирает фабрику сессий
 для точки сборки ``run.py``; каталог карточек ядра она получает оттуда же.
 """
 
@@ -9,12 +9,18 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
+from datetime import timedelta
+from decimal import Decimal
 
-from src.broker_contour.finam.account import account_rule, read_account
+from src.broker_contour.finam.account import account_rule, capital, read_account
 from src.broker_contour.finam.admission import read_facts
+from src.broker_contour.finam.fees import FILLS_PREFIX, FinamFees
+from src.broker_contour.finam.port import FinamPort
 from src.broker_contour.finam.symbols import FinamSymbols
 from src.broker_contour.finam.transport import FinamTransport
-from src.broker_contour.port import AccountSnapshot, BrokerCallError, RobotAccount
+from src.broker_contour.port import AccountSnapshot, BrokerCallError, RobotAccount, TradingLink
+
+MARGIN_EVERY = timedelta(minutes=30)     # ГО Финама плавает (разведка Ф0): бюджет перечитывает его часто
 
 
 class FinamSession:
@@ -33,6 +39,25 @@ class FinamSession:
 
     def fee_probes(self, path):
         return None                         # разведка комиссий на чужих сделках — только у Т-Инвест
+
+    # --- торговля (add-finam-orders) ---------------------------------------
+    def capital(self, account: RobotAccount) -> Decimal:
+        return capital(self.transport, account)
+
+    def short_name(self, uid: str, names: dict) -> str:
+        if uid in names:
+            return names[uid]
+        card = self.symbols.card_by_uid(uid)
+        if card is None:
+            return uid
+        names[uid] = card.short_name
+        return card.short_name
+
+    def trading(self, account: RobotAccount, book) -> TradingLink:
+        """Порты Финама; лоты и шаг — из карточек ядра, поэтому книга цен контура адаптеру не нужна."""
+        port = FinamPort(self.transport, self.symbols, account.account_id)
+        return TradingLink(api=port, margin_limits=port, fills_prefix=FILLS_PREFIX, margin_every=MARGIN_EVERY,
+                           fee_source=lambda connection: FinamFees(port, connection))
 
 
 def adapter(*, secret: str | None, account_id: str | None, catalog_factory: Callable, orders: bool = False,

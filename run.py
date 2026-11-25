@@ -377,19 +377,21 @@ def _broker_trading_factory(kind: str, directory: Path, data_dir: Path, launch: 
 def _contour_commission_pct(kind: str):
     """Своя комиссия контура, % стоимости контракта за сторону (add-commission-pct); None — общий процент."""
     from src.config import (CONTOUR_ACCOUNT_COMMISSION_PCT, CONTOUR_EMULATION_COMMISSION_PCT,
-                            CONTOUR_SANDBOX_COMMISSION_PCT)
+                            CONTOUR_SANDBOX_COMMISSION_PCT, contour_setting)
 
-    return {MODE_EMULATION: CONTOUR_EMULATION_COMMISSION_PCT, "sandbox": CONTOUR_SANDBOX_COMMISSION_PCT,
-            "account": CONTOUR_ACCOUNT_COMMISSION_PCT}.get(kind)
+    known = {MODE_EMULATION: CONTOUR_EMULATION_COMMISSION_PCT, "sandbox": CONTOUR_SANDBOX_COMMISSION_PCT,
+             "account": CONTOUR_ACCOUNT_COMMISSION_PCT}
+    return known[kind] if kind in known else contour_setting(kind, "commission_pct")
 
 
 def _contour_portfolio_pct(kind: str):
     """Свой риск портфеля контура (add-contour-risk-limit); None — общий [trading.risk_limits] portfolio_pct."""
     from src.config import (CONTOUR_ACCOUNT_PORTFOLIO_PCT, CONTOUR_EMULATION_PORTFOLIO_PCT,
-                            CONTOUR_SANDBOX_PORTFOLIO_PCT)
+                            CONTOUR_SANDBOX_PORTFOLIO_PCT, contour_setting)
 
-    return {MODE_EMULATION: CONTOUR_EMULATION_PORTFOLIO_PCT, "sandbox": CONTOUR_SANDBOX_PORTFOLIO_PCT,
-            "account": CONTOUR_ACCOUNT_PORTFOLIO_PCT}.get(kind)
+    known = {MODE_EMULATION: CONTOUR_EMULATION_PORTFOLIO_PCT, "sandbox": CONTOUR_SANDBOX_PORTFOLIO_PCT,
+             "account": CONTOUR_ACCOUNT_PORTFOLIO_PCT}
+    return known[kind] if kind in known else contour_setting(kind, "portfolio_pct")   # другие контуры на брокере
 
 
 def _run_history_contour(name: str) -> int:
@@ -495,7 +497,11 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
         pulse.stop()
         return 2
     server.sandbox = _sandbox_control(sandbox, core_state, resolve_binding=_binding_resolver(core))
-    server.live = {base: _account_control(spec, supervisor, core_state, resolve_binding=_binding_resolver(core))
+    import threading
+
+    composition_lock = threading.Lock()     # состав живых контуров: одна привязка — один контур (add-finam-orders)
+    server.live = {base: _account_control(spec, supervisor, core_state, resolve_binding=_binding_resolver(core),
+                                          live=[other for other, _ in live.values()], lock=composition_lock)
                    for base, (spec, supervisor) in live.items()}
     server.trading = _contour_trading(state_dir, sandbox, {base: supervisor for base, (_, supervisor) in live.items()})
     server.comparison = _contour_comparison(server.trading, core_state)
@@ -562,9 +568,10 @@ def _live_supervisors(supervisors: dict) -> dict:
             for spec in LIVE_CONTOURS if spec.kind == ACCOUNT}
 
 
-def _account_control(spec, supervisor, core_state, resolve_binding=None):
-    """Ресурс контура вида «счёт» (add-account-contour, add-finam-contour): состав — только из состава песочницы,
-    заявки — по ``[contours.<номер>] orders`` (enable-live-trading); свои части — по описанию и адаптеру."""
+def _account_control(spec, supervisor, core_state, resolve_binding=None, *, live=(), lock=None):
+    """Ресурс контура вида «счёт» (add-account-contour, add-finam-contour): состав — только из состава песочницы
+    и не из состава другого живого контура ``live`` (add-finam-orders), заявки — по ``[contours.<номер>] orders``
+    (enable-live-trading); свои части — по описанию и адаптеру; ``lock`` — общий замок состава живых контуров."""
     from src.bot import control_views as views
     from src.bot.account_control import AccountControl
     from src.broker_contour import SANDBOX
@@ -573,6 +580,10 @@ def _account_control(spec, supervisor, core_state, resolve_binding=None):
     def emulation_members():
         desired = core_state.desired(MODE_EMULATION)
         return () if desired is None else desired.members
+
+    def other_live() -> dict[str, tuple[str, str]]:
+        return {key: (other.contour_id, other.name) for other in live if other.contour_id != spec.contour_id
+                for key in _active_members(core_state, other.contour_id)}
 
     extras = None
     if spec.adapter == "tinvest-account":
@@ -586,7 +597,8 @@ def _account_control(spec, supervisor, core_state, resolve_binding=None):
                           sandbox_members=lambda: _active_members(core_state, SANDBOX),
                           base=views.live_base(spec.contour_id), title=spec.name,
                           provider=spec.provider, section=spec.contour_id, reconcile_extras=extras,
-                          comparison=spec.trading, guards=spec.trading)
+                          comparison=spec.comparison, guards=spec.trading, other_live=other_live,
+                          composition_lock=lock)
 
 
 def _account_comparison(trading: dict, core_state):

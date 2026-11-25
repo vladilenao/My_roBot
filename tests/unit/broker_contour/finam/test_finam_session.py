@@ -43,9 +43,10 @@ def opened():
 
 # --- правило счёта ------------------------------------------------------------
 
-def test_session_is_read_only_broker_session(opened):
+def test_session_is_trading_session(opened):
+    """С Ф3 сессия Финама торговая (add-finam-orders); при orders = false контур пользуется только чтением."""
     session = opened(FakeFinam())
-    assert isinstance(session, BrokerSession) and not isinstance(session, TradingSession)
+    assert isinstance(session, BrokerSession) and isinstance(session, TradingSession)
     assert session.fee_probes("broker.sqlite3") is None
 
 

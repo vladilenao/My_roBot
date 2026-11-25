@@ -81,13 +81,21 @@ max_daily_loss_pct = 3.0  # Предел убытка торгового дня,
 max_rejects_in_row = 3  # Отказов брокера подряд до запрета входов; снимается POST /api/v1/account/guards/reset (1–20).
 # portfolio_pct = 2.0  # Свой риск портфеля «Счёта», % капитала (0–100); без ключа — [trading.risk_limits] portfolio_pct.
 
-# «Счёт Финам» — второй реальный брокер (add-finam-contour). Пока только читает счёт: orders = true отклоняется.
+# «Счёт Финам» — второй реальный брокер (add-finam-contour, add-finam-orders). Свечи и анализ — у ядра на Т-Инвест.
 # Секрет и номер счёта — FINAM_SECRET_TOKEN и FINAM_ACCOUNT_ID в .env; ключи и диапазоны — как у [contours.account].
 [contours.finam]
 telegram_bot_env = "TELEGRAM_FINAM_BOT_TOKEN"  # Имя переменной .env с токеном бота контура «Счёт Финам».
 telegram_channel_env = "TELEGRAM_FINAM_CHANNEL_ID"  # Имя переменной .env с id канала «Счёт Финам».
 reconcile_every_min = 1  # Как часто сверять счёт Финама с журналом контура, минут (1–60).
-orders = false  # Только false: заявки на Финаме появятся в следующей версии.
+orders = false  # true — торговать привязками заявками на НАСТОЯЩЕМ счёте Финама; false — только читать. Токен — с правом заявок.
+exit_offset_steps = 5  # Запас лимита выхода в шагах цены, 0–100.
+exit_requote_secs = 15  # Сколько ждать исполнения лимита выхода до перевыставления, секунд (5–300).
+exit_requote_attempts = 3  # Перевыставлений до аварийного выхода по рынку (1–10).
+stop_place_secs = 30  # За сколько секунд стоп-заявка должна стать активной, иначе выход и тревога (5–300).
+max_daily_loss_pct = 3.0  # Предел убытка торгового дня, % капитала на начало дня (0–50); 0 — выключен.
+max_rejects_in_row = 3  # Отказов брокера подряд до запрета входов; снимается POST /api/v1/finam/guards/reset (1–20).
+# portfolio_pct = 2.0  # Свой риск портфеля «Счёта Финам», % капитала (0–100); без ключа — [trading.risk_limits] portfolio_pct.
+# commission_pct = 0.05  # Оценка комиссии до клиринга, % стоимости за сторону; после клиринга — Trades.commission Финама.
 
 [instruments]
 fallback_type = "future"

@@ -255,7 +255,6 @@ def test_finam_section_values(tmp_path):
 
 
 @pytest.mark.parametrize("text, match", [
-    ("orders = true", r"\[contours.finam\] orders = true: адаптер этого контура пока не умеет заявок"),
     ('account_id = "1234567"', "незнакомые ключи"),
     ('bindings = ["future-ng-macd"]', r"\[contours.finam\] bindings не задаётся"),
     ("reconcile_every_min = 0", r"\[contours.finam\] reconcile_every_min.*от 1 до 60"),
@@ -265,6 +264,26 @@ def test_finam_section_values(tmp_path):
 def test_finam_section_rejected(tmp_path, text, match):
     with pytest.raises(ConfigError, match=match):
         _load(tmp_path, f"[contours.finam]\n{text}\n")
+
+
+def test_finam_orders_allowed(tmp_path):
+    """С Ф3 адаптер Финама умеет заявки (add-finam-orders): orders = true принимается."""
+    config = _load(tmp_path, "[contours.finam]\norders = true\ncommission_pct = 0.05\n")
+    assert config["contours_finam_orders"] is True and config["contours_finam_commission_pct"] == 0.05
+
+
+def test_orders_refused_for_description_without_trading(tmp_path, monkeypatch):
+    """Описание без заявок (каким был finam до Ф3): orders = true — ConfigError."""
+    from dataclasses import replace
+
+    from src import config_loader
+    from src.broker_contour.contours import FINAM_CONTOUR
+
+    monkeypatch.setattr(config_loader, "LIVE_CONTOURS", tuple(
+        replace(contour, trading=False) if contour is FINAM_CONTOUR else contour
+        for contour in config_loader.LIVE_CONTOURS))
+    with pytest.raises(ConfigError, match=r"\[contours.finam\] orders = true: адаптер этого контура пока не умеет"):
+        _load(tmp_path, "[contours.finam]\norders = true\n")
 
 
 def test_broker_sections_keep_previous_defaults():

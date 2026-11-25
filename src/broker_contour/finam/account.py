@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from src.broker_contour.finam.orders import FINAL_STATUSES, STOP_TYPES
 from src.broker_contour.finam.symbols import FinamSymbols, SymbolMismatch
 from src.broker_contour.finam.values import decimal_of, money_of
 from src.broker_contour.port import AccountRuleError, AccountSnapshot, BrokerCallError, RobotAccount, mask_account
@@ -23,15 +24,6 @@ log = get_logger(__name__)
 RUB = "RUB"
 UNKNOWN_NAME = "инструмент не указан"
 INCONSISTENT = "INCONSISTENT"       # как у Т-Инвест: снимок противоречив, сверка его не принимает
-S = orders_pb2.OrderStatus
-T = orders_pb2.OrderType
-FINAL_STATUSES = frozenset({
-    S.ORDER_STATUS_UNSPECIFIED, S.ORDER_STATUS_FILLED, S.ORDER_STATUS_CANCELED, S.ORDER_STATUS_REJECTED,
-    S.ORDER_STATUS_EXPIRED, S.ORDER_STATUS_FAILED, S.ORDER_STATUS_DENIED_BY_BROKER,
-    S.ORDER_STATUS_REJECTED_BY_EXCHANGE, S.ORDER_STATUS_EXECUTED, S.ORDER_STATUS_DISABLED,
-    S.ORDER_STATUS_REPLACED, S.ORDER_STATUS_DONE_FOR_DAY, S.ORDER_STATUS_SL_EXECUTED, S.ORDER_STATUS_TP_EXECUTED,
-})
-STOP_TYPES = frozenset({T.ORDER_TYPE_STOP, T.ORDER_TYPE_STOP_LIMIT})
 READ_ONLY, FULL_ACCESS = "read_only", "full_access"
 
 
@@ -98,3 +90,20 @@ def read_account(transport, symbols: FinamSymbols, account: RobotAccount, names:
                   if state.order.type not in STOP_TYPES)
     stops = tuple(_name(symbols, state.order.symbol, names)[1] for state in active if state.order.type in STOP_TYPES)
     return AccountSnapshot(rub, liquid, tuple(holdings), plain, stops, names)
+
+
+def capital(transport, account: RobotAccount) -> Decimal:
+    """Капитал контура — рубли счёта, как в снимке: все строки ``cash`` в RUB (результат сделки — второй строкой)."""
+    response = transport.call("accounts.GetAccount", accounts_pb2.GetAccountRequest(account_id=account.account_id))
+    return sum((money_of(item) for item in response.cash if item.currency_code == RUB), Decimal(0))
+
+
+def available_cash(transport, account_id: str) -> Decimal | None:
+    """Свободные деньги под новые заявки: ``available_cash`` единого счёта или срочного; нет портфеля — ``None``."""
+    response = transport.call("accounts.GetAccount", accounts_pb2.GetAccountRequest(account_id=account_id))
+    for name in ("portfolio_mc", "portfolio_forts"):
+        if response.HasField(name):
+            portfolio = getattr(response, name)
+            if portfolio.HasField("available_cash"):
+                return decimal_of(portfolio.available_cash)
+    return None

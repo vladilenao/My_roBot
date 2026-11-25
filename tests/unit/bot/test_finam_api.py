@@ -49,7 +49,7 @@ def servers(tmp_path):
 def test_finam_resource_reads_and_start(servers):
     srv, _, supervisor = servers
     status, payload, _ = _call(srv, "GET", "/api/v1/finam", CONTROL_KEY)
-    assert status == 200 and payload["broker"] == "finam"
+    assert status == 200 and payload["broker"] == "finam" and payload["orders"] is False   # 2.15.0
     _check(payload, {"$ref": "#/components/schemas/Finam"})
     assert [action["name"] for action in payload["_actions"]] == ["start"]
     assert payload["_actions"][0]["title"] == "Запустить «Счёт Финам»"
