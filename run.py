@@ -497,11 +497,7 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
         pulse.stop()
         return 2
     server.sandbox = _sandbox_control(sandbox, core_state, resolve_binding=_binding_resolver(core))
-    import threading
-
-    composition_lock = threading.Lock()     # состав живых контуров: одна привязка — один контур (add-finam-orders)
-    server.live = {base: _account_control(spec, supervisor, core_state, resolve_binding=_binding_resolver(core),
-                                          live=[other for other, _ in live.values()], lock=composition_lock)
+    server.live = {base: _account_control(spec, supervisor, core_state, resolve_binding=_binding_resolver(core))
                    for base, (spec, supervisor) in live.items()}
     server.trading = _contour_trading(state_dir, sandbox, {base: supervisor for base, (_, supervisor) in live.items()})
     server.comparison = _contour_comparison(server.trading, core_state)
@@ -568,10 +564,9 @@ def _live_supervisors(supervisors: dict) -> dict:
             for spec in LIVE_CONTOURS if spec.kind == ACCOUNT}
 
 
-def _account_control(spec, supervisor, core_state, resolve_binding=None, *, live=(), lock=None):
-    """Ресурс контура вида «счёт» (add-account-contour, add-finam-contour): состав — только из состава песочницы
-    и не из состава другого живого контура ``live`` (add-finam-orders), заявки — по ``[contours.<номер>] orders``
-    (enable-live-trading); свои части — по описанию и адаптеру; ``lock`` — общий замок состава живых контуров."""
+def _account_control(spec, supervisor, core_state, resolve_binding=None):
+    """Ресурс контура вида «счёт» (add-account-contour, add-finam-contour): состав — только из состава песочницы,
+    заявки — по ``[contours.<номер>] orders`` (enable-live-trading); свои части — по описанию и адаптеру."""
     from src.bot import control_views as views
     from src.bot.account_control import AccountControl
     from src.broker_contour import SANDBOX
@@ -580,10 +575,6 @@ def _account_control(spec, supervisor, core_state, resolve_binding=None, *, live
     def emulation_members():
         desired = core_state.desired(MODE_EMULATION)
         return () if desired is None else desired.members
-
-    def other_live() -> dict[str, tuple[str, str]]:
-        return {key: (other.contour_id, other.name) for other in live if other.contour_id != spec.contour_id
-                for key in _active_members(core_state, other.contour_id)}
 
     extras = None
     if spec.adapter == "tinvest-account":
@@ -597,8 +588,7 @@ def _account_control(spec, supervisor, core_state, resolve_binding=None, *, live
                           sandbox_members=lambda: _active_members(core_state, SANDBOX),
                           base=views.live_base(spec.contour_id), title=spec.name,
                           provider=spec.provider, section=spec.contour_id, reconcile_extras=extras,
-                          comparison=spec.comparison, guards=spec.trading, other_live=other_live,
-                          composition_lock=lock)
+                          comparison=spec.comparison, guards=spec.trading)
 
 
 def _account_comparison(trading: dict, core_state):

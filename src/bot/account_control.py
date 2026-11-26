@@ -11,7 +11,6 @@
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
@@ -22,7 +21,6 @@ from src.bot.launch_control import BadCommand
 from src.bot.sandbox_control import MODES, SandboxControl, _ids
 
 NOT_IN_SANDBOX = "Привязки нет в составе песочницы: путь эмуляция → песочница → счёт."
-IN_OTHER_LIVE = "Привязка уже торгует в контуре «{title}»: одна привязка — один живой контур."
 
 
 def _confirm(body: dict) -> bool:
@@ -68,16 +66,10 @@ class AccountControl(SandboxControl):
     def __init__(self, *, orders_enabled: bool = False, sandbox_members: Callable[[], set[str]] = lambda: set(),
                  base: str | None = None, title: str | None = None, provider: str | None = None,
                  section: str | None = None, reconcile_extras: Callable[[Path], dict] | None = None,
-                 comparison: bool = True, guards: bool = True,
-                 other_live: Callable[[], dict[str, tuple[str, str]]] = lambda: {},
-                 composition_lock: threading.Lock | None = None, **kwargs) -> None:
+                 comparison: bool = True, guards: bool = True, **kwargs) -> None:
         super().__init__(**kwargs)
         self.orders_enabled = orders_enabled
         self._sandbox_members = sandbox_members
-        # Привязка → (номер, название) другого живого контура, где она активна (add-finam-orders, решение 8); замок —
-        # общий у ресурсов живых контуров: проверка и запись состава под ним, двух владельцев у привязки не бывает.
-        self._other_live = other_live
-        self._composition_lock = composition_lock or threading.Lock()
         if base is not None:
             self.BASE = base
         if title is not None:
@@ -121,10 +113,6 @@ class AccountControl(SandboxControl):
 
     def bindings(self) -> dict:
         payload = super().bindings()
-        elsewhere = self._other_live()          # где ещё торгует привязка: другой живой контур (add-finam-orders)
-        for card in payload["available"]:
-            if card["id"] in elsewhere and elsewhere[card["id"]][0] not in card["trades_in"]:
-                card["trades_in"] = [*card["trades_in"], elsewhere[card["id"]][0]]
         payload["_links"] = views.links(self=self.BASE + "/bindings", account=self.BASE)
         payload["_actions"] = (views.account_action_list(("add-bindings",), self.BASE, self.TITLE)
                                if self.orders_enabled else [])
@@ -153,33 +141,28 @@ class AccountControl(SandboxControl):
         return self._problem(HTTPStatus.CONFLICT, "CONFIRM_REQUIRED",
                              "close_all на настоящем счёте — только с \"confirm\": true.")
 
-    def _composition_refused(self, ids) -> tuple[int, dict] | None:
-        """Привязки не из состава песочницы (enable-live-trading, решение 3) или активные в другом живом
-        контуре (add-finam-orders, решение 8); неизвестные — общей проверкой."""
+    def _outside_sandbox(self, ids) -> tuple[int, dict] | None:
+        """Привязки, которых нет в составе песочницы (enable-live-trading, решение 3); неизвестные — общей проверкой.
+        Одна привязка может торговать в нескольких живых контурах: у каждого свой счёт и бюджет риска."""
         rejected = self._rejected(ids)
         if rejected is not None:
             return rejected
         ours = self._sandbox_members()
-        elsewhere = self._other_live()
-        reasons = [(item, NOT_IN_SANDBOX) for item in ids if item not in ours]
-        reasons += [(item, IN_OTHER_LIVE.format(title=elsewhere[item][1])) for item in ids
-                    if item in ours and item in elsewhere]
-        if not reasons:
+        missing = [item for item in ids if item not in ours]
+        if not missing:
             return None
-        return self._rejected((), reasons)
+        return self._rejected((), [(item, NOT_IN_SANDBOX) for item in missing])
 
     def put_account_target(self, mode: str, bindings, confirm: bool, expected: int | None) -> tuple[int, dict]:
         if mode == CLOSE_ALL and not confirm:
             return self._not_confirmed()
-        if bindings is None:
-            return self.put_target(mode, bindings, expected)
-        if not self.orders_enabled:
-            return self._read_only()
-        with self._composition_lock:
-            refused = self._start_refused() or self._composition_refused(bindings)
+        if bindings is not None:
+            if not self.orders_enabled:
+                return self._read_only()
+            refused = self._start_refused() or self._outside_sandbox(bindings)
             if refused is not None:
                 return refused
-            return self.put_target(mode, bindings, expected)
+        return self.put_target(mode, bindings, expected)
 
     def change_account_bindings(self, ids, *, remove: bool, mode: str, confirm: bool,
                                 expected: int | None) -> tuple[int, dict]:
@@ -187,10 +170,8 @@ class AccountControl(SandboxControl):
             return self._read_only()
         if remove and mode == CLOSE_ALL and not confirm:
             return self._not_confirmed()
-        if remove:
-            return self.change_bindings(ids, remove=remove, mode=mode, expected=expected)
-        with self._composition_lock:
-            refused = self._composition_refused(ids)
+        if not remove:
+            refused = self._outside_sandbox(ids)
             if refused is not None:
                 return refused
-            return self.change_bindings(ids, remove=remove, mode=mode, expected=expected)
+        return self.change_bindings(ids, remove=remove, mode=mode, expected=expected)
