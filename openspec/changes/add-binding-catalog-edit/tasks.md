@@ -33,7 +33,8 @@
 
 ПРОМ 8101 не трогать; полный робот на копиях баз не запускать. Перед началом — копия `data/core.sqlite3` тестового робота (`core.sqlite3.before-k2`).
 
-- [ ] 5.1 Робот 8102 на ветке стартует, `GET /api/v1/catalog` — прежняя ревизия, `edited = false`, `_actions` с `add-instrument`, `add-binding`; у привязок в составе песочницы `archive` — в `_disabled` с причиной.
+- [x] 5.1 Робот 8102 на ветке стартует, `GET /api/v1/catalog` — прежняя ревизия, `edited = false`, `_actions` с `add-instrument`, `add-binding`; у привязок в составе песочницы `archive` — в `_disabled` с причиной.
+  Проверено 26.11.2026 на тестовом роботе 8102 (основная копия на `feature/binding-catalog` = `f05ded9`, база ядра сохранена в `data/core.sqlite3.before-k2`): робот поднялся в 22:16:45 без ошибок справочника; `GET /api/v1/catalog` — `ETag: "1"`, `edited = false`, 88 привязок `active`, `_actions` — `add-instrument`, `add-binding`; `GET /api/v1/core` — `catalog.revision = 1`, `edited = false`. У `future-ng-macd` (в составе эмуляции, песочницы и «Счёта») `edit`, `copy` в `_actions`, `deactivate`/`archive` — в `_disabled` «Привязка в составе контура: Эмуляция, Песочница, Счёт». `current.catalog_revision = 1` у песочницы, «Счёта Финам» и эмуляции. Эмуляция поднялась только через 10 мин (таймаут прогрева 600 с): в её составе контракт NG-11.26, истёкший 26.11, — к К2 не относится.
 - [ ] 5.2 Создать черновик на SBER (`POST /api/v1/catalog/bindings`, `If-Match` — текущая ревизия): `201`, ревизия +1, запись в `…/changes`. Повтор с прежним `If-Match` — `412`. Добавить черновик в песочницу — `422 BINDINGS_REJECTED`.
 - [ ] 5.3 Прогон истории SBER с `drafts` этого черновика (короткий период, пауза 0): связки прогона содержат черновик, прогон доходит до отчёта.
 - [ ] 5.4 Активировать черновик, добавить в песочницу без перезапуска: прогрев → `trading`; `current.catalog_revision` песочницы равна ревизии справочника.
