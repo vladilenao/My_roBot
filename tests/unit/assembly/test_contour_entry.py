@@ -9,6 +9,7 @@ import pytest
 import run
 from src.assembly.process import contour_dir, write_launch
 from src.bot.run_session import StoppableRunSession
+from src.catalog.store import CatalogStore
 from src.runtime_lock import acquire_runtime_lock
 
 
@@ -16,6 +17,8 @@ from src.runtime_lock import acquire_runtime_lock
 def data_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "runtime_dir", lambda: tmp_path)
     monkeypatch.setattr(run, "setup_logging", lambda **kw: None)
+    # Справочник привязок в базе ядра (add-binding-catalog-store): его импортирует робот до запуска контура.
+    CatalogStore(tmp_path / "core.sqlite3").import_catalog(run.BINDING_CATALOG, source="robot.toml")
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
     handlers = []
     monkeypatch.setattr("signal.signal", lambda sig, handler: handlers.append(handler))

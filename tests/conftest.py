@@ -72,3 +72,10 @@ def _no_real_broker_client(request, monkeypatch):
     if request.node.get_closest_marker("real_broker_sdk") is None:
         monkeypatch.setattr(clients.Client, "__init__", _forbidden("Настоящий Client SDK брокера"))
         monkeypatch.setattr(clients.AsyncClient, "__init__", _forbidden("Настоящий AsyncClient SDK брокера"))
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process_catalog(monkeypatch):
+    """Снимок справочника процесса ``run.py`` (add-binding-catalog-store) не переходит из теста в тест:
+    вход робота или контура ставит его глобально, а тесты зовут их в одном процессе."""
+    monkeypatch.setattr("run._CATALOG", None)

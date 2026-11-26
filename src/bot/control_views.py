@@ -53,6 +53,11 @@ EMULATION_ACCOUNT = EMULATION + "/account"
 BINDING_STATES = ("warming", "trading", "draining", "closing", "rejected", "watching")
 # Свечи рыночной базы ядра для графиков UI (add-candles-api): только чтение.
 CANDLES = "/api/v1/candles"
+# Справочник инструментов и привязок (add-binding-catalog-store): только чтение до К2.
+CATALOG = "/api/v1/catalog"
+CATALOG_INSTRUMENTS = CATALOG + "/instruments"
+CATALOG_BINDINGS = CATALOG + "/bindings"
+CATALOG_CHANGES = CATALOG + "/changes"
 
 MODE_ON = "on"
 NO_ENTRIES = "no_entries"
@@ -82,6 +87,7 @@ PROBLEM_TITLES = {
     "JOURNAL_UNAVAILABLE": "Журнал контура недоступен",
     "CONFIRM_REQUIRED": "Нужно подтверждение",
     "ACCOUNT_READ_ONLY": "Счёт только на чтение",
+    "CATALOG_NOT_READY": "Справочник не готов",
 }
 _CORE_BRIEF = ("state", "error", "attempts", "next_retry_at")
 

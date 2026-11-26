@@ -442,6 +442,8 @@ class LiveCore:
         self.pulse = None
         # Старт ядра с повтором (add-history-contour): ставит run.py; состояние — в GET /api/v1/core.
         self.starter = None
+        # Сводка справочника привязок (add-binding-catalog-store): ставит run.py после импорта; в GET /api/v1/core.
+        self.catalog_info = None
 
     def start_early(self):
         """Ранний сбор данных до выбора инструментов (независимые полосы)."""
@@ -505,6 +507,7 @@ class LiveCore:
                           else value["retry_after"].isoformat().replace("+00:00", "Z")}
                 for service, value in self.request_budget.snapshot().items()},
             "lanes": self._lanes_snapshot(),
+            "catalog": getattr(self, "catalog_info", None),
         }
 
     def _lanes_snapshot(self) -> dict:

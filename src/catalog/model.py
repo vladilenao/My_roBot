@@ -136,3 +136,32 @@ class BindingCatalog:
         """Режим «Кластеров» по всем привязкам: один общий или ``mixed``."""
         modes = {binding.clusters for binding in self.bindings()}
         return modes.pop() if len(modes) == 1 else "mixed"
+
+
+# --- снимок в JSON и обратно (add-binding-catalog-store) ----------------------
+def binding_payload(binding: Assignment) -> dict:
+    """Все поля привязки в JSON: снимок прогона истории, журнал справочника, ответы API."""
+    return {"id": binding.id, "strategy": str(binding.strategy), "management": binding.management,
+            "filter": binding.filter_profile, "priority": binding.priority, "timeframe": binding.timeframe,
+            "clusters": binding.clusters}
+
+
+def binding_from_payload(payload: Mapping) -> Assignment:
+    return Assignment(payload["id"], payload["strategy"], payload["management"], payload["filter"],
+                      int(payload["priority"]), timeframe=payload["timeframe"], clusters=payload["clusters"])
+
+
+def catalog_payload(catalog: BindingCatalog) -> dict:
+    """Снимок целиком: ревизия, инструменты в порядке справочника, все поля привязок."""
+    return {"revision": catalog.revision,
+            "instruments": [{"key": item.key, "instrument_type": item.instrument_type, "timeframe": item.timeframe,
+                             "bindings": [binding_payload(binding) for binding in item.bindings]}
+                            for item in catalog.instruments]}
+
+
+def catalog_from_payload(payload: Mapping) -> BindingCatalog:
+    """Снимок из ``catalog_payload``: равен исходному, включая ревизию и порядок."""
+    return BindingCatalog(tuple(
+        CatalogInstrument(item["key"], item["instrument_type"], item.get("timeframe"),
+                          tuple(binding_from_payload(binding) for binding in item["bindings"]))
+        for item in payload["instruments"]), int(payload["revision"]))

@@ -203,7 +203,7 @@ class HistoryRuns:
     def __init__(self, store, data_dir: Path, *, max_runs: int, version: str, heartbeat_timeout: float,
                  share_strategies: dict, future_strategies: dict, log_file: str = "bot_debug.log",
                  provider_factory=None, prepare=prepare_import, process_factory=None, adopt_factory=None,
-                 alive=_process_alive, say=print, checker=None) -> None:
+                 alive=_process_alive, say=print, checker=None, catalog=None) -> None:
         self._store = store
         self._data_dir = Path(data_dir)
         self.max_runs = max_runs
@@ -211,6 +211,8 @@ class HistoryRuns:
         self._heartbeat_timeout = heartbeat_timeout
         self._share = share_strategies
         self._future = future_strategies
+        # Снимок справочника (add-binding-catalog-store): фиксируется у прогона при постановке; None — без снимка.
+        self._catalog = catalog
         self._log_file = log_file
         self._provider_factory = provider_factory
         self._prepare = prepare
@@ -292,9 +294,19 @@ class HistoryRuns:
         payload = _request_payload(request)
         # Связки — на момент постановки: смена конфигурации потом их не меняет (add-history-preflight-api).
         bindings = target_bindings(targets, self._share, self._future)
+        snapshot = None
+        if self._catalog is not None:
+            from src.catalog.model import catalog_payload
+
+            # Полный снимок справочника (add-binding-catalog-store): прогон торгует по нему, а связки — все поля.
+            snapshot = catalog_payload(self._catalog)
+            full = {item.id: item for item in self._catalog.bindings()}
+            bindings = [{**row, "priority": full[row["id"]].priority, "clusters": full[row["id"]].clusters}
+                        if row["id"] in full else row for row in bindings]
         with self._lock:
             name = self._free_name(datetime.now())
-            run = self._store.add_history_run(RUN_PREFIX + name, f"{name}", payload, bindings=bindings)
+            run = self._store.add_history_run(RUN_PREFIX + name, f"{name}", payload, bindings=bindings,
+                                              catalog=snapshot)
         log.info("Прогон %s принят: %s — %s, %s", name, payload["from"], payload["to"],
                  ",".join(payload["instruments"]))
         self._wake.set()
@@ -446,6 +458,7 @@ class HistoryRuns:
             "market_data_sync": None if sync is None else {"status": sync.get("status"),
                                                            "snapshot_generation": sync.get("snapshot_generation")},
             "progress": progress, "process": process, "bindings": run.bindings,
+            "catalog_revision": None if run.catalog is None else run.catalog.get("revision"),
             "_links": links, "_actions": views.run_action_list(run_id, views.run_actions(run.state)),
         }
 
@@ -495,6 +508,8 @@ class HistoryRuns:
                 "from": run.request["from"], "to": run.request["to"], "pause": run.request["pause"],
                 "instruments": run.request["instruments"], "market_data_sync": sync_payload,
                 "snapshot_generation": generation,
+                # Снимок справочника при постановке (add-binding-catalog-store); у прежних прогонов — нет.
+                **({"catalog": run.catalog} if run.catalog is not None else {}),
             })
             factory = self._process_factory or ContourProcess
             process = factory(HISTORY_KIND, command=contour_command(HISTORY_KIND, directory.name),

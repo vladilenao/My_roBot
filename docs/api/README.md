@@ -29,6 +29,7 @@ flowchart LR
     home --> hist["/history"]
     home --> sbx["/sandbox"]
     home --> cnd["/candles — ряды свечей"]
+    home --> cat["/catalog — справочник привязок"]
     home --> md["/market-data/…"]
     home --> cl["/clusters/report"]
     emu --> target["/target — режим: on, no_entries, close_all"]
@@ -45,6 +46,9 @@ flowchart LR
     sbx --> slog["/log"]
     sbx --> strade["/positions, /trades, /performance — торговля по журналу"]
     cnd --> series["/{instrument}/{timeframe} — свечи окна, _links.earlier — раньше"]
+    cat --> cins["/instruments, /instruments/{type}/{key}"]
+    cat --> cbind["/bindings, /bindings/{id} — где торгуется"]
+    cat --> cchg["/changes — журнал изменений"]
 ```
 
 **Песочница (2.1.0, add-sandbox-contour).** Контур на брокере в песочнице
@@ -195,6 +199,28 @@ false`.
 конфигурации их не меняет, — и у `HistoryReport` — связки, по которым процесс
 прогона торговал (из `report.json`). У прогонов и отчётов прежних версий —
 `null`.
+
+**Справочник инструментов и привязок (2.16.0, add-binding-catalog-store).**
+Привязки живут в `core.sqlite3`: при первом старте робота ядро один раз
+импортирует их из `[strategies.*]` конфигурации (все `active`, ревизия `1`),
+дальше торгует справочник. Ресурс `/api/v1/catalog` — только чтение:
+
+| Маршрут | Что отдаёт |
+|---|---|
+| `GET /api/v1/catalog` | ревизия, импорт, число инструментов и привязок по статусам, расхождение с конфигурацией |
+| `GET /api/v1/catalog/instruments?type=&status=` | инструменты: ключ, тип, ТФ по умолчанию, статус, `counts` |
+| `GET /api/v1/catalog/instruments/{type}/{key}` | инструмент и все его привязки |
+| `GET /api/v1/catalog/bindings?type=&instrument=&status=&strategy=` | привязки: поля, статус `draft`/`active`/`archived`, ревизия, `trades_in`, `open_trades` |
+| `GET /api/v1/catalog/bindings/{id}` | привязка, `contours` — участие в составе и незакрытые сделки по каждому контуру, последние изменения |
+| `GET /api/v1/catalog/changes?binding=&instrument=&limit=&before=` | журнал изменений, новые первыми; `_links.earlier` — дальше |
+
+`ETag` — ревизия справочника (в правке К2 пойдёт в `If-Match`); `_actions`
+пустые. `GET /api/v1/core` несёт `catalog` — ревизию и признак
+`config_diverged`: `[strategies.*]` в `robot.toml` расходятся со справочником
+(правили после импорта) — торгует справочник, в логе предупреждение.
+У прогона истории — `catalog_revision`: снимок справочника фиксируется при
+постановке, процесс прогона торгует по нему; связки `HistoryRun` — с
+`priority` и `clusters`.
 
 ## Форматы
 

@@ -75,6 +75,18 @@ GROUP BY f.trade_id
 """.format(entry="(o.action_type LIKE 'OPEN%' OR o.action_type LIKE 'ADD%')")
 
 
+# Незакрытые сделки по привязкам (add-binding-catalog-store) — те же фазы, что у индекса
+# active_trade_per_assignment_instrument журнала.
+_OPEN_BY_BINDING = """
+SELECT t.assignment_id,
+       SUM(CASE WHEN COALESCE(p.quantity, 0) > 0 THEN 1 ELSE 0 END) AS opened,
+       SUM(CASE WHEN COALESCE(p.quantity, 0) > 0 THEN 0 ELSE 1 END) AS pending
+FROM trades t LEFT JOIN positions p ON p.trade_id = t.trade_id
+WHERE t.phase NOT IN ('CLOSED', 'CANCELLED', 'REJECTED', 'ERROR')
+GROUP BY t.assignment_id
+"""
+
+
 class TradesError(Exception):
     """Отказ ресурса торговли: код HTTP, код ошибки, причина."""
 
@@ -202,6 +214,12 @@ class ContourTrades:
                 "realized_net": _money(realized or _ZERO), "fees": _money(fees or _ZERO),
                 "updated_at": None if row is None else _iso(_utc(row["updated_at"])),
                 "_links": views.links(self=f"{self.base}/account", performance=f"{self.base}/performance")}
+
+    def binding_trades(self) -> dict[str, dict[str, int]] | None:
+        """Незакрытые сделки по привязкам (add-binding-catalog-store): ``open`` — с позицией, ``pending`` — позиции
+        ещё нет; ``None`` — журнала нет. Сбой чтения — ``TradesError`` ``JOURNAL_UNAVAILABLE``."""
+        with self._snapshot() as journal:
+            return None if journal is None else journal.binding_trades()
 
     # --- журнал -----------------------------------------------------------
     def _broker_stops(self) -> dict[str, list] | None:
@@ -406,6 +424,12 @@ class _Journal:
             "fees": _money(fees),
             "fees_source": _fees_source(tuple((sources or "unknown").split(","))),
         }
+
+    def binding_trades(self) -> dict[str, dict[str, int]]:
+        """Незакрытые сделки по ``assignment_id``: с позицией и без неё."""
+        rows = self._connection.execute(_OPEN_BY_BINDING).fetchall()
+        return {str(binding): {"open": int(opened or 0), "pending": int(pending or 0)}
+                for binding, opened, pending in rows}
 
     def query(self, sql: str, params: tuple = ()) -> list[tuple]:
         """Запрос внутри той же транзакции чтения."""

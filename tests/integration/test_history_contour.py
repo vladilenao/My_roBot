@@ -11,11 +11,13 @@ from src.assembly.contour_control import STATUS_FILE, read_status
 from src.assembly.core_state import CoreStateStore
 from src.assembly.history_runs import prepare_import, run_dir
 from src.assembly.process import write_launch
+from src.catalog import BindingCatalog
+from src.catalog.model import catalog_payload
 from src.history.report import REPORT_JSON
 from src.portfolio.models import ContractMeta
 from src.trade_management.intraday_settings import IntradaySettings
 from tests.integration.test_historical_run import (
-    END, INSTRUMENT, START, STEP, TICKER, StubEmulatorClient, StubProvider, _assignment_patch, _series,
+    ASSIGNMENT, END, INSTRUMENT, START, STEP, TICKER, StubEmulatorClient, StubProvider, _assignment_patch, _series,
 )
 
 
@@ -36,7 +38,9 @@ def _process(tmp_path, *, stop=False):
     sync, generation, _ = prepare_import(provider)            # сверку делает робот до старта процесса
     write_launch(directory, {"contour_id": run_id, "kind": "history", "from": f"{START:%Y-%m-%d %H:%M}",
                              "to": f"{END:%Y-%m-%d %H:%M}", "pause": 0, "instruments": ["NGV6"],
-                             "market_data_sync": sync.__dict__, "snapshot_generation": generation})
+                             "market_data_sync": sync.__dict__, "snapshot_generation": generation,
+                             # Снимок справочника постановки (add-binding-catalog-store) — его кладёт робот.
+                             "catalog": catalog_payload(BindingCatalog.from_mappings({}, {TICKER[:2]: [ASSIGNMENT]}))})
     with contextlib.ExitStack() as stack:
         for item in _assignment_patch():
             stack.enter_context(item)

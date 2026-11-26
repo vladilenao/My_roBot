@@ -1,7 +1,8 @@
 """Источник справочника привязок (refactor-binding-catalog, design.md решение 2).
 
-``CatalogSource.load()`` строит снимок. В К0 одна реализация — из уже загруженной
-конфигурации ``robot.toml``; в К1 появится источник из ``core.sqlite3`` с тем же контрактом.
+``CatalogSource.load()`` строит снимок. Здесь — источник из уже загруженной конфигурации
+``robot.toml`` (первый импорт и сверка); источник торговли из ``core.sqlite3`` с тем же
+контрактом — ``src.catalog.store.StoredCatalogSource`` (add-binding-catalog-store).
 """
 
 from __future__ import annotations

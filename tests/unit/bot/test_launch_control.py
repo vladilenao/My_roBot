@@ -368,7 +368,7 @@ def test_server_needs_some_key(tmp_path):
 
 class TestContract:
     def test_version_and_control_routes(self):
-        assert SPEC["info"]["version"] == "2.15.0"   # add-finam-orders
+        assert SPEC["info"]["version"] == "2.16.0"   # add-binding-catalog-store
         put = SPEC["paths"]["/api/v1/emulation/target"]["put"]
         assert put["security"] == [{"ControlToken": []}]
         assert set(put["responses"]) >= {"200", "202", "400", "401", "403", "409", "412", "422"}
@@ -379,7 +379,8 @@ class TestContract:
         """Ни одной операции контракта, на которую сервер ответил бы «Эндпоинт не найден»."""
         srv, _, _ = history_server
         samples = {"{name}": "NG-12.26", "{run_id}": "20261024-101500", "{consumer_id}": "emulator",
-                   "{instrument}": "NG-12.26", "{timeframe}": "15m"}
+                   "{instrument}": "NG-12.26", "{timeframe}": "15m",
+                   "{type}": "future", "{key}": "NG", "{binding_id}": "future-ng-macd"}
         for path, item in SPEC["paths"].items():
             for method in ("get", "put", "post"):
                 if method not in item or path in ("/openapi.yaml", "/docs"):
@@ -404,7 +405,7 @@ class TestContract:
         srv, _ = server
         address, port = srv.address
         with request.urlopen(f"http://{address}:{port}/openapi.yaml", timeout=5) as response:
-            assert "version: 2.15.0" in response.read().decode("utf-8")
+            assert "version: 2.16.0" in response.read().decode("utf-8")
 
     def test_schemas_use_only_openapi_keywords(self):
         """Запятая в описании без кавычек превращает хвост фразы в ключ схемы — такой контракт невалиден."""
@@ -747,7 +748,10 @@ class TestCoreApi:
              "quotas": {"quotes": {"per_minute": 3, "ceiling": 180, "lanes": {"live": 3}, "retry_after": None}},
              "lanes": {"live": {"state": "stalled", "step_started_at": "2026-10-24T08:50:00Z", "last_step_at": None},
                        "evidence": {"state": "ok", "step_started_at": None,
-                                    "last_step_at": "2026-10-24T09:00:04Z"}}}
+                                    "last_step_at": "2026-10-24T09:00:04Z"}},
+             # Справочник привязок (add-binding-catalog-store).
+             "catalog": {"revision": 1, "config_diverged": True,
+                         "config_differences": [{"binding": "share-sber-flat", "change": "changed"}]}}
 
     def test_state_matches_contract(self, controlled_server):
         srv, _, _ = controlled_server

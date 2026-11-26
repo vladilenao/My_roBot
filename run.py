@@ -47,7 +47,7 @@ from src.config import (
     HISTORICAL_ROLLOVER,
 )
 from src.api.client import client_context
-from src.catalog import BindingCatalog
+from src.catalog import BindingCatalog, CatalogError
 from src.api.emulator_client import EmulatorClientProvider, EmulatorError
 from src.bot.launch import (
     MODE_EMULATION,
@@ -97,10 +97,81 @@ _SECRETS = (TINKOFF_TOKEN, TELEGRAM_BOT_TOKEN, CLOUDFLARE_URL,
             FINAM_SECRET_TOKEN, FINAM_ACCOUNT_ID, FINAM_DEMO_SECRET_TOKEN, FINAM_DEMO_ACCOUNT_ID)
 
 
+# Снимок справочника процесса (add-binding-catalog-store): ставит вход процесса через ``_use_catalog``.
+_CATALOG: BindingCatalog | None = None
+
+
 def _catalog() -> BindingCatalog:
     """Снимок справочника инструментов и привязок (refactor-binding-catalog): точка сборки берёт его
-    здесь и передаёт ядру, службам, контурам и API; модули ``src/`` глобалы привязок не читают."""
-    return BINDING_CATALOG
+    здесь и передаёт ядру, службам, контурам и API; модули ``src/`` глобалы привязок не читают.
+
+    Источник — справочник в ``core.sqlite3`` (add-binding-catalog-store): у робота и контуров — из базы,
+    у прогона истории — снимок его постановки. Пока вход процесса снимок не поставил (тесты внутренних
+    функций), — снимок конфигурации ``BINDING_CATALOG``."""
+    return _CATALOG if _CATALOG is not None else BINDING_CATALOG
+
+
+def _use_catalog(catalog: BindingCatalog | None) -> BindingCatalog | None:
+    global _CATALOG
+    _CATALOG = catalog
+    return catalog
+
+
+def _check_catalog(catalog: BindingCatalog, where: str) -> BindingCatalog:
+    """Снимок справочника — по правилам конфигурации: профили, ТФ, кластеры, ``triple_screen``."""
+    from src.catalog.validation import validate_catalog
+    from src.config import TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
+
+    validate_catalog(catalog, profiles=TRADE_MANAGEMENT_PROFILES, timeframes=tuple(TIMEFRAMES),
+                     triple_screen_multiplier=TRIPLE_SCREEN_PARAMS.multiplier, path=where)
+    return catalog
+
+
+def _stored_catalog(path: Path, *, readonly: bool) -> BindingCatalog:
+    """Справочник из базы ядра (``StoredCatalogSource``) с проверкой; процессы контуров — только на чтение."""
+    from src.catalog.store import StoredCatalogSource
+    from src.config import TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
+
+    return StoredCatalogSource(path, profiles=TRADE_MANAGEMENT_PROFILES, timeframes=tuple(TIMEFRAMES),
+                               triple_screen_multiplier=TRIPLE_SCREEN_PARAMS.multiplier, readonly=readonly).load()
+
+
+def _prepare_catalog(path: Path) -> dict:
+    """Робот (add-binding-catalog-store, design.md решения 2–3): импорт справочника при первом старте,
+    снимок из базы, сверка с ``[strategies.*]`` конфигурации. Возвращает сводку для ``GET /api/v1/core``."""
+    from src.catalog.store import CatalogStore, compare_catalogs
+
+    outcome = CatalogStore(path).import_catalog(BINDING_CATALOG, source="robot.toml")
+    if outcome.imported:
+        log.info("Справочник привязок импортирован из конфигурации в %s: инструментов %s, привязок %s, ревизия %s",
+                 path.name, outcome.instruments, outcome.bindings, outcome.revision)
+    catalog = _use_catalog(_stored_catalog(path, readonly=False))
+    differences = compare_catalogs(BINDING_CATALOG, catalog)
+    if differences:
+        shown = ", ".join(item.get("binding") or item.get("instrument") for item in differences[:5])
+        log.warning("[strategies.*] конфигурации расходятся со справочником (%s): %s%s; торгует справочник в %s, "
+                    "правка привязок — через API", len(differences), shown, " …" if len(differences) > 5 else "",
+                    path.name)
+    return {"revision": catalog.revision, "config_diverged": bool(differences), "config_differences": differences}
+
+
+def _process_catalog(data_dir: Path) -> BindingCatalog | None:
+    """Процесс контура: справочник из ``core.sqlite3`` только на чтение; ошибка — в лог, ``None``."""
+    try:
+        return _use_catalog(_stored_catalog(data_dir / CORE_DATABASE_FILE, readonly=True))
+    except CatalogError as exc:
+        log.error("Справочник привязок не загружен: %s", exc)
+        print(f"Справочник привязок не загружен: {exc}")
+        return None
+
+
+def _history_catalog(launch: dict, data_dir: Path) -> BindingCatalog:
+    """Прогон истории: снимок справочника его постановки из ``launch.json``; у прогона без снимка — из базы."""
+    from src.catalog.model import catalog_from_payload
+
+    if launch.get("catalog") is not None:
+        return _use_catalog(_check_catalog(catalog_from_payload(launch["catalog"]), "launch.json"))
+    return _use_catalog(_stored_catalog(data_dir / CORE_DATABASE_FILE, readonly=True))
 
 
 def _live_contour_secrets() -> tuple:
@@ -131,6 +202,13 @@ def _log_open_files() -> None:
 
 def main(argv=None):
     """Точка входа: служебный вход процесса контура или робот без параметров (add-history-contour)."""
+    try:
+        return _main(argv)
+    finally:
+        _use_catalog(None)     # снимок справочника — на время процесса; тесты зовут main много раз
+
+
+def _main(argv=None):
     global _OPEN_FILES
     _OPEN_FILES = raise_open_files_limit()  # до открытия баз, сокетов и запуска процессов контуров
     argv = list(argv or [])
@@ -188,6 +266,8 @@ def _run_contour(kind: str, args=()) -> int:
     except LaunchFileError as exc:
         log.error("%s", exc)
         print(str(exc))
+        return 2
+    if _process_catalog(data_dir) is None:
         return 2
     stop = StdinStop()
     stop.start()
@@ -264,6 +344,8 @@ def _run_broker_contour(contour_id: str) -> int:
     except LaunchFileError as exc:
         log.error("%s", exc)
         print(str(exc))
+        return 2
+    if _process_catalog(data_dir) is None:
         return 2
     stop = StdinStop()
     stop.start()
@@ -444,8 +526,13 @@ def _run_history_contour(name: str) -> int:
                             pause=float(launch["pause"]))
     code = 1
     try:
+        _history_catalog(launch, data_dir)
         code = _run_history(request.start, request.end, request.pause, request, state_dir=directory,
                             provider=provider, market_data_sync=sync, progress=progress)
+    except CatalogError as exc:
+        log.error("Прогон %s: справочник привязок не загружен: %s", run_id, exc)
+        progress.fail(f"справочник привязок не загружен: {exc}")
+        code = 2
     except Exception as exc:
         log.exception("Прогон %s завершился сбоем", run_id)
         progress.fail(f"сбой прогона: {type(exc).__name__}")
@@ -477,6 +564,12 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
     # Пульс — до любого решения о контурах: свежий контур не должен прочитать «остановлено» прошлого робота.
     pulse = CorePulseWriter(core_state, pid=os.getpid(), version=__version__, interval=CONTOURS_HEARTBEAT_SECS)
     pulse.start()
+    try:
+        catalog_info = _prepare_catalog(state_dir / CORE_DATABASE_FILE)
+    except CatalogError as exc:
+        _say(f"Робот не запущен: справочник привязок — {exc}")
+        pulse.stop()
+        return 2
     control = LaunchControl(core_state=core_state, contour_dir=contour_dir(state_dir, MODE_EMULATION),
                             log_file=LOGGING_FILE, share_strategies=_catalog().share,
                             future_strategies=_catalog().future)
@@ -484,10 +577,12 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
     history = HistoryRuns(core_state, state_dir, max_runs=CONTOURS_MAX_HISTORY_RUNS, version=__version__,
                           heartbeat_timeout=CONTOURS_HEARTBEAT_TIMEOUT_SECS, share_strategies=_catalog().share,
                           future_strategies=_catalog().future, log_file=LOGGING_FILE,
-                          provider_factory=EmulatorClientProvider, say=_say, checker=_history_preflight)
+                          provider_factory=EmulatorClientProvider, say=_say, checker=_history_preflight,
+                          catalog=_catalog())
     history.recover()
     control.history = history
     core = LiveCore(state_dir, client_provider, catalog=_catalog())
+    core.catalog_info = catalog_info
     core.pulse = pulse
     core.starter = CoreStarter(core, token_required=client_provider is None)
     control.core_status = core.core_snapshot
@@ -509,6 +604,7 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
     server.comparison = _contour_comparison(server.trading, core_state)
     server.account_comparison = _account_comparison(server.trading, core_state)
     server.indicators = _indicators_view()
+    server.catalog = _catalog_view(state_dir, core_state, server.trading, lambda: core.catalog_info)
     host, port = server.address
     _say(f"Робот запущен, API: http://{host}:{port}")
     history.start()
@@ -642,6 +738,20 @@ def _contour_trading(state_dir, sandbox, live=None):
                                broker_db=lambda supervisor=supervisor: supervisor.directory / BROKER_DATABASE_FILE)
            for base, supervisor in (live or {}).items()},
     }
+
+
+def _catalog_view(state_dir, core_state, trading: dict, divergence):
+    """Справочник для API (add-binding-catalog-store): таблицы справочника, состав и журналы сделок контуров."""
+    from src.bot.catalog_view import CatalogView
+    from src.catalog.store import CatalogStore
+
+    def members(contour: str) -> tuple:
+        desired = core_state.desired(contour)
+        return () if desired is None else desired.members
+
+    contours = {base.rsplit("/", 1)[-1]: resource for base, resource in trading.items()}
+    return CatalogView(store=CatalogStore(state_dir / CORE_DATABASE_FILE), trading=contours, members=members,
+                       divergence=divergence)
 
 
 def _contour_comparison(trading: dict, core_state):

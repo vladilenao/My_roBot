@@ -225,3 +225,38 @@ def validate_triple_screen_hierarchy(
                     f"таймфрейм {item.timeframe!r}) несовместима с профилем "
                     f"triple_screen: {exc}"
                 ) from exc
+
+
+def validate_catalog(catalog, *, profiles: Mapping[str, Mapping[str, Any]] | None, timeframes: Sequence[str],
+                     triple_screen_multiplier: int, path: Path | str) -> None:
+    """Проверка снимка справочника из базы (add-binding-catalog-store, design.md решение 4).
+
+    Те же правила, что у конфигурации: ``id`` уникален, ``management`` — из известных профилей,
+    ``pattern_targets`` — только с паттернами, ТФ — из словаря, режим кластеров, иерархия ``triple_screen``.
+    Профили управления пока живут в ``robot.toml`` (К4): привязка не должна пережить пропажу своего профиля.
+    """
+    seen: set[str] = set()
+    for item in catalog.instruments:
+        if item.timeframe is not None:
+            checked_timeframe(item.timeframe, f"timeframe инструмента {item.key!r}", timeframes)
+        for binding in item.bindings:
+            if binding.id in seen:
+                raise CatalogError(f"{path}: повторяющийся id привязки {binding.id!r}")
+            seen.add(binding.id)
+            if binding.timeframe not in timeframes:
+                raise CatalogError(f"{path}: привязка {binding.id!r}: недопустимый таймфрейм {binding.timeframe!r}; "
+                                   f"допустимые: {', '.join(sorted(timeframes))}")
+            try:
+                check_mode(binding.clusters)
+            except ValueError as exc:
+                raise CatalogError(f"{path}: привязка {binding.id!r}: {exc}") from None
+            if profiles is not None:
+                if binding.management not in profiles:
+                    raise CatalogError(f"{path}: привязка {binding.id!r} ссылается на неизвестный management "
+                                       f"{binding.management!r}")
+                if profiles[binding.management].get("type") == "pattern_targets" \
+                        and binding.strategy not in PATTERN_STRATEGIES:
+                    raise CatalogError(f"{path}: привязка {binding.id!r}: pattern_targets несовместим со стратегией "
+                                       f"{binding.strategy!r}")
+    validate_triple_screen_hierarchy({item.key: item.bindings for item in catalog.instruments},
+                                     triple_screen_multiplier, timeframes, path)
