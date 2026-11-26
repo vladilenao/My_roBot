@@ -346,3 +346,14 @@ def test_http_commands(server):
     _problem(400, payload, headers, "INVALID_REQUEST")
     status, payload, headers = _call(server, "PATCH", views.EMULATION_TARGET, CONTROL_KEY, body={})
     _problem(404, payload, headers, "NOT_FOUND")
+
+
+def test_draft_on_emulated_instrument_is_not_an_emulation_member(env):
+    """Эмуляция торгует только активными привязками: черновик на её инструменте не «в составе» и архивируется."""
+    _run(env, "POST", views.CATALOG_BINDINGS, {"id": "future-ng-new", "instrument": {"type": "future", "key": "NG"},
+                                              "strategy": "flat_triangle", "management": "levels_rr"})
+    card, _ = env.view.get(views.CATALOG_BINDINGS + "/future-ng-new", {})
+    assert card["trades_in"] == [] and card["contours"][0]["member"] is None
+    assert _names(card["_actions"]) == ["edit", "copy", "activate", "archive"] and card["_disabled"] == []
+    status, payload, _ = _run(env, "POST", views.CATALOG_BINDINGS + "/future-ng-new/archive", {})
+    assert status == 200 and payload["status"] == "archived"

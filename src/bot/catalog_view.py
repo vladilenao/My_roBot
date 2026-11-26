@@ -388,7 +388,11 @@ def _counts(bindings) -> dict[str, int]:
 def membership(item: StoredBinding, members: tuple, contour: str) -> str | None:
     """Участие привязки в составе контура: ``active``, ``removed`` (снята, доводит сделки) или ``None``."""
     if contour == EMULATION:
-        # Эмуляция торгует инструментами: привязка в составе, если её инструмент — участник.
+        # Эмуляция торгует инструментами и только активными привязками снимка: черновик и архив её
+        # участниками не бывают, даже если их инструмент в составе (add-binding-catalog-edit).
+        if item.status != ACTIVE:
+            return None
+        # Привязка в составе, если её инструмент — участник.
         card = {"instrument_type": item.instrument_type, "instrument": item.instrument_key}
         if emulation_traded(card, [member for member in members if member.active]):
             return ACTIVE
