@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.15.0
+  version: 2.17.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -50,6 +50,13 @@ info:
       брокера в позициях; сравнения до Ф4 нет. Поле `orders` у `account` и
       `finam` — включены ли заявки настройкой. Одна привязка может торговать
       и в `account`, и в `finam`.
+    * `/api/v1/finam/comparison` (2.17.0, add-finam-compare; 2.16.0 занят
+      справочником привязок) — «Счёт Финам» против «Счёта», песочницы и
+      эмуляции, у пары «Финам ↔ Счёт» — деньги брокеров на лот (`brokers`);
+      дневная брокерская комиссия Финама — расход счёта: `account_fees` и
+      `net_after_account_fees` в `/api/v1/finam/performance` и в сводке
+      сравнения. Перенос и копирование привязки между «Счётом» и «Счётом
+      Финам» — существующими командами состава (см. `POST /api/v1/finam/bindings`).
     Общие части (целевое и текущее состояние, процесс, участник
     состава, ошибки) — общие схемы. Будущий контур «Счёт» встанет рядом на
     них же.
@@ -1632,6 +1639,12 @@ paths:
         Привязка может одновременно торговать и в «Счёте».
         Подтверждение не нужно. При `[contours.finam] orders = false` —
         `409 ACCOUNT_READ_ONLY`.
+
+        Перенос и копирование привязки между «Счётом» и «Счётом Финам»
+        (2.17.0) — этими же командами, отдельной нет. Копировать — этот
+        запрос; перенести — этот запрос, затем `POST /api/v1/account/bindings/remove`
+        с `mode: no_entries` (открытая сделка «Счёта» доводится там до выхода).
+        В обратную сторону — так же. Отказ первого шага состав не меняет.
       operationId: addFinamBindings
       security:
         - ControlToken: []
@@ -1817,6 +1830,12 @@ paths:
         Итоги закрытых в периоде сделок, открытые позиции и кривая
         накопленного нетто-результата. Без параметров — `day`: торговый день
         с последних 19:00 МСК. `period` или пара `from`/`to`, не вместе.
+
+        Дневная брокерская комиссия Финама — расход счёта, а не сделки
+        (2.17.0): `account_fees` за период и `net_after_account_fees` =
+        `realized.net` − `account_fees.amount`. Кривая и `realized` её не
+        учитывают. Капитал контура (`current.capital`) — у брокера, комиссия
+        в нём уже списана.
       operationId: getFinamPerformance
       security:
         - ControlToken: []
@@ -1830,6 +1849,40 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/ForbiddenHost'}
         '503': {$ref: '#/components/responses/JournalUnavailable'}
+
+  /api/v1/finam/comparison:
+    get:
+      tags: [Счёт Финам]
+      summary: «Счёт Финам» против «Счёта», песочницы и эмуляции
+      description: |
+        Сигналы привязок «Счёта Финам»: четыре стороны — `finam`, `account`,
+        `sandbox`, `emulation`, расхождения от Финама (`finam_vs_account`,
+        `finam_vs_sandbox`, `finam_vs_emulation`). У пары «Финам ↔ Счёт» —
+        `brokers`: комиссия, проскальзывание входа и выхода и нетто на 1 лот,
+        `diff` = Финам − Счёт. В сводке — `brokers` по закрытым парам и
+        `account_fees` — дневная комиссия Финама за период. Параметры и
+        ошибки — как у `/api/v1/account/comparison`. Есть, только если
+        `[contours.finam] orders = true`.
+      operationId: getFinamComparison
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/Period'
+        - $ref: '#/components/parameters/TradesFrom'
+        - $ref: '#/components/parameters/TradesTo'
+        - {name: binding, in: query, required: false, schema: {type: string}}
+        - $ref: '#/components/parameters/TradeInstrument'
+        - $ref: '#/components/parameters/TradesLimit'
+      responses:
+        '200':
+          description: Сравнение четырёх контуров.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/FinamComparison'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
 
   /api/v1/history:
     get:
@@ -4406,6 +4459,113 @@ components:
           items: {$ref: '#/components/schemas/AccountComparisonItem'}
         earlier: {type: boolean}
         _links: {$ref: '#/components/schemas/Links'}
+    BrokerMoneyRow:
+      type: object
+      additionalProperties: false
+      required: [finam, account, diff]
+      properties:
+        finam: {allOf: [{$ref: '#/components/schemas/RubAmount'}], nullable: true}
+        account: {allOf: [{$ref: '#/components/schemas/RubAmount'}], nullable: true}
+        diff:
+          allOf: [{$ref: '#/components/schemas/RubAmount'}]
+          nullable: true
+          description: Финам − Счёт; `null`, если одной из сторон нет.
+    BrokerMoney:
+      type: object
+      additionalProperties: false
+      required: [fees_final, fees, entry_slippage, exit_slippage, net]
+      description: |
+        Деньги брокеров на 1 лот (наибольший объём своей стороны). У комиссии и
+        проскальзывания плюс — дороже, у `net` плюс — больше заработано.
+        Проскальзывание — из журнала (`slippage_amount` исполнений), от цены
+        заявки входа, цели, подтверждённого стопа или цели рыночного выхода.
+      properties:
+        fees_final: {type: boolean, description: '`false` — у стороны есть исполнение с оценкой комиссии (до клиринга).'}
+        fees: {$ref: '#/components/schemas/BrokerMoneyRow'}
+        entry_slippage: {$ref: '#/components/schemas/BrokerMoneyRow'}
+        exit_slippage: {$ref: '#/components/schemas/BrokerMoneyRow'}
+        net: {$ref: '#/components/schemas/BrokerMoneyRow'}
+    FinamComparisonSideDiffs:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [diffs, steps_unknown]
+      properties:
+        diffs:
+          type: array
+          items: {$ref: '#/components/schemas/ComparisonDiff'}
+        steps_unknown: {type: boolean}
+        brokers: {$ref: '#/components/schemas/BrokerMoney'}
+    FinamComparisonItem:
+      type: object
+      additionalProperties: false
+      required: [signal, finam, account, sandbox, emulation, missing, finam_vs_account, finam_vs_sandbox,
+                 finam_vs_emulation]
+      properties:
+        signal: {type: object}
+        finam:
+          type: object
+          allOf: [{$ref: '#/components/schemas/ComparisonSide'}]
+          nullable: true
+        account:
+          type: object
+          allOf: [{$ref: '#/components/schemas/ComparisonSide'}]
+          nullable: true
+        sandbox:
+          type: object
+          allOf: [{$ref: '#/components/schemas/ComparisonSide'}]
+          nullable: true
+        emulation:
+          type: object
+          allOf: [{$ref: '#/components/schemas/ComparisonSide'}]
+          nullable: true
+        missing:
+          type: object
+          description: Сторона без сделки → причина `{code, label}`.
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            required: [code, label]
+            properties:
+              code: {type: string}
+              label: {type: string}
+        finam_vs_account: {$ref: '#/components/schemas/FinamComparisonSideDiffs'}
+        finam_vs_sandbox: {$ref: '#/components/schemas/FinamComparisonSideDiffs'}
+        finam_vs_emulation: {$ref: '#/components/schemas/FinamComparisonSideDiffs'}
+    FinamComparison:
+      type: object
+      additionalProperties: false
+      required: [currency, as_of, period, summary, items, earlier, _links]
+      properties:
+        currency: {type: string, enum: [RUB]}
+        as_of: {type: string, format: date-time}
+        period: {type: object}
+        summary:
+          type: object
+          required: [trades, finam_vs_account, finam_vs_sandbox, finam_vs_emulation, closed_result, missing_reasons,
+                     brokers, account_fees]
+          description: |
+            `trades`, `finam_vs_*` (пары, расхождения, отклонения в шагах), `closed_result`,
+            `missing_reasons`; `brokers` — по парам «Финам ↔ Счёт», закрытым с обеих сторон:
+            `pairs`, `fees_estimated` и суммы строк `BrokerMoney` на лот; `account_fees` —
+            дневная комиссия Финама за период.
+          properties:
+            account_fees: {$ref: '#/components/schemas/AccountFeesTotal'}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/FinamComparisonItem'}
+        earlier: {type: boolean}
+        _links: {$ref: '#/components/schemas/Links'}
+    AccountFeesTotal:
+      type: object
+      additionalProperties: false
+      required: [amount, count, last_at, source]
+      description: Расход счёта без сделки за период — дневная брокерская комиссия Финама (после клиринга).
+      properties:
+        amount: {allOf: [{$ref: '#/components/schemas/RubAmount'}], description: 'Сумма за период, положительная.'}
+        count: {type: integer, minimum: 0}
+        last_at: {type: string, format: date-time, nullable: true}
+        source: {type: string, enum: [broker]}
     AccountStopRequest:
       type: object
       additionalProperties: false
@@ -5309,6 +5469,12 @@ components:
         curve_now:
           allOf: [{$ref: '#/components/schemas/CurvePoint'}]
           description: Сейчас; `net` = последняя точка `curve` + `open.realized` + `open.unrealized`.
+        account_fees:
+          allOf: [{$ref: '#/components/schemas/AccountFeesTotal'}]
+          description: Только у «Счёта Финам» (2.17.0) — дневная брокерская комиссия за период.
+        net_after_account_fees:
+          allOf: [{$ref: '#/components/schemas/RubAmount'}]
+          description: Только у «Счёта Финам» — `realized.net` − `account_fees.amount`.
         _links:
           allOf: [{$ref: '#/components/schemas/Links'}]
           description: '`trades` — сделки периода; у `day`, `week`, `month`, `all` без `to`, у `custom` — с `from` и `to`.'

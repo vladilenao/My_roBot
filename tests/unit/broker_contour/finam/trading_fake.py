@@ -36,6 +36,7 @@ class Exchange:
     hidden: set = field(default_factory=set)             # завершённые прошлых дней: GetOrders их не отдаёт
     triggered: dict = field(default_factory=dict)        # номер стопа → номер порождённой заявки
     trades: list = field(default_factory=list)           # AccountTrade
+    transactions: list = field(default_factory=list)     # Transaction (add-finam-compare: дневная комиссия)
     calls: list = field(default_factory=list)            # (метод, запрос)
     lose_answer: list = field(default_factory=list)      # «order» / «stop»: принять и потерять ответ
     rejects: list = field(default_factory=list)          # (код gRPC, текст) — отказ следующей постановки
@@ -122,6 +123,13 @@ class Exchange:
         end = request.interval.end_time.ToDatetime().timestamp()
         return accounts_pb2.TradesResponse(trades=[trade for trade in self.trades
                                                    if start <= trade.timestamp.ToDatetime().timestamp() <= end])
+
+    def get_transactions(self, request):
+        self.calls.append(("Transactions", request))
+        start = request.interval.start_time.ToDatetime().timestamp()
+        end = request.interval.end_time.ToDatetime().timestamp()
+        return accounts_pb2.TransactionsResponse(transactions=[
+            item for item in self.transactions if start <= item.timestamp.ToDatetime().timestamp() <= end])
 
     def account(self, request):
         self.calls.append(("GetAccount", request))
@@ -244,7 +252,8 @@ def trading_stubs(fake: FakeFinam, exchange: Exchange):
         services["orders"] = _Service(fake, {
             "PlaceOrder": exchange.place, "CancelOrder": exchange.cancel, "GetOrders": exchange.get_orders,
             "GetOrder": exchange.get_order, "SubscribeOrders": lambda request: _Stream(exchange)})
-        services["accounts"] = _Service(fake, {"GetAccount": exchange.account, "Trades": exchange.get_trades})
+        services["accounts"] = _Service(fake, {"GetAccount": exchange.account, "Trades": exchange.get_trades,
+                                                "Transactions": exchange.get_transactions})
         services["marketdata"] = _Service(fake, {"LastQuote": exchange.quote})
         return services
     return factory

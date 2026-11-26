@@ -9,7 +9,7 @@
   - `source: "broker"`;
 - `net_after_account_fees` = `realized.net` − `account_fees.amount`.
 
-Операция входит в период по своему времени, по тем же границам периода, что сделки. `curve`, `curve_now`, `realized` и `max_drawdown` НЕ ДОЛЖНЫ учитывать расход счёта. Нет `broker.sqlite3` или таблицы расходов — `amount = "0"`, `count = 0`.
+Операция входит в период по своему времени, по тем же границам периода, что сделки. `curve`, `curve_now`, `realized` и `max_drawdown` НЕ ДОЛЖНЫ учитывать расход счёта. Нет `broker.sqlite3` или таблицы расходов — `amount = "0.00"`, `count = 0`.
 
 У эмуляции, песочницы и «Счёта» этих полей НЕ ДОЛЖНО быть.
 

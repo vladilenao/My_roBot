@@ -31,7 +31,8 @@ class LiveContour:
     account_id_env: str | None = None   # переменная окружения номера счёта; у песочницы нет
     provider: str = TINVEST     # брокер адаптера: status.json и API «broker»
     trading: bool = True        # адаптер умеет заявки; нет — [contours.<номер>] orders = true отклоняется
-    comparison: bool = False    # сравнение с песочницей и эмуляцией в API (у «Счёта Финам» — Ф4)
+    comparison: bool = False    # отчёт сравнения вида «счёт» в API: с песочницей, эмуляцией и другими «счетами»
+    account_fees: bool = False  # расходы счёта без сделки в итогах и сравнении (add-finam-compare): дневная комиссия
     # Значения [contours.<номер>] по умолчанию, свои у контура: имена переменных бота и канала, orders.
     defaults: Mapping = field(default_factory=dict)
     name: str = ""              # название для человека в API и UI: «Счёт», «Счёт Финам», «Песочница»
@@ -42,10 +43,10 @@ ACCOUNT_CONTOUR = LiveContour(
     comparison=True,
     defaults={"telegram_bot_env": "TELEGRAM_ACCOUNT_BOT_TOKEN", "telegram_channel_env": "TELEGRAM_ACCOUNT_CHANNEL_ID",
               "orders": False}, name="Счёт")
-# Финам торгует с Ф3 (add-finam-orders); сравнения у него до Ф4 нет.
+# Финам торгует с Ф3 (add-finam-orders), сравнение и дневная комиссия счёта — Ф4 (add-finam-compare).
 FINAM_CONTOUR = LiveContour(
     FINAM, ACCOUNT, FINAM, "finam-account", "СЧЁТ ФИНАМ", "FINAM_SECRET_TOKEN", "FINAM_ACCOUNT_ID",
-    provider=FINAM,
+    provider=FINAM, comparison=True, account_fees=True,
     defaults={"telegram_bot_env": "TELEGRAM_FINAM_BOT_TOKEN", "telegram_channel_env": "TELEGRAM_FINAM_CHANNEL_ID",
               "orders": False}, name="Счёт Финам")
 SANDBOX_CONTOUR = LiveContour(

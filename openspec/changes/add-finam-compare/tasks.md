@@ -4,62 +4,72 @@
 
 ## 0. Согласование
 
-- [ ] 0.1 Владелец согласовал proposal и design и ответил на открытые вопросы 1–3.
-- [ ] 0.2 Только если в вопросе 1 выбрана атомарная команда: дописать в design решение 5 — `POST …/bindings/move`, транзакцию по двум контурам и пересечение с К2–К3.
+- [x] 0.1 Владелец согласовал proposal и design и ответил на открытые вопросы 1–3.
+  26.11: «Да, начинай код» — ответы по умолчанию: 1 — две существующие команды, без `…/bindings/move`; 2 — «Результат с начала» после вычета дневных комиссий; 3 — сравнение брокеров только на странице «Счёт Финам».
 
 ## 1. Сравнение «Счёта Финам»
 
-- [ ] 1.1 Тест-эталон до правки: ответ `GET /api/v1/account/comparison` на фиксированных журналах трёх контуров записан в тест.
-- [ ] 1.2 `comparison_view.AccountComparison`:
+- [x] 1.1 Тест-эталон до правки: ответ `GET /api/v1/account/comparison` на фиксированных журналах трёх контуров записан в тест.
+- [x] 1.2 `comparison_view.AccountComparison`:
   - другие стороны задаются параметром, по умолчанию прежние `sandbox`, `emulation`;
   - сводка — по списку сторон;
   - проскальзывание входа и выхода по исполнениям (`slippage_amount`) — в одном запросе журнала.
-- [ ] 1.3 Блок `brokers` у пары с брокером-сравнением (`finam_vs_account`): комиссия, проскальзывание входа и выхода, нетто на лот, `diff`, `fees_final`. В сводке — `summary.brokers` и `account_fees`.
-- [ ] 1.4 `contours.py`: у `FINAM_CONTOUR` `comparison = True`. `run.py`: сравнение собирается по описаниям — для каждого со сравнением «да» и `orders = true`, у `finam` other = `account, sandbox, emulation`.
-- [ ] 1.5 `export_api`: таблица «путь → отчёт» `server.comparisons`; `GET /api/v1/finam/comparison`.
+- [x] 1.3 Блок `brokers` у пары с брокером-сравнением (`finam_vs_account`): комиссия, проскальзывание входа и выхода, нетто на лот, `diff`, `fees_final`. В сводке — `summary.brokers` и `account_fees`.
+- [x] 1.4 `contours.py`: у `FINAM_CONTOUR` `comparison = True`. `run.py`: сравнение собирается по описаниям — для каждого со сравнением «да» и `orders = true`, у `finam` other = `account, sandbox, emulation`.
+- [x] 1.5 `export_api`: таблица «путь → отчёт» `server.comparisons`; `GET /api/v1/finam/comparison`.
 
 ## 2. Дневная брокерская комиссия Финама
 
-- [ ] 2.1 `TradingLink.account_fees` — необязательная фабрика источника; у Т-Инвест `None`.
-- [ ] 2.2 `finam/account_fees.py` и `FinamPort.account_fees(since)`: `Transactions`, `COMMISSION` с пустым `symbol`, модуль `change`; сбой — `OrderFailure`, в лог только тип.
-- [ ] 2.3 `BrokerStore`: таблица `account_fees` (`fee_id` PK, `at`, `amount`, `name`), запись без дублей, чтение на период только на чтение.
-- [ ] 2.4 `process.py`: проход после допуска и раз в 30 минут рядом с комиссиями сделок.
-- [ ] 2.5 `ContourTrades(account_fees=True)` у `finam`: `account_fees` и `net_after_account_fees` в `…/performance`.
+- [x] 2.1 `TradingLink.account_fees` — необязательная фабрика источника; у Т-Инвест `None`.
+- [x] 2.2 `finam/account_fees.py` и `FinamPort.account_fees(since)`: `Transactions`, `COMMISSION` с пустым `symbol`, модуль `change`; сбой — `OrderFailure`, в лог только тип.
+- [x] 2.3 `BrokerStore`: таблица `account_fees` (`fee_id` PK, `at`, `amount`, `name`), запись без дублей, чтение на период только на чтение.
+- [x] 2.4 `process.py`: проход после допуска и раз в 30 минут рядом с комиссиями сделок.
+- [x] 2.5 `ContourTrades(account_fees=True)` у `finam`: `account_fees` и `net_after_account_fees` в `…/performance`.
 
 ## 3. API и документация
 
-- [ ] 3.1 `docs/api/openapi.yaml` 2.17.0:
+- [x] 3.1 `docs/api/openapi.yaml` 2.17.0:
   - `FinamComparison` и `BrokerMoney`;
   - поля итогов `account_fees`, `net_after_account_fees`;
   - маршрут `/api/v1/finam/comparison`;
   - описание переноса и копирования двумя командами.
-- [ ] 3.2 `docs/api/README.md`: сравнение брокеров, расход счёта, перенос и копирование.
+- [x] 3.2 `docs/api/README.md`: сравнение брокеров, расход счёта, перенос и копирование.
 
 ## 4. Автотесты (`tests/unit/`)
 
-- [ ] 4.1 `account/comparison` равен эталону 1.1; `sandbox/comparison` не изменился (прежние тесты).
-- [ ] 4.2 Сравнение «Финам ↔ Счёт»:
+- [x] 4.1 `account/comparison` равен эталону 1.1; `sandbox/comparison` не изменился (прежние тесты).
+- [x] 4.2 Сравнение «Финам ↔ Счёт»:
   - пара в обоих;
   - `brokers` с оценкой и после клиринга;
   - проскальзывание стопа;
   - «Счёт» без сделки — `not-seen`.
-- [ ] 4.3 Сравнение «Финам ↔ песочница ↔ эмуляция»:
+- [x] 4.3 Сравнение «Финам ↔ песочница ↔ эмуляция»:
   - четыре стороны;
   - причины;
   - нет журнала Финама — пусто;
   - `orders = false` — `404`.
-- [ ] 4.4 Дневная комиссия через фейковые заглушки gRPC:
+- [x] 4.4 Дневная комиссия через фейковые заглушки gRPC:
   - только `COMMISSION` без `symbol`;
   - повтор без дублей;
   - сбой без записи;
   - в логе нет номера счёта и JWT.
-- [ ] 4.5 Итоги: `period=day` с комиссией 0,90 → `net_after_account_fees`; у «Счёта» и песочницы полей нет.
-- [ ] 4.6 Перенос и копирование через API:
+- [x] 4.5 Итоги: `period=day` с комиссией 0,90 → `net_after_account_fees`; у «Счёта» и песочницы полей нет.
+- [x] 4.6 Перенос и копирование через API:
   - копия — в обоих составах;
   - перенос — в источнике `no_entries`, открытая сделка остаётся;
   - вне песочницы — `422`, оба состава не тронуты;
   - назначение `orders = false` — `409`.
-- [ ] 4.7 Полный `pytest`, `ruff check src tests run.py`.
+- [x] 4.7 Полный `pytest`, `ruff check src tests run.py`.
+  Сделано 26.11: 4559 passed, `ruff` чистый, `openspec validate --strict` чистый. Эталон 1.1 —
+  `tests/unit/bot/account_comparison_golden.json`, снят на коде Ф3 до правок.
+
+  Изменённые проверки существующих тестов — только из-за изменённых требований:
+  - `test_live_contours`: у `finam` сравнение «да» и расходы счёта (`account_fees`);
+  - `test_launch_control`: версия OpenAPI 2.17.0.
+
+  Фейк биржи Финама (`trading_fake.py`) получил `Transactions` — проверки прежних тестов не менялись.
+  Сравнения в `export_api` — таблица `server.comparisons`; прежнее поле `account_comparison` осталось
+  свойством над ней.
 
 ## 5. UI (`/Users/vladilenaosipova/PycharmProjects/UI`, своя ветка от `feature/ui-finam-orders`)
 

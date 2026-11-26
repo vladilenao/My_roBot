@@ -99,8 +99,10 @@ class ContourTrades:
 
     def __init__(self, *, base: str, journal: Callable[[], Path | None], catalog: dict[str, dict],
                  initial_deposit: object | None = None, clock: Callable[[], datetime] | None = None,
-                 broker_db: Callable[[], Path | None] | None = None) -> None:
+                 broker_db: Callable[[], Path | None] | None = None, account_fees: bool = False) -> None:
         self.base = base
+        # Расходы счёта без сделки в итогах (add-finam-compare): у «Счёта Финам» — дневная комиссия брокера.
+        self.has_account_fees = account_fees and broker_db is not None
         self._journal = journal
         # ``broker.sqlite3`` контура на брокере: стоп-заявки для ``broker_stop`` позиций; None — эмуляция.
         self._broker_db = broker_db
@@ -171,6 +173,11 @@ class ContourTrades:
         trades_query = {"from": [_iso(lower)]} if lower is not None else {}
         if name == "custom":
             trades_query["to"] = [_iso(upper)]
+        extra = {}
+        if self.has_account_fees:
+            fees = self.account_fees(lower, upper)
+            extra = {"account_fees": fees,
+                     "net_after_account_fees": _money(sum(nets, _ZERO) - Decimal(fees["amount"]))}
         return {
             "currency": CURRENCY,
             "period": {"name": name, "from": _iso(lower), "to": _iso(upper)},
@@ -187,8 +194,17 @@ class ContourTrades:
                      "unrealized": _money(open_unrealized), "unrealized_complete": complete},
             "curve": [{"at": _iso(at), "net": _money(net)} for at, net in _thin(full)],
             "curve_now": {"at": _iso(now), "net": _money(full[-1][1] + open_realized + open_unrealized)},
+            **extra,
             "_links": views.links(self=self._href("performance", query), trades=self._href("trades", trades_query)),
         }
+
+    def account_fees(self, lower: datetime | None, upper: datetime) -> dict:
+        """Расход счёта без сделки за ``[lower, upper)`` из ``broker.sqlite3`` контура (add-finam-compare)."""
+        from src.broker_contour.store import read_account_fees
+
+        total = read_account_fees(self._broker_db() if self._broker_db is not None else None, lower, upper)
+        return {"amount": _money(total.amount), "count": total.count, "last_at": _iso(total.last_at),
+                "source": "broker"}
 
     def account(self) -> dict:
         """Виртуальный счёт эмуляции; ``equity`` журнала без переоценки позиций — не отдаётся."""

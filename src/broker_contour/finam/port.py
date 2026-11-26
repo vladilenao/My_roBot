@@ -16,15 +16,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_FLOOR, Decimal
 
 from src.broker_contour.finam import orders
 from src.broker_contour.finam.account import available_cash
 from src.broker_contour.finam.symbols import FUTURE, SHARE, FinamSymbols, SymbolMismatch
-from src.broker_contour.finam.values import decimal_of
-from src.broker_contour.port import (BrokerCallError, BrokerTrade, OrderFailure, OrderReport, StopMatch, StopQuery,
-                                     StopReport)
+from src.broker_contour.finam.values import decimal_of, money_of
+from src.broker_contour.port import (AccountFee, BrokerCallError, BrokerTrade, OrderFailure, OrderReport, StopMatch,
+                                     StopQuery, StopReport)
 from src.finam.proto.google.type import decimal_pb2, interval_pb2
 from src.finam.proto.grpc.tradeapi.v1.accounts import accounts_service_pb2 as accounts_pb2
 from src.finam.proto.grpc.tradeapi.v1.marketdata import marketdata_service_pb2 as marketdata_pb2
@@ -37,6 +37,8 @@ TRADES_CACHE = timedelta(seconds=2)
 TRADES_LIMIT = 1000
 TRADES_LOOKBACK = timedelta(days=1)        # приём заявки неизвестен — сделки за сутки
 TRADES_SLACK = timedelta(minutes=1)
+COMMISSION = accounts_pb2.Transaction.TransactionCategory.COMMISSION
+CENT = Decimal("0.01")
 
 
 def _decimal(value: Decimal) -> decimal_pb2.Decimal:
@@ -173,6 +175,22 @@ class FinamPort:
         items = list(self._call("accounts.Trades", request).trades)
         self._trades = (now, since, items)
         return items
+
+    def account_fees(self, since: datetime) -> list[AccountFee]:
+        """Дневная брокерская комиссия (add-finam-compare): ``Transactions`` ``COMMISSION`` без инструмента."""
+        now = self._now()
+        request = accounts_pb2.TransactionsRequest(account_id=self._account, limit=TRADES_LIMIT,
+                                                   interval=interval_pb2.Interval(start_time=_stamp(since),
+                                                                                  end_time=_stamp(now + TRADES_SLACK)))
+        result = []
+        for item in self._call("accounts.Transactions", request).transactions:
+            if item.transaction_category != COMMISSION or item.symbol or not item.id:
+                continue
+            amount = abs(money_of(item.change)).quantize(CENT)
+            if amount:
+                result.append(AccountFee(f"finam:{item.id}", item.timestamp.ToDatetime(tzinfo=timezone.utc), amount,
+                                         item.transaction_name or "Брокерская комиссия"))
+        return result
 
     # --- StopPort ----------------------------------------------------------------
     def post_stop(self, uid: str, side: str, lots: int, stop_price: Decimal, key: str) -> str:

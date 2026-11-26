@@ -237,6 +237,23 @@ class FeeSource(Protocol):
     def run(self, now: datetime) -> list: ...
 
 
+@dataclass(frozen=True)
+class AccountFee:
+    """Расход счёта без сделки (add-finam-compare): дневная брокерская комиссия; ``amount`` — рубли, больше нуля."""
+
+    fee_id: str                 # <брокер>:<номер операции> — повторное чтение не задваивает
+    at: datetime
+    amount: Decimal
+    name: str
+
+
+@runtime_checkable
+class AccountFeeSource(Protocol):
+    """Необязательная возможность: расходы счёта без сделки в ``broker.sqlite3`` контура; число новых записей."""
+
+    def run(self, now: datetime) -> int: ...
+
+
 class BrokerApi(OrderPort, StopPort, MarketPort, OrderFeed, Protocol):
     """Все порты торговли — для удобства сборки; потребители объявляют свой узкий порт."""
 
@@ -250,6 +267,8 @@ class TradingLink:
     fills_prefix: str                       # номера исполнений <префикс>:<сделка>, <префикс>-order:<заявка>:<лоты>
     margin_every: timedelta                 # как часто перечитывать ГО брокера
     fee_source: Callable[[Callable[[], Any]], FeeSource] | None = None
+    # Расходы счёта без сделки (add-finam-compare): фабрика от ``BrokerStore`` контура; у Т-Инвест нет.
+    account_fees: Callable[[Any], AccountFeeSource] | None = None
 
 
 @runtime_checkable

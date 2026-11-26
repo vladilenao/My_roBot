@@ -71,13 +71,14 @@ def test_status_kind_from_description_not_from_number(tmp_path):
 
 def test_finam_description():
     """«Счёт Финам» (add-finam-contour, решение 12): вид «счёт», свой отпечаток, брокер Финам; заявки — с Ф3
-    (add-finam-orders), сравнения до Ф4 нет."""
+    (add-finam-orders), сравнение и дневная комиссия счёта — с Ф4 (add-finam-compare)."""
     assert live_contour("finam") is FINAM_CONTOUR
     assert (FINAM_CONTOUR.kind, FINAM_CONTOUR.broker, FINAM_CONTOUR.provider, FINAM_CONTOUR.title) == (
         "account", "finam", "finam", "СЧЁТ ФИНАМ")
     assert (FINAM_CONTOUR.token_env, FINAM_CONTOUR.account_id_env) == ("FINAM_SECRET_TOKEN", "FINAM_ACCOUNT_ID")
     assert FINAM_CONTOUR.trading and ACCOUNT_CONTOUR.trading and SANDBOX_CONTOUR.trading
-    assert ACCOUNT_CONTOUR.comparison and not FINAM_CONTOUR.comparison
+    assert ACCOUNT_CONTOUR.comparison and FINAM_CONTOUR.comparison and not SANDBOX_CONTOUR.comparison
+    assert FINAM_CONTOUR.account_fees and not ACCOUNT_CONTOUR.account_fees and not SANDBOX_CONTOUR.account_fees
     assert ACCOUNT_CONTOUR.provider == SANDBOX_CONTOUR.provider == "tinvest"
 
 

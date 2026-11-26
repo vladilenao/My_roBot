@@ -14,6 +14,7 @@ from decimal import Decimal
 
 from src.broker_contour.finam.account import account_rule, capital, read_account
 from src.broker_contour.finam.admission import read_facts
+from src.broker_contour.finam.account_fees import FinamAccountFees
 from src.broker_contour.finam.fees import FILLS_PREFIX, FinamFees
 from src.broker_contour.finam.port import FinamPort
 from src.broker_contour.finam.symbols import FinamSymbols
@@ -57,7 +58,8 @@ class FinamSession:
         """Порты Финама; лоты и шаг — из карточек ядра, поэтому книга цен контура адаптеру не нужна."""
         port = FinamPort(self.transport, self.symbols, account.account_id)
         return TradingLink(api=port, margin_limits=port, fills_prefix=FILLS_PREFIX, margin_every=MARGIN_EVERY,
-                           fee_source=lambda connection: FinamFees(port, connection))
+                           fee_source=lambda connection: FinamFees(port, connection),
+                           account_fees=lambda store: FinamAccountFees(port, store))
 
 
 def adapter(*, secret: str | None, account_id: str | None, catalog_factory: Callable, orders: bool = False,

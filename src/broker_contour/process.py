@@ -324,6 +324,8 @@ class BrokerContour:
         self._account(admitted.snapshot)
         holder: dict = {}
         self._holder = holder
+        # Расходы счёта без сделки (add-finam-compare): дневная комиссия Финама — в broker.sqlite3 контура.
+        holder["account_fees"] = None if link.account_fees is None else link.account_fees(store)
 
         def broker_factory(storage):
             holder["storage"] = storage
@@ -507,6 +509,17 @@ class BrokerContour:
         manager.freeze_instruments({broker.key_for(by_name.get(item, item)) for item in report["frozen"]})
         self._write(frozen=report["frozen"], last_reconcile_at=report["at"])
         self._sync_fees(manager)
+        self._sync_account_fees()
+
+    def _sync_account_fees(self) -> None:
+        """Расходы счёта без сделки (add-finam-compare): источник сам решает, пора ли читать брокера."""
+        source = self._holder.get("account_fees") if self._holder is not None else None
+        if source is None:
+            return
+        try:
+            source.run(self._clock())
+        except Exception as exc:  # noqa: BLE001 — расход счёта не должен останавливать сверку и торговлю
+            log.warning("Расходы счёта не прочитаны (%s)", type(exc).__name__)
 
     def _sync_fees(self, manager) -> None:
         """Настоящие комиссии из операций брокера в журнал сделок (add-account-vs-emulation-report)."""

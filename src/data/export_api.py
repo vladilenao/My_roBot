@@ -84,8 +84,9 @@ class MarketDataExportServer:
         # Отчёт «Песочница против эмуляции» (src.bot.comparison_view.ContourComparison,
         # add-account-vs-emulation-report) или None — ресурс отвечает 404.
         self.comparison = None
-        # Сравнение «Счёт — песочница — эмуляция» (enable-live-trading) или None — ресурс отвечает 404.
-        self.account_comparison = None
+        # Сравнения контуров вида «счёт» (enable-live-trading, add-finam-compare): путь отчёта → отчёт;
+        # пути нет — ресурс отвечает 404.
+        self.comparisons: dict = {}
         # Индикаторы стратегий привязок на свечах базы (src.bot.indicators_view.IndicatorsView, add-indicators-api)
         # или None — ресурс отвечает 404.
         self.indicators = None
@@ -105,6 +106,18 @@ class MarketDataExportServer:
             self.live.pop(views.ACCOUNT, None)
         else:
             self.live[views.ACCOUNT] = resource
+
+    @property
+    def account_comparison(self):
+        """Сравнение «Счёта» (прежнее имя поля): строка таблицы ``comparisons``."""
+        return self.comparisons.get(views.ACCOUNT_COMPARISON)
+
+    @account_comparison.setter
+    def account_comparison(self, report) -> None:
+        if report is None:
+            self.comparisons.pop(views.ACCOUNT_COMPARISON, None)
+        else:
+            self.comparisons[views.ACCOUNT_COMPARISON] = report
 
     def live_resource(self, path: str):
         """Ресурс контура вида «счёт», которому принадлежит путь, или ``None``."""
@@ -280,8 +293,8 @@ class _Handler(BaseHTTPRequestHandler):
         if path == views.SANDBOX or path.startswith(views.SANDBOX + "/"):
             self._sandbox_get(path, query)
             return
-        if path == views.ACCOUNT_COMPARISON and server.account_comparison is not None:
-            self._comparison_get(query, server.account_comparison)
+        if path in server.comparisons:
+            self._comparison_get(query, server.comparisons[path])
             return
         live = server.live_resource(path)
         if live is not None:

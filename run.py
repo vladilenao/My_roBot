@@ -501,7 +501,7 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
                    for base, (spec, supervisor) in live.items()}
     server.trading = _contour_trading(state_dir, sandbox, {base: supervisor for base, (_, supervisor) in live.items()})
     server.comparison = _contour_comparison(server.trading, core_state)
-    server.account_comparison = _account_comparison(server.trading, core_state)
+    server.comparisons = _live_comparisons(server.trading, core_state)
     server.indicators = _indicators_view()
     host, port = server.address
     _say(f"Робот запущен, API: http://{host}:{port}")
@@ -606,6 +606,38 @@ def _account_comparison(trading: dict, core_state):
                              catalog=binding_catalog(SHARE_STRATEGIES, FUTURE_STRATEGIES))
 
 
+def _live_comparisons(trading: dict, core_state) -> dict:
+    """Сравнения контуров вида «счёт» по описаниям (add-finam-compare): путь отчёта → отчёт.
+
+    Отчёт строится у описания со сравнением и включёнными заявками. «Счёт» — прежний отчёт
+    (``_account_comparison``); другой «счёт» сравнивается ещё и со «Счётом» — деньги брокеров на лот."""
+    from src.bot import control_views as views
+    from src.bot.comparison_view import AccountComparison
+    from src.broker_contour import ACCOUNT
+    from src.broker_contour.bindings import binding_catalog
+    from src.broker_contour.contours import LIVE_CONTOURS
+    from src.config import contour_setting
+
+    found = {}
+    account = _account_comparison(trading, core_state)
+    if account is not None:
+        found[views.ACCOUNT_COMPARISON] = account
+    for spec in LIVE_CONTOURS:
+        base = views.live_base(spec.contour_id)
+        if spec.kind != ACCOUNT or spec.contour_id == ACCOUNT or not spec.comparison or base not in trading \
+                or not contour_setting(spec.contour_id, "orders"):
+            continue
+        own = trading[base]
+        found[base + "/comparison"] = AccountComparison(
+            account=own, sandbox=trading[views.SANDBOX], emulation=trading[views.EMULATION],
+            members=lambda contour=spec.contour_id: _active_members(core_state, contour),
+            catalog=binding_catalog(SHARE_STRATEGIES, FUTURE_STRATEGIES), own=spec.contour_id, base=base,
+            peers={ACCOUNT: trading[views.ACCOUNT]} if views.ACCOUNT in trading else None,
+            brokers=ACCOUNT if views.ACCOUNT in trading else None,
+            account_fees=own.account_fees if own.has_account_fees else None)
+    return found
+
+
 def _indicators_view():
     """Индикаторы стратегий привязок на свечах базы ядра (add-indicators-api): та же конфигурация и глубина,
     что у живого анализа."""
@@ -635,9 +667,18 @@ def _contour_trading(state_dir, sandbox, live=None):
                                      catalog=catalog, broker_db=lambda: sandbox.directory / BROKER_DATABASE_FILE),
         **{base: ContourTrades(base=base, journal=lambda supervisor=supervisor: supervisor.directory / DATABASE_FILE,
                                catalog=catalog,
-                               broker_db=lambda supervisor=supervisor: supervisor.directory / BROKER_DATABASE_FILE)
+                               broker_db=lambda supervisor=supervisor: supervisor.directory / BROKER_DATABASE_FILE,
+                               account_fees=_has_account_fees(supervisor.contour_id))
            for base, supervisor in (live or {}).items()},
     }
+
+
+def _has_account_fees(contour_id: str) -> bool:
+    """Расходы счёта без сделки в итогах контура — по описанию (add-finam-compare)."""
+    from src.broker_contour.contours import live_contour
+
+    spec = live_contour(contour_id)
+    return spec is not None and spec.account_fees
 
 
 def _contour_comparison(trading: dict, core_state):
