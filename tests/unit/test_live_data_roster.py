@@ -7,6 +7,7 @@ import tomllib
 import pytest
 
 import src.config as config
+from src.catalog.validation import expand_tables
 from src.data.ingestion_settings import MarketDataSettings
 from src.decision.filters.triple_screen import TripleScreenParams, tf_hierarchy
 from src.history.warmup import live_data_requirements
@@ -19,7 +20,6 @@ def test_shipped_roster_fits_live_data_limits(monkeypatch):
     # Каждый ticker/family здесь один UID.
     with (Path(__file__).resolve().parents[2] / "default.toml").open("rb") as source:
         settings = tomllib.load(source)
-    monkeypatch.setattr(config, "TIMEFRAME", settings["robot"]["timeframe"])
     monkeypatch.setattr("src.history.warmup.get_strategy",
                         lambda name, profile: SimpleNamespace(required_history=lambda: 1))
     params = TripleScreenParams.from_config(settings["strategies"]["filter"]["triple_screen"])
@@ -28,7 +28,7 @@ def test_shipped_roster_fits_live_data_limits(monkeypatch):
     roster = set()
     instruments = []
     for kind in ("share", "future"):
-        assignments = config._to_assignments(settings["strategies"][kind])
+        assignments = expand_tables(settings["strategies"][kind], settings["robot"]["timeframe"], ladder)
         for ticker, bindings in assignments.items():
             uid = f"{kind}:{ticker}"
             instruments.append(uid)

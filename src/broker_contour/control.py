@@ -27,16 +27,6 @@ WARMING, TRADING, DRAINING, CLOSING, REJECTED = "warming", "trading", "draining"
 RUNNING = "running"
 
 
-def assignment_index(share_strategies: dict, future_strategies: dict) -> dict:
-    """``id`` привязки → (вид, ключ словаря конфигурации, ``Assignment``)."""
-    index = {}
-    for kind, strategies in (("share", share_strategies), ("future", future_strategies)):
-        for key, items in strategies.items():
-            for item in items:
-                index[item.id] = (kind, key, item)
-    return index
-
-
 class BrokerControl:
     def __init__(self, *, core_db, contour_id: str, index: dict, strategies: tuple[dict, dict],
                  request_stop: Callable[[str], None], status: Callable[..., None],

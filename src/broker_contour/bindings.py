@@ -8,19 +8,13 @@
 from __future__ import annotations
 
 from src.assembly.core_state import Member
+from src.catalog.model import binding_cards
 from src.instruments.futures import FAMILIES, assignment_family, family_for
 
 
 def binding_catalog(share_strategies: dict, future_strategies: dict) -> dict[str, dict]:
     """Все привязки конфигурации: ``id`` → карточка, в порядке конфигурации."""
-    catalog: dict[str, dict] = {}
-    for instrument_type, strategies in (("share", share_strategies), ("future", future_strategies)):
-        for instrument, assignments in strategies.items():
-            for item in assignments:
-                catalog[item.id] = {"id": item.id, "instrument": instrument, "instrument_type": instrument_type,
-                                    "strategy": str(item.strategy), "management": item.management,
-                                    "filter": item.filter_profile, "timeframe": item.timeframe}
-    return catalog
+    return binding_cards(share_strategies, future_strategies)
 
 
 def binding_brief(card: dict) -> dict:

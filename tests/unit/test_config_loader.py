@@ -2,7 +2,7 @@ import sys
 
 import pytest
 
-from src.config_loader import ConfigError, app_dir, load_config, validate_triple_screen_hierarchy
+from src.config_loader import ConfigError, app_dir, catalog_errors, load_config, validate_triple_screen_hierarchy
 from src.strategies.contracts import Assignment
 
 
@@ -765,23 +765,35 @@ class TestHybridStrategyAssignments:
             load_config(_defaults(), config_file=cfg)
 
 
+def _to_assignments(raw):
+    """Раскрытие таблиц привязок, как у источника справочника из конфигурации (src.catalog)."""
+    from src.catalog.validation import expand_tables
+    from src.config import TIMEFRAME, TIMEFRAMES
+
+    with catalog_errors():
+        return expand_tables(raw, TIMEFRAME, tuple(TIMEFRAMES))
+
+
+def _validate_global_assignment_ids(*sources):
+    from src.catalog.validation import validate_global_ids
+
+    with catalog_errors():
+        validate_global_ids(*sources)
+
+
 class TestToAssignments:
-    """Каскад гибридной записи в типизированные Assignment (config.py)."""
+    """Каскад гибридной записи в типизированные Assignment (src.catalog.validation.expand_tables)."""
 
     @staticmethod
     def _table(strategies, timeframe=None):
         return {"strategies": strategies, "timeframe": timeframe}
 
     def test_explicit_entry_preserves_identity_and_default_priority(self):
-        from src.config import _to_assignments
-
         assert _to_assignments({"SBER": self._table([{"id": "share-flat", "name": "flat_triangle", "management": "levels_rr"}])}) == {
             "SBER": [Assignment(id="share-flat", strategy="flat_triangle", management="levels_rr", filter_profile="basic_levels", timeframe="1h")]
         }
 
     def test_inline_table_overrides_profile(self):
-        from src.config import _to_assignments
-
         result = _to_assignments(
             {"ED": self._table([{"id": "ed-flat", "name": "flat_triangle", "management": "levels_rr", "filter": "raw"}])}
         )
@@ -789,15 +801,11 @@ class TestToAssignments:
         assert result["ED"] == [Assignment(id="ed-flat", strategy="flat_triangle", management="levels_rr", filter_profile="raw", timeframe="1h")]
 
     def test_inline_table_without_filter_gets_default_profile(self):
-        from src.config import _to_assignments
-
         result = _to_assignments({"ED": self._table([{"id": "ed-flat", "name": "flat_triangle", "management": "levels_rr"}])})
 
         assert result["ED"][0].filter_profile == "basic_levels"
 
     def test_duplicate_names_with_distinct_profiles(self):
-        from src.config import _to_assignments
-
         result = _to_assignments(
             {"SBER": self._table([{"id": "sber-macd-raw", "name": "macd_rsi_stoch", "management": "levels_rr", "filter": "raw"}, {"id": "sber-macd-basic", "name": "macd_rsi_stoch", "management": "levels_rr"}])}
         )
@@ -806,8 +814,6 @@ class TestToAssignments:
         assert [a.filter_profile for a in result["SBER"]] == ["raw", "basic_levels"]
 
     def test_duplicate_assignment_id_is_rejected_across_instruments(self):
-        from src.config import _to_assignments
-
         with pytest.raises(ConfigError, match="повторяющийся id"):
             _to_assignments({
                 "SBER": self._table([{"id": "shared", "name": "macd_rsi_stoch", "management": "levels_rr"}]),
@@ -815,7 +821,6 @@ class TestToAssignments:
             })
 
     def test_duplicate_assignment_id_across_sources_is_rejected(self):
-        from src.config import _to_assignments, _validate_global_assignment_ids
 
         share = _to_assignments({"SBER": self._table([{"id": "shared", "name": "macd_rsi_stoch", "management": "levels_rr"}])})
         future = _to_assignments({"ED": self._table([{"id": "shared", "name": "flat_triangle", "management": "levels_rr"}])})
@@ -824,8 +829,6 @@ class TestToAssignments:
             _validate_global_assignment_ids(share, future)
 
     def test_inline_tf_beats_ticker_timeframe(self):
-        from src.config import _to_assignments
-
         result = _to_assignments(
             {"SBER": self._table([{"id": "sber-macd", "name": "macd_rsi_stoch", "management": "levels_rr", "tf": "15m"}], timeframe="1h")}
         )
@@ -833,15 +836,11 @@ class TestToAssignments:
         assert result["SBER"][0].timeframe == "15m"
 
     def test_ticker_timeframe_beats_global(self):
-        from src.config import _to_assignments
-
         result = _to_assignments({"SBER": self._table([{"id": "sber-flat", "name": "flat_triangle", "management": "levels_rr"}], timeframe="15m")})
 
         assert result["SBER"][0].timeframe == "15m"
 
     def test_inline_tf_falls_back_to_ticker_then_global(self):
-        from src.config import _to_assignments
-
         result = _to_assignments(
             {"SBER": self._table([{"id": "sber-macd", "name": "macd_rsi_stoch", "management": "levels_rr", "filter": "raw"}], timeframe="5m")}
         )
@@ -849,14 +848,10 @@ class TestToAssignments:
         assert result["SBER"][0].timeframe == "5m"
 
     def test_invalid_inline_tf_raises_with_allowed_list(self):
-        from src.config import _to_assignments
-
         with pytest.raises(ConfigError, match="2h"):
             _to_assignments({"SBER": self._table([{"id": "sber-macd", "name": "macd_rsi_stoch", "management": "levels_rr", "tf": "2h"}])})
 
     def test_invalid_ticker_timeframe_raises(self):
-        from src.config import _to_assignments
-
         with pytest.raises(ConfigError, match="2h"):
             _to_assignments({"SBER": self._table([{"id": "sber-flat", "name": "flat_triangle", "management": "levels_rr"}], timeframe="2h")})
 
@@ -956,7 +951,7 @@ class TestTripleScreenHierarchyValidation:
 
     def test_config_flow_binding_compatible(self, tmp_path):
         """Интеграция: привязка {filter = triple_screen, tf = 5m} проходит весь путь конфига."""
-        from src.config import _to_assignments, TIMEFRAMES, TRIPLE_SCREEN_PARAMS
+        from src.config import TIMEFRAMES, TRIPLE_SCREEN_PARAMS
 
         path = tmp_path / "robot.toml"
         path.write_text(
@@ -979,7 +974,7 @@ class TestTripleScreenHierarchyValidation:
 
     def test_config_flow_binding_incompatible_rejected(self, tmp_path):
         """Интеграция: привязка с tf = 1M отсекается fail-fast на этапе конфига."""
-        from src.config import _to_assignments, TIMEFRAMES, TRIPLE_SCREEN_PARAMS
+        from src.config import TIMEFRAMES, TRIPLE_SCREEN_PARAMS
 
         path = tmp_path / "robot.toml"
         path.write_text(

@@ -29,6 +29,7 @@ from src.broker_contour.orders import ACCEPTED, PARTIAL
 from src.broker_contour.port import AccountSnapshot, BrokerCallError, BrokerOutage, BrokerSession, TradingSession
 from src.broker_contour.reconcile import JournalView, Reconciler
 from src.broker_contour.store import BROKER_DATABASE_FILE, BrokerStore
+from src.catalog import BindingCatalog
 from src.logging_setup import get_logger, register_secrets
 
 log = get_logger(__name__)
@@ -76,6 +77,8 @@ class BrokerContourSettings:
     channel_id: str | None
     channel_env: str
     reconcile_every_secs: float
+    # Снимок справочника привязок (refactor-binding-catalog): индекс ``id → привязка`` для состава.
+    catalog: BindingCatalog
     step_secs: float = STEP_SECS
     orders: bool = False
     exit_policy: object = None
@@ -295,13 +298,12 @@ class BrokerContour:
     def _serve_trading(self, session: TradingSession, store: BrokerStore, admitted) -> int:
         from src.assembly.contour import BrokerTrading
         from src.broker_contour.broker import ExitPolicy, LiveBroker
-        from src.broker_contour.control import BrokerControl, assignment_index
+        from src.broker_contour.control import BrokerControl
         from src.broker_contour.guards import Guards, GuardStore
         from src.broker_contour.orders import OrderLedger
         from src.broker_contour.prices import PriceBook
         from src.broker_contour.stops import StopLedger
         from src.broker_contour.stream import OrderStream
-        from src.config import FUTURE_STRATEGIES, SHARE_STRATEGIES
         from src.trade_management.manager import _entry_ttl_seconds
 
         settings = self.settings
@@ -343,10 +345,11 @@ class BrokerContour:
             holder["fees"] = None if link.fee_source is None else link.fee_source(lambda: storage.connection)
             return broker
 
+        # Свои изменяемые словари стратегий: в них управление кладёт привязки состава контура.
         strategies: tuple[dict, dict] = ({}, {})
         control = BrokerControl(
             core_db=settings.core_db, contour_id=settings.contour_id,
-            index=assignment_index(SHARE_STRATEGIES, FUTURE_STRATEGIES), strategies=strategies,
+            index=settings.catalog.index(), strategies=strategies,
             request_stop=self._stop.request, status=self._write, poll=lambda: self._poll(holder, session, account,
                                                                                          reconciler),
             broker_busy=lambda: holder["broker"].busy() if "broker" in holder else False,

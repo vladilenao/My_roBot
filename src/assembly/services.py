@@ -12,13 +12,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, Mapping, Protocol
 
-from src.config import ACTIVE_TIMEFRAMES
+from src.catalog import BindingCatalog
 from src.instruments.model import Instrument
 
 
-def _timeframes() -> list[str]:
-    """Активные ТФ привязок плюс базовый 1m защиты — общий ритм служб и контура."""
-    return sorted(set(ACTIVE_TIMEFRAMES) | {"1m"})
+def _timeframes(catalog: BindingCatalog) -> list[str]:
+    """Активные ТФ привязок справочника плюс базовый 1m защиты — общий ритм служб и контура."""
+    return sorted(set(catalog.active_timeframes) | {"1m"})
 
 
 @dataclass(frozen=True)

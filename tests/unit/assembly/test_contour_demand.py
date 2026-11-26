@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from src.config import BINDING_CATALOG
 from src.assembly import core as core_module
 from src.assembly.contracts import instrument_payload
 from src.assembly.demand import ContourDemandPoller, merge_demand, merge_obligations
@@ -132,6 +133,7 @@ def test_run_contour_writes_launch_without_secrets_and_tracks_state(tmp_path, mo
         "SBER": ContractMeta("SBER", 0.01, 0.1, 0.0, 0.0)})
     monkeypatch.setattr(core_module, "trading_enabled", lambda: True)
     live = core_module.LiveCore.__new__(core_module.LiveCore)
+    live.catalog = BINDING_CATALOG
     live.state_dir = tmp_path
     live.client_provider = None
     live.request_budget = None
@@ -197,6 +199,7 @@ def test_relaunch_after_stop_starts_new_process_without_second_serve(tmp_path, m
         item.ticker: ContractMeta(item.ticker, 0.01, 0.1, 0.0, 0.0) for item in instruments})
     monkeypatch.setattr(core_module, "trading_enabled", lambda: True)
     live = core_module.LiveCore.__new__(core_module.LiveCore)
+    live.catalog = BINDING_CATALOG
     live.state_dir = tmp_path
     live.client_provider = None
     live.request_budget = None
@@ -209,7 +212,7 @@ def test_relaunch_after_stop_starts_new_process_without_second_serve(tmp_path, m
     served = []
     monkeypatch.setattr(core_module.LiveCore, "serve", lambda self, demand: served.append(demand) or None)
     monkeypatch.setattr(core_module.LiveCore, "start_clusters", lambda self: None)
-    monkeypatch.setattr(core_module, "_pattern_pairs", lambda instruments: tuple((item, "1h") for item in instruments))
+    monkeypatch.setattr(core_module, "_pattern_pairs", lambda instruments, catalog: tuple((item, "1h") for item in instruments))
     store = CoreStateStore(tmp_path / "core.sqlite3")
     control = LaunchControl(core_state=store, contour_dir=tmp_path / "contours" / "emulation")
     launches = iter([([NG], "api", "--mode emulation --instruments NG-12.26"), None])

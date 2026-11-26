@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
+from src.catalog.model import instrument_assignments as _instrument_assignments
 from src.data.timeutil import to_naive
 from src.logging_setup import get_logger
 from src.scheduler.timing import CandleScheduler
@@ -217,15 +218,8 @@ def check_right_boundary(pair, *, start, boundary, load_candles, client_provider
 
 
 def instrument_assignments(instrument, share_strategies: dict, future_strategies: dict) -> list:
-    """Привязки стратегий инструмента: фьючерс — по семейству, акция — по тикеру."""
-    if instrument.instrument_type == "future":
-        from src.instruments.futures import FAMILIES, assignment_family
-        family = assignment_family(instrument.ticker, getattr(instrument, "short_name", None),
-                                   getattr(instrument, "family", None))
-        if family is not None:
-            return list(future_strategies.get(family, future_strategies.get(FAMILIES[family][0], [])))
-        return list(future_strategies.get(instrument.ticker[:2].upper(), []))
-    return list(share_strategies.get(instrument.ticker, []))
+    """Привязки стратегий инструмента: фьючерс — по семейству, акция — по тикеру (``src.catalog``)."""
+    return list(_instrument_assignments(instrument, share_strategies, future_strategies))
 
 
 def active_pairs(

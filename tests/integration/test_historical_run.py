@@ -17,7 +17,8 @@ from t_tech.invest.schemas import CandleInterval
 
 import run
 from src.assembly.history_runs import prepare_import
-from src.assembly import contour, history, services
+from src.assembly import contour, history
+from src.catalog import BindingCatalog
 from src.data.timeutil import to_naive
 from src.history.preflight import PreflightReport
 from src.history.report import REPORT_JSON, REPORT_TXT
@@ -231,13 +232,9 @@ INSTRUMENT = (NAME, TICKER, "future", NAME)
 
 def _assignment_patch():
     return (
-        patch.object(run, "FUTURE_STRATEGIES", {TICKER[:2]: [ASSIGNMENT]}, create=True),
-        patch.object(run, "SHARE_STRATEGIES", {}, create=True),
-        patch.object(contour, "FUTURE_STRATEGIES", {TICKER[:2]: [ASSIGNMENT]}),
-        patch.object(contour, "SHARE_STRATEGIES", {}),
+        patch.object(run, "BINDING_CATALOG", BindingCatalog.from_mappings({}, {TICKER[:2]: [ASSIGNMENT]})),
         patch.object(run, "_strategy_map", return_value={"always_buy": AlwaysBuyStrategy()}),
         patch.object(contour, "_strategy_map", return_value={"always_buy": AlwaysBuyStrategy()}),
-        patch.object(services, "ACTIVE_TIMEFRAMES", frozenset({TF})),
     )
 
 

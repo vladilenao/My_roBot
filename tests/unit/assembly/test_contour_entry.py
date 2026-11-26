@@ -37,7 +37,7 @@ def test_contour_runs_on_feed_with_launch_file(data_dir, monkeypatch):
     seen = {}
 
     class FakeServices:
-        def __init__(self, store, *, contour_id, data_dir, tracks_obligations, poll_seconds):
+        def __init__(self, store, *, contour_id, data_dir, tracks_obligations, catalog, poll_seconds):
             seen.update(contour_id=contour_id, data_dir=data_dir, store=store.path.name)
 
         def serve(self, demand):

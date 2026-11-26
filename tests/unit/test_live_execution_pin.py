@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 
 from src.assembly import contour
+from src.catalog import BindingCatalog
 from src.data.cache import MarketDataCache
 from src.data.market_store import MarketDataStore
 from src.data.request_budget import RequestBudget
@@ -45,7 +46,7 @@ def setup(tmp_path, boundaries=None):
     ), patch("src.broker.create_addressable_journal_broker", return_value=broker), patch(
         "src.trade_management.manager.TradeManager", return_value=MagicMock()
     ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch("src.assembly.contour.print_contract_metadata"), patch("src.assembly.contour._risk_limits"):
-        runtime = contour._build_runtime([instrument], cache, MagicMock(), tmp_path)
+        runtime = contour._build_runtime([instrument], cache, MagicMock(), tmp_path, catalog=BindingCatalog())
     return cache, store, broker, runtime, instrument
 
 

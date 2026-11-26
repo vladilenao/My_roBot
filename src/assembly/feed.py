@@ -17,7 +17,8 @@ from pathlib import Path
 
 from src.assembly.contracts import instrument_payload
 from src.assembly.services import ContourDemand, _timeframes
-from src.config import CATCH_UP_BARS, CLUSTERS_ENABLED, MARKET_DATA_SETTINGS, SLEEP_SECONDS
+from src.catalog import BindingCatalog
+from src.config import CATCH_UP_BARS, MARKET_DATA_SETTINGS, SLEEP_SECONDS
 from src.data.follower import FeedReader, FollowerMarketDataCache
 from src.data.market_store import CONTOUR_CONSUMER_PREFIX, SOURCE_TBANK
 from src.data.reconciliation import MarketDataReconciler
@@ -82,17 +83,18 @@ class FeedMarketServices:
     """``MarketServices`` процесса контура: кэш из ленты, потребности строками в базе."""
 
     def __init__(self, market_store, *, contour_id: str, data_dir: Path, tracks_obligations: bool,
-                 poll_seconds: float = 1.0, timeline=None, market_calendar=None) -> None:
+                 catalog: BindingCatalog, poll_seconds: float = 1.0, timeline=None, market_calendar=None) -> None:
         from src.market_calendar.service import MarketCalendar, StoredScheduleSource
         from src.scheduler.timing import MultiTimeframeScheduler
 
         settings = MARKET_DATA_SETTINGS
         self.contour_id = contour_id
+        self.catalog = catalog
         self.market_store = market_store
         self.data_dir = Path(data_dir)
         self.request_budget = None
         self.timeline = timeline or MultiTimeframeScheduler(
-            timeframes=_timeframes(), sleep_secs=SLEEP_SECONDS, catch_up_bars=CATCH_UP_BARS)
+            timeframes=_timeframes(catalog), sleep_secs=SLEEP_SECONDS, catch_up_bars=CATCH_UP_BARS)
         self.market_calendar = market_calendar or MarketCalendar(
             market_store, StoredScheduleSource(market_store), schedule_max_age_secs=settings.schedule_max_age_secs)
         reconciler = MarketDataReconciler(
@@ -122,7 +124,7 @@ class FeedMarketServices:
 
     def cluster_gate(self, state_dir):
         """Вердикт по кэшу контура; хранилище кластеров ядра — только чтение (D7)."""
-        if not CLUSTERS_ENABLED:
+        if not self.catalog.clusters_enabled:
             return None
         from src.clusters.gate import ClusterGate, store_candles
         from src.clusters.store import FILE_NAME, ClusterEventStore

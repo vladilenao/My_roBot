@@ -20,8 +20,7 @@ from src.config import (
     MARKET_DATA_EXPORT_TOKEN,
     ROBOT_CONTROL_TOKEN,
     MARKET_STRUCTURE_REDIS_PASSWORD,
-    FUTURE_STRATEGIES,
-    SHARE_STRATEGIES,
+    BINDING_CATALOG,
     TINKOFF_TOKEN,
     TINKOFF_SANDBOX_TOKEN,
     TINKOFF_TRADE_TOKEN,
@@ -48,6 +47,7 @@ from src.config import (
     HISTORICAL_ROLLOVER,
 )
 from src.api.client import client_context
+from src.catalog import BindingCatalog
 from src.api.emulator_client import EmulatorClientProvider, EmulatorError
 from src.bot.launch import (
     MODE_EMULATION,
@@ -63,7 +63,7 @@ from src.bot.launch import (
     resolve_emulation,
     resolve_history,
 )
-from src.assembly.contour import ContourSettings, TradingContour, _family_warmup, _strategy_map
+from src.assembly.contour import ContourSettings, TradingContour, _strategy_map, family_warmup
 from src.assembly.core import CoreStarter, LiveCore, _say
 from src.assembly.history import HistoricalMarketServices
 from src.assembly.history_runs import HistoryRuns, PreflightOutcome, clear_attempt, refusal_reason
@@ -95,6 +95,12 @@ _SECRETS = (TINKOFF_TOKEN, TELEGRAM_BOT_TOKEN, CLOUDFLARE_URL,
             TINKOFF_SANDBOX_TOKEN, sandbox_bot_token(),
             TINKOFF_TRADE_TOKEN, TINKOFF_ACCOUNT_ID, account_bot_token(),
             FINAM_SECRET_TOKEN, FINAM_ACCOUNT_ID, FINAM_DEMO_SECRET_TOKEN, FINAM_DEMO_ACCOUNT_ID)
+
+
+def _catalog() -> BindingCatalog:
+    """Снимок справочника инструментов и привязок (refactor-binding-catalog): точка сборки берёт его
+    здесь и передаёт ядру, службам, контурам и API; модули ``src/`` глобалы привязок не читают."""
+    return BINDING_CATALOG
 
 
 def _live_contour_secrets() -> tuple:
@@ -198,12 +204,12 @@ def _run_contour(kind: str, args=()) -> int:
     pulse.start()
     instruments = [instrument_from_payload(item) for item in launch["instruments"]]
     services = FeedMarketServices(MarketDataStore(data_dir / MARKET_DATA_DATABASE_FILE), contour_id=kind,
-                                  data_dir=data_dir, tracks_obligations=trading_enabled(),
+                                  data_dir=data_dir, tracks_obligations=trading_enabled(), catalog=_catalog(),
                                   poll_seconds=CONTOURS_FEED_POLL_SECS)
     contour = TradingContour(ContourSettings(
         kind=kind, state_dir=directory, channel_names=None, clock=None,
         session=StoppableRunSession(stop.requested), client_provider=None, instruments=instruments,
-        contracts=contracts_from_payload(launch.get("contracts") or {}), control=control,
+        catalog=_catalog(), contracts=contracts_from_payload(launch.get("contracts") or {}), control=control,
         portfolio_pct=_contour_portfolio_pct(kind), commission_pct=_contour_commission_pct(kind),
     ), services)
     try:
@@ -279,7 +285,7 @@ def _run_broker_contour(contour_id: str) -> int:
         account_id_env=spec.account_id_env,
         bot_token=contour_env(contour_id, "telegram_bot_env"), bot_env=setting("telegram_bot_env"),
         channel_id=contour_env(contour_id, "telegram_channel_env"), channel_env=setting("telegram_channel_env"),
-        reconcile_every_secs=setting("reconcile_every_min") * 60)
+        reconcile_every_secs=setting("reconcile_every_min") * 60, catalog=_catalog())
     bus, channels = EventBus(), []
     if settings.bot_token and settings.channel_id:
         channels = build_channels(bot_token=settings.bot_token, channel_id=settings.channel_id, directory=directory,
@@ -361,12 +367,12 @@ def _broker_trading_factory(kind: str, directory: Path, data_dir: Path, launch: 
 
         instruments = [instrument_from_payload(item) for item in launch.get("instruments") or ()]
         services = FeedMarketServices(MarketDataStore(data_dir / MARKET_DATA_DATABASE_FILE), contour_id=kind,
-                                      data_dir=data_dir, tracks_obligations=True,
+                                      data_dir=data_dir, tracks_obligations=True, catalog=_catalog(),
                                       poll_seconds=CONTOURS_FEED_POLL_SECS)
         contour = TradingContour(ContourSettings(
             kind=kind, state_dir=directory, channel_names=None, clock=None,
             session=StoppableRunSession(stop.requested), client_provider=None, instruments=instruments,
-            contracts=contracts_from_payload(launch.get("contracts") or {}), control=control,
+            catalog=_catalog(), contracts=contracts_from_payload(launch.get("contracts") or {}), control=control,
             strategies=strategies, broker_trading=trading, bus=bus,
             portfolio_pct=_contour_portfolio_pct(kind), commission_pct=_contour_commission_pct(kind)), services)
         return _BrokerTradingPart(contour, services)
@@ -472,16 +478,16 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
     pulse = CorePulseWriter(core_state, pid=os.getpid(), version=__version__, interval=CONTOURS_HEARTBEAT_SECS)
     pulse.start()
     control = LaunchControl(core_state=core_state, contour_dir=contour_dir(state_dir, MODE_EMULATION),
-                            log_file=LOGGING_FILE, share_strategies=SHARE_STRATEGIES,
-                            future_strategies=FUTURE_STRATEGIES)
+                            log_file=LOGGING_FILE, share_strategies=_catalog().share,
+                            future_strategies=_catalog().future)
     control.accept_commands()
     history = HistoryRuns(core_state, state_dir, max_runs=CONTOURS_MAX_HISTORY_RUNS, version=__version__,
-                          heartbeat_timeout=CONTOURS_HEARTBEAT_TIMEOUT_SECS, share_strategies=SHARE_STRATEGIES,
-                          future_strategies=FUTURE_STRATEGIES, log_file=LOGGING_FILE,
+                          heartbeat_timeout=CONTOURS_HEARTBEAT_TIMEOUT_SECS, share_strategies=_catalog().share,
+                          future_strategies=_catalog().future, log_file=LOGGING_FILE,
                           provider_factory=EmulatorClientProvider, say=_say, checker=_history_preflight)
     history.recover()
     control.history = history
-    core = LiveCore(state_dir, client_provider)
+    core = LiveCore(state_dir, client_provider, catalog=_catalog())
     core.pulse = pulse
     core.starter = CoreStarter(core, token_required=client_provider is None)
     control.core_status = core.core_snapshot
@@ -582,7 +588,7 @@ def _account_control(spec, supervisor, core_state, resolve_binding=None):
 
         extras = fee_probe_extras         # разведка комиссий на чужих сделках — только у Т-Инвест
     return AccountControl(kind=supervisor.contour_id, core_state=core_state, supervisor=supervisor,
-                          share_strategies=SHARE_STRATEGIES, future_strategies=FUTURE_STRATEGIES,
+                          share_strategies=_catalog().share, future_strategies=_catalog().future,
                           emulation_members=emulation_members, log_file=LOGGING_FILE,
                           resolve_binding=resolve_binding, orders_enabled=bool(contour_setting(spec.contour_id, "orders")),
                           sandbox_members=lambda: _active_members(core_state, SANDBOX),
@@ -596,14 +602,13 @@ def _account_comparison(trading: dict, core_state):
     from src.bot import control_views as views
     from src.bot.comparison_view import AccountComparison
     from src.broker_contour import ACCOUNT
-    from src.broker_contour.bindings import binding_catalog
     from src.config import CONTOUR_ACCOUNT_ORDERS
 
     if not CONTOUR_ACCOUNT_ORDERS or views.ACCOUNT not in trading:
         return None
     return AccountComparison(account=trading[views.ACCOUNT], sandbox=trading[views.SANDBOX],
                              emulation=trading[views.EMULATION], members=lambda: _active_members(core_state, ACCOUNT),
-                             catalog=binding_catalog(SHARE_STRATEGIES, FUTURE_STRATEGIES))
+                             catalog=_catalog().cards())
 
 
 def _indicators_view():
@@ -612,7 +617,7 @@ def _indicators_view():
     from src.bot.indicators_view import IndicatorsView
     from src.config import ANALYSIS_DEPTH, TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
 
-    return IndicatorsView(share_strategies=SHARE_STRATEGIES, future_strategies=FUTURE_STRATEGIES,
+    return IndicatorsView(share_strategies=_catalog().share, future_strategies=_catalog().future,
                           strategy_map=_strategy_map(), profiles=TRADE_MANAGEMENT_PROFILES,
                           triple_screen=TRIPLE_SCREEN_PARAMS, ladder=tuple(TIMEFRAMES), depth=ANALYSIS_DEPTH)
 
@@ -622,11 +627,10 @@ def _contour_trading(state_dir, sandbox, live=None):
     (add-contour-trades-api, add-finam-contour); ``live`` — базовый путь → надзиратель."""
     from src.bot import control_views as views
     from src.bot.trades_view import ContourTrades
-    from src.broker_contour.bindings import binding_catalog
     from src.broker_contour.store import BROKER_DATABASE_FILE
     from src.config import DATABASE_FILE, INITIAL_DEPOSIT
 
-    catalog = binding_catalog(SHARE_STRATEGIES, FUTURE_STRATEGIES)
+    catalog = _catalog().cards()
     emulation = contour_dir(state_dir, MODE_EMULATION) / DATABASE_FILE
     return {
         views.EMULATION: ContourTrades(base=views.EMULATION, journal=lambda: emulation, catalog=catalog,
@@ -645,14 +649,13 @@ def _contour_comparison(trading: dict, core_state):
     from src.bot import control_views as views
     from src.bot.comparison_view import ContourComparison
     from src.broker_contour import SANDBOX
-    from src.broker_contour.bindings import binding_catalog
 
     def members() -> set[str]:
         desired = core_state.desired(SANDBOX)
         return set() if desired is None else {member.key for member in desired.members if member.active}
 
     return ContourComparison(emulation=trading[views.EMULATION], sandbox=trading[views.SANDBOX], members=members,
-                             catalog=binding_catalog(SHARE_STRATEGIES, FUTURE_STRATEGIES))
+                             catalog=_catalog().cards())
 
 
 def _binding_resolver(core):
@@ -712,7 +715,7 @@ def _sandbox_control(supervisor, core_state, resolve_binding=None):
         return () if desired is None else desired.members
 
     return SandboxControl(kind=supervisor.contour_id, core_state=core_state, supervisor=supervisor,
-                          share_strategies=SHARE_STRATEGIES, future_strategies=FUTURE_STRATEGIES,
+                          share_strategies=_catalog().share, future_strategies=_catalog().future,
                           emulation_members=emulation_members, log_file=LOGGING_FILE,
                           resolve_binding=resolve_binding)
 
@@ -777,7 +780,7 @@ def _run_history(start, end, pause, request: LaunchRequest | None = None, *, sta
     на том же снимке эмулятора — сверку импорта сделал робот до старта.
     """
     for _ in range(2):
-        clock = HistoricalClock(start, end, smallest_period(_timeframes()), pause)
+        clock = HistoricalClock(start, end, smallest_period(_timeframes(_catalog())), pause)
         session = build_run_session(MODE_HISTORY, clock)
         if progress is not None:
             progress.attach(clock, session)
@@ -805,7 +808,7 @@ def _warmup_bars() -> int:
     from src.strategies.registry import get_strategy
 
     needed = 1
-    for assignments in (SHARE_STRATEGIES, FUTURE_STRATEGIES):
+    for assignments in _catalog().strategies:
         for group in assignments.values():
             for assignment in group:
                 config = _strategy_map().get(assignment.strategy)
@@ -951,11 +954,12 @@ def _launch(
     if selection is None:
         _preload_history_schedule(market_calendar, selection, instruments, session)
 
-    services = HistoricalMarketServices(state_dir, clock, provider, market_calendar, report.boundaries)
+    services = HistoricalMarketServices(state_dir, clock, provider, market_calendar, report.boundaries,
+                                        catalog=_catalog())
     contour = TradingContour(ContourSettings(
         kind=MODE_HISTORY, state_dir=state_dir, channel_names=channel_names,
         clock=clock, session=session, client_provider=provider, instruments=instruments,
-        market_data_sync=market_data_sync,
+        catalog=_catalog(), market_data_sync=market_data_sync,
     ), services)
     try:
         contour.build()
@@ -1024,15 +1028,15 @@ def _history_check(instruments, *, session, clock, client_provider, state_dir=No
 
     if selection is not None and selection.families:
         report = run_chain_preflight(selection,
-            requirements=_family_warmup, start=session.start, end=session.end,
+            requirements=family_warmup(_catalog()), start=session.start, end=session.end,
             load_candles=load_candles, client_provider=client_provider, clock=clock,
             ping=_source_ping(client_provider),
             coverage=_source_coverage(client_provider),
-            fixed_pairs=active_pairs(selection.fixed, SHARE_STRATEGIES, FUTURE_STRATEGIES),
+            fixed_pairs=active_pairs(selection.fixed, *_catalog().strategies),
             fixed_warmup=_warmup_bars(), calendar_expectation=calendar_expectation)
     else:
         report = run_preflight(
-            active_pairs(instruments, SHARE_STRATEGIES, FUTURE_STRATEGIES),
+            active_pairs(instruments, *_catalog().strategies),
             start=session.start,
             end=session.end,
             warmup_bars=_warmup_bars(),
@@ -1059,7 +1063,7 @@ def _history_preflight(request, provider) -> PreflightOutcome:
     with provider.client_context() as client:
         client.ping()
     start, end, pause = request.start, request.end, request.pause or 0.0
-    clock = HistoricalClock(start, end, smallest_period(_timeframes()), pause)
+    clock = HistoricalClock(start, end, smallest_period(_timeframes(_catalog())), pause)
     resolution = _resolve_request(request, provider, None, clock.now(), history=True)
     if not resolution.ok:
         return PreflightOutcome(start, end, rejections=tuple(
@@ -1067,11 +1071,11 @@ def _history_preflight(request, provider) -> PreflightOutcome:
     instruments = resolution.instruments
     if not isinstance(instruments, HistorySelection):
         instruments = [item if isinstance(item, Instrument) else normalize_instrument(item) for item in instruments]
-    bindings = selection_bindings(instruments, SHARE_STRATEGIES, FUTURE_STRATEGIES)
+    bindings = selection_bindings(instruments, *_catalog().strategies)
     notices: list[str] = []
     shift_notes: tuple = ()
     for attempt in range(2):
-        clock = HistoricalClock(start, end, smallest_period(_timeframes()), pause)
+        clock = HistoricalClock(start, end, smallest_period(_timeframes(_catalog())), pause)
         session = build_run_session(MODE_HISTORY, clock)
         check = _history_check(instruments, session=session, clock=clock, client_provider=provider,
                                notices=notices)
@@ -1167,10 +1171,10 @@ def _resolve_request(request, client_provider, budget, market_now, history):
     with context as raw_client:
         client = raw_client if budget is None else budget.wrap_client(raw_client, lane="interactive")
         if history:
-            return resolve_history(request.instruments, client, share_strategies=SHARE_STRATEGIES,
-                                   future_strategies=FUTURE_STRATEGIES, market_now=market_now)
-        return resolve_emulation(request.instruments, client, share_strategies=SHARE_STRATEGIES,
-                                 future_strategies=FUTURE_STRATEGIES, block_days=CONTRACT_EXPIRY_BLOCK_DAYS,
+            return resolve_history(request.instruments, client, share_strategies=_catalog().share,
+                                   future_strategies=_catalog().future, market_now=market_now)
+        return resolve_emulation(request.instruments, client, share_strategies=_catalog().share,
+                                 future_strategies=_catalog().future, block_days=CONTRACT_EXPIRY_BLOCK_DAYS,
                                  market_now=market_now)
 
 
@@ -1240,7 +1244,7 @@ def _preload_history_schedule(market_calendar, selection, instruments, session, 
 
     try:
         ranges = schedule_ranges(selection, instruments, session.start, session.end,
-                                 INTRADAY_SETTINGS, SHARE_STRATEGIES, FUTURE_STRATEGIES)
+                                 INTRADAY_SETTINGS, *_catalog().strategies)
         notice = preload_history_schedule(market_calendar, ranges, session.start, INTRADAY_SETTINGS)
         if notices is None:
             report_notice(notice)

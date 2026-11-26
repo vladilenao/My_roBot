@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from src.config import BINDING_CATALOG
 from src.assembly import core as core_module
 from src.assembly.core_state import CoreStateStore
 from src.bot.launch import Chosen, Rejection, Resolution, SOURCE_API
@@ -46,10 +47,11 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(core_module, "_load_contracts_metadata", lambda instruments, **kw: {
         item.ticker: ContractMeta(item.ticker, 0.001, 8.2, 6500.0, 6500.0) for item in instruments})
     live = core_module.LiveCore.__new__(core_module.LiveCore)
+    live.catalog = BINDING_CATALOG
     live.client_provider = live.request_budget = None
     pairs = []
     live._pattern_trigger = SimpleNamespace(add_pairs=pairs.extend)
-    monkeypatch.setattr(core_module, "_pattern_pairs", lambda instruments: tuple((item, "1h") for item in instruments))
+    monkeypatch.setattr(core_module, "_pattern_pairs", lambda instruments, catalog: tuple((item, "1h") for item in instruments))
     added = []
     poller = SimpleNamespace(add_instruments=added.extend)
     resolutions = {"NG-12.26": Resolution([NG], [Chosen("NG-12.26", "NG-12.26", "future", 52, "NG")]),
@@ -151,6 +153,8 @@ class TestChangeMembership:
             process.running = False
 
         live = core_module.LiveCore.__new__(core_module.LiveCore)
+
+        live.catalog = BINDING_CATALOG
         live.market_store = SimpleNamespace(consumer_checkpoint=lambda consumer: None)
         threading.Thread(target=lambda: env.control.change_membership(MembershipCommand(add=("NG-12.26",))),
                          daemon=True).start()

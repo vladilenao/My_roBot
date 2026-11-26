@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from src.api.retry import DEFAULT_BASE_DELAY, _is_rate_limited, rate_limit_reset_secs
 from src.bot.run_session import LiveRunSession
+from src.catalog.model import instrument_assignments
 from src.config import ANALYSIS_DEPTH, BAR_TIME_TZ_OFFSET_HOURS, TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
 from src.data.ingestion_settings import MarketDataSettings
 from src.instruments import Instrument, normalize_instrument
@@ -65,14 +66,8 @@ class _EntryCandidate:
 
 
 def assignments_for(instrument: Instrument, share_strategies, future_strategies) -> list[Assignment]:
-    """Привязки инструмента: акция — по тикеру, фьючерс — по семейству."""
-    if instrument.instrument_type == "future":
-        from src.instruments.futures import FAMILIES, assignment_family
-        family = assignment_family(instrument.ticker, instrument.short_name, instrument.family)
-        if family is not None:
-            return future_strategies.get(family, future_strategies.get(FAMILIES[family][0], []))
-        return future_strategies.get(instrument.ticker[:2].upper(), [])
-    return share_strategies.get(instrument.ticker, [])
+    """Привязки инструмента: акция — по тикеру, фьючерс — по семейству (``src.catalog``)."""
+    return instrument_assignments(instrument, share_strategies, future_strategies)
 
 
 class TradingBot:

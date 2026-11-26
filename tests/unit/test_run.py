@@ -9,6 +9,7 @@ import pytest
 
 import run
 from src.assembly import contour, services
+from src.catalog import BindingCatalog
 from src.bot.launch import Chosen, LaunchRequest, Resolution
 from src.bot.run_session import HistoricalRunSession
 from src.data.cache import DataExhaustion
@@ -257,7 +258,7 @@ class TestRuntimeComposition:
         ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
             "src.assembly.contour.print_contract_metadata"
         ), patch("src.assembly.contour._risk_limits"):
-            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir())
+            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir(), catalog=BindingCatalog())
 
         assert runtime.post_tick({"1m"}) is False
         assert runtime.post_tick({"1m"}) is True
@@ -282,7 +283,7 @@ class TestRuntimeComposition:
         ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
             "src.assembly.contour.print_contract_metadata"
         ), patch("src.assembly.contour._risk_limits"):
-            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir())
+            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir(), catalog=BindingCatalog())
 
         with pytest.raises(contour._UnsafeExecutionState):
             runtime.post_tick(("1m",))
@@ -293,7 +294,7 @@ class TestRuntimeComposition:
         with patch("src.assembly.contour.trading_enabled", return_value=False), patch(
             "src.trade_journal.storage.Storage"
         ) as storage, patch("src.broker.create_addressable_journal_broker") as broker:
-            runtime = contour._build_runtime([], MagicMock(), MagicMock(), run.runtime_dir())
+            runtime = contour._build_runtime([], MagicMock(), MagicMock(), run.runtime_dir(), catalog=BindingCatalog())
 
         assert runtime.trade_manager is None
         assert runtime.post_tick is None
@@ -317,7 +318,7 @@ class TestRuntimeComposition:
         ) as manager_cls, patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
             "src.assembly.contour.print_contract_metadata"
         ), patch("src.assembly.contour._risk_limits") as limits:
-            runtime = contour._build_runtime([], MagicMock(), bus, run.runtime_dir())
+            runtime = contour._build_runtime([], MagicMock(), bus, run.runtime_dir(), catalog=BindingCatalog())
 
         storage_cls.assert_called_once_with(
             run.runtime_dir() / contour.DATABASE_FILE,
@@ -403,7 +404,7 @@ class TestRuntimeComposition:
         ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
             "src.assembly.contour.print_contract_metadata"
         ), patch("src.assembly.contour._risk_limits"):
-            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir())
+            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir(), catalog=BindingCatalog())
 
         storage.set_names.assert_called_once_with({"NGV6": "NG-10.26"})
         broker.set_names.assert_called_once_with({"NGV6": "NG-10.26"})
@@ -441,7 +442,7 @@ class TestRuntimeComposition:
         ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
             "src.assembly.contour.print_contract_metadata"
         ), patch("src.assembly.contour._risk_limits"), patch("src.assembly.contour._broker_event", side_effect=lambda event: event):
-            runtime = contour._build_runtime([SELECTOR_NG], cache, bus, run.runtime_dir())
+            runtime = contour._build_runtime([SELECTOR_NG], cache, bus, run.runtime_dir(), catalog=BindingCatalog())
             assert runtime.post_tick(("1m",)) is True
 
         broker.track_bar.assert_not_called()
@@ -902,7 +903,7 @@ class TestHistoryPreflight:
         monkeypatch.chdir(tmp_path)
         outcome, preflight = self._check(_preflight_report(start=self.START))
         assert outcome.ok and outcome.reason is None and outcome.start == self.START
-        assert [row["instrument"] for row in outcome.bindings] == ["SBER"] * len(run.SHARE_STRATEGIES.get("SBER", []))
+        assert [row["instrument"] for row in outcome.bindings] == ["SBER"] * len(run._catalog().share.get("SBER", []))
         assert preflight.call_count == 1 and list(tmp_path.iterdir()) == []
 
     def test_shifted_start_is_checked_again_like_run(self):

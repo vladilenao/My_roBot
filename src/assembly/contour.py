@@ -16,9 +16,7 @@ from src.bot import TradingBot
 from src.config import (
     ANALYSIS_DEPTH,
     MARKET_DATA_SETTINGS,
-    FUTURE_STRATEGIES,
     HEARTBEAT_EVERY_TICKS,
-    SHARE_STRATEGIES,
     TICK_POLL_SECS,
     TICK_TIMEOUT_SECS,
     TRIPLE_SCREEN_PARAMS,
@@ -71,6 +69,7 @@ from src.notifier import build_channels, close_channels
 from dataclasses import dataclass
 
 from src.assembly.services import ContourDemand
+from src.catalog import BindingCatalog
 # Общее с ядром — в нейтральном модуле; имена здесь, чтобы подмены в тестах
 # и вызовы контура шли через этот модуль.
 from src.assembly.contracts import (  # noqa: F401
@@ -122,9 +121,14 @@ def _journal_pair_uid(data_cache, identity):
     return found.pop() if len(found) == 1 else None
 
 
-def _family_warmup(family):
-    return warmup_requirements(family, FUTURE_STRATEGIES, _strategy_map(),
+def _family_warmup(family, catalog: BindingCatalog):
+    return warmup_requirements(family, catalog.future, _strategy_map(),
                               TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS, tuple(TIMEFRAMES))
+
+
+def family_warmup(catalog: BindingCatalog):
+    """Прогрев семейства фьючерса по привязкам справочника — для цепочек контрактов истории."""
+    return lambda family: _family_warmup(family, catalog)
 
 
 def _calendar_schedule(data_cache) -> CalendarScheduleMetadata | None:
@@ -216,8 +220,9 @@ def _finish_history(
 
 def _run_bot(instruments, bus, runtime, data_cache, timeline, session=None, live_waiter=None,
              update_obligations=None, after_tick=None, control=None, forget=None, strategies=None,
-             poll=None) -> None:
-    share_strategies, future_strategies = strategies or (SHARE_STRATEGIES, FUTURE_STRATEGIES)
+             poll=None, *, catalog: BindingCatalog) -> None:
+    # Свои словари стратегий у контура на брокере (состав привязок); иначе — все привязки справочника.
+    share_strategies, future_strategies = strategies or catalog.strategies
 
     def post_tick(ready_tfs):
         # Желаемое ядра применяется на границе тика, до сопровождения и исполнения (add-control-api).
@@ -462,7 +467,7 @@ class BrokerTrading:
 def _build_runtime(
     instruments, data_cache, bus, state_dir, clock=None, session=None, client_provider=None, cluster_gate=None,
     contracts=None, broker_trading: BrokerTrading | None = None, portfolio_pct: float | None = None,
-    commission_pct: float | None = None,
+    commission_pct: float | None = None, *, catalog: BindingCatalog,
 ) -> _Runtime:
     """Compose notification-only or SQLite-backed simulated runtime services.
 
@@ -613,8 +618,9 @@ def _build_runtime(
     print_contract_metadata(contracts, _instrument_names(instruments))
     lifecycle = ConstantContractLifecycle(instruments)
     if isinstance(selection, HistorySelection) and selection.families:
-        lifecycle = RolloverLifecycle(selection, storage, trade_manager, data_cache, _family_warmup, session.end,
-            work_timeframes=lambda instrument: {pair.timeframe for pair in active_pairs([instrument], SHARE_STRATEGIES, FUTURE_STRATEGIES)})
+        share, future = catalog.strategies
+        lifecycle = RolloverLifecycle(selection, storage, trade_manager, data_cache, family_warmup(catalog), session.end,
+            work_timeframes=lambda instrument: {pair.timeframe for pair in active_pairs([instrument], share, future)})
         trade_manager.contract_lifecycle = lifecycle
         broker.increase_allowed = lifecycle.execution_increase_allowed
         lifecycle.configure_cache()
@@ -969,7 +975,7 @@ def _strategy_map():
     }
 
 
-def build_demand(runtime, instruments, data_cache) -> ContourDemand:
+def build_demand(runtime, instruments, data_cache, catalog: BindingCatalog) -> ContourDemand:
     """Потребности контура для рыночных служб; финансовая база читается главным потоком.
 
     Состав учитывает роли жизненного цикла контрактов: инструменты исполнения
@@ -983,7 +989,7 @@ def build_demand(runtime, instruments, data_cache) -> ContourDemand:
         for instrument in (extra() if callable(extra) else ()):
             if instrument_key(instrument) not in {instrument_key(item) for item in roster}:
                 roster.append(instrument)
-    patterns = _pattern_pairs(instruments)
+    patterns = _pattern_pairs(instruments, catalog)
     storage = getattr(runtime, "storage", None)
     if storage is None:
         return ContourDemand(tuple(roster), pattern_pairs=patterns)
@@ -1020,12 +1026,15 @@ class ContourSettings:
     session: object
     client_provider: object
     instruments: list
+    # Снимок справочника привязок (refactor-binding-catalog): пары паттернов, ТФ цепочек, связки отчёта.
+    catalog: BindingCatalog
     market_data_sync: MarketDataSync | None = None
     # Карточки контрактов от ядра (launch.json); None — контур грузит их сам (история).
     contracts: dict | None = None
     # Желаемое состояние ядра (add-control-api); None — процесс без управления (история).
     control: object = None
-    # Контур на брокере (add-tinvest-orders): стратегии привязок и подстановки торговой части.
+    # Контур на брокере (add-tinvest-orders): свои словари стратегий состава и подстановки торговой
+    # части; None — бот торгует всеми привязками справочника.
     strategies: tuple | None = None
     broker_trading: BrokerTrading | None = None
     # Готовая шина со своими каналами (контур на брокере); None — каналы эмуляции по настройкам.
@@ -1071,11 +1080,12 @@ class TradingContour:
             contracts=settings.contracts, broker_trading=settings.broker_trading,
             portfolio_pct=settings.portfolio_pct,
             commission_pct=settings.commission_pct,
+            catalog=settings.catalog,
         )
         return self
 
     def demand(self) -> ContourDemand:
-        return build_demand(self.runtime, self.settings.instruments, self.services.data_cache)
+        return build_demand(self.runtime, self.settings.instruments, self.services.data_cache, self.settings.catalog)
 
     def run(self, live_waiter=None) -> None:
         services = self.services
@@ -1084,6 +1094,7 @@ class TradingContour:
                  update_obligations=services.update_obligations if services.tracks_obligations else None,
                  after_tick=services.acknowledge_tick, control=self.settings.control,
                  forget=getattr(services, "forget_instrument", None), strategies=self.settings.strategies,
+                 catalog=self.settings.catalog,
                  poll=None if self.settings.broker_trading is None else self.settings.broker_trading.poll)
 
     def finish(self) -> None:
@@ -1096,7 +1107,7 @@ class TradingContour:
         """Связки, по которым торговал прогон, — в ``report.json`` (add-history-preflight-api)."""
         from src.history.bindings import selection_bindings
 
-        share, future = self.settings.strategies or (SHARE_STRATEGIES, FUTURE_STRATEGIES)
+        share, future = self.settings.strategies or self.settings.catalog.strategies
         selection = getattr(self.settings.session, "contract_selection", None)
         try:
             return selection_bindings(selection or self.settings.instruments, share, future)

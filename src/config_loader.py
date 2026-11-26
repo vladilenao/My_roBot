@@ -20,12 +20,15 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from math import isfinite
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from contextlib import contextmanager
+from typing import Any, Iterator, Mapping, Sequence
 
 from src.data.ingestion_settings import SettingError, setting_names, validate_combination, validate_setting
-from src.clusters.settings import ClusterSettings, check_mode
+from src.catalog.validation import CatalogError, validate_ids_and_management, validate_tables
+from src.catalog.validation import validate_triple_screen_hierarchy as _validate_triple_screen_hierarchy
+from src.clusters.settings import ClusterSettings
 from src.trade_management.intraday_settings import IntradaySettings
-from src.decision.filters.triple_screen import TripleScreenParams, tf_hierarchy
+from src.decision.filters.triple_screen import TripleScreenParams
 from src.events.types import EVENT_TYPE_NAMES
 from src.logging_setup import get_logger
 from src.instruments.futures import FAMILIES
@@ -196,9 +199,6 @@ _NOTIFIER_EVENT_KEYS = {"console": "notifier_console_events", "telegram": "notif
 # Ключи пишутся в плоские имена notifier_telegram_<ключ>.
 _NOTIFIER_TELEGRAM_EXTRA_KEYS = {"request_timeout", "max_transport_attempts"}
 
-# Таблица тикера в [strategies.*]: явные инлайн-привязки с устойчивым ID.
-_STRATEGY_TABLE_KEYS = {"strategies", "timeframe"}
-_STRATEGY_ENTRY_KEYS = {"id", "name", "management", "filter", "tf", "priority", "clusters"}
 _STOP_GEOMETRY_KEYS = frozenset(
     {"min_stop_atr", "min_stop_ticks", "stop_beyond_bar", "max_stop_atr"}
 )
@@ -221,11 +221,19 @@ _RISK_DEFAULTS = {
 }
 _RISK_LIMIT_KEYS = set(_RISK_DEFAULTS) | {"max_qty", "slippage_tolerance", "commission_pct"}
 _ALLOWED_DIRECTIONS = frozenset({"long", "short"})
-_PATTERN_STRATEGIES = {"harmonic_abcd"}
 
 
 class ConfigError(RuntimeError):
     """Некорректный файл конфигурации."""
+
+
+@contextmanager
+def catalog_errors() -> Iterator[None]:
+    """Ошибка проверки справочника привязок → ``ConfigError`` с тем же текстом."""
+    try:
+        yield
+    except CatalogError as exc:
+        raise ConfigError(str(exc)) from None
 
 
 def _root_dir() -> Path:
@@ -252,84 +260,10 @@ def _type_name(expected: type | tuple) -> str:
     )
 
 
-def _validate_strategy_entry(item: Any, ticker: str, path: Path) -> None:
-    """Проверка одной явной привязки стратегии."""
-    if isinstance(item, str):
-        raise ConfigError(f"{path}: привязка стратегии для {ticker!r} должна быть инлайн-таблицей с id и management")
-    if not isinstance(item, dict):
-        raise ConfigError(
-            f"{path}: элемент strategies для {ticker!r} должен быть инлайн-таблицей, получено {type(item).__name__}"
-        )
-    unknown = set(item) - _STRATEGY_ENTRY_KEYS
-    if unknown:
-        raise ConfigError(
-            f"{path}: привязка стратегии для {ticker!r}: незнакомые ключи "
-            f"{sorted(unknown)}; допустимые: {sorted(_STRATEGY_ENTRY_KEYS)}"
-        )
-    for required in ("id", "name", "management"):
-        if not isinstance(item.get(required), str) or not item[required]:
-            raise ConfigError(
-                f"{path}: привязка стратегии для {ticker!r} требует непустой строковый ключ {required!r}"
-            )
-    if "priority" in item and (not isinstance(item["priority"], int) or isinstance(item["priority"], bool)):
-        raise ConfigError(
-            f"{path}: привязка стратегии для {ticker!r}: ключ 'priority' должен быть целым числом"
-        )
-    if "filter" in item and not isinstance(item["filter"], str):
-        raise ConfigError(
-            f"{path}: привязка стратегии для {ticker!r}: ключ 'filter' "
-            f"должен быть строкой"
-        )
-    if "tf" in item and not isinstance(item["tf"], str):
-        raise ConfigError(
-            f"{path}: привязка стратегии для {ticker!r}: ключ 'tf' "
-            f"должен быть строкой"
-        )
-    if "clusters" in item:
-        try:
-            check_mode(item["clusters"])
-        except ValueError as exc:
-            raise ConfigError(f"{path}: привязка {item['id']!r}: {exc}") from None
-
-
 def _validate_strategies(value: dict, key: str, path: Path) -> dict[str, dict]:
-    """Проверка словаря привязок и нормализация таблиц тикеров.
-
-    Возвращает ``{тикер: {"strategies": [...], "timeframe": str | None}}``.
-    Допустимость значений таймфрейма проверяется доменом (``src.config``)
-    по словарю TIMEFRAMES — загрузчик отвечает только за форму.
-    """
-    unwrapped: dict[str, dict] = {}
-    for ticker, table in value.items():
-        if not isinstance(table, dict):
-            raise ConfigError(
-                f"{path}: [{key}] привязка для {ticker!r} должна быть таблицей "
-                f"с ключом 'strategies'; плоский список более не поддерживается"
-            )
-        unknown = set(table) - _STRATEGY_TABLE_KEYS
-        if unknown:
-            raise ConfigError(
-                f"{path}: [{key}.{ticker}] незнакомые ключи {sorted(unknown)}; "
-                f"допустимые: {sorted(_STRATEGY_TABLE_KEYS)}"
-            )
-        strategies = table.get("strategies")
-        if strategies is None:
-            raise ConfigError(
-                f"{path}: [{key}.{ticker}] отсутствует обязательный ключ 'strategies'"
-            )
-        if not isinstance(strategies, list):
-            raise ConfigError(
-                f"{path}: [{key}.{ticker}] strategies должен быть массивом"
-            )
-        timeframe = table.get("timeframe")
-        if timeframe is not None and not isinstance(timeframe, str):
-            raise ConfigError(
-                f"{path}: [{key}.{ticker}] timeframe должен быть строкой"
-            )
-        for item in strategies:
-            _validate_strategy_entry(item, ticker, path)
-        unwrapped[ticker] = {"strategies": strategies, "timeframe": timeframe}
-    return unwrapped
+    """Форма таблиц привязок ``[strategies.*]`` — проверки справочника (``src.catalog.validation``)."""
+    with catalog_errors():
+        return validate_tables(value, key, path)
 
 
 def _finite_number(value: Any, key: str, path: Path, *, positive: bool = False, non_negative: bool = False) -> None:
@@ -879,24 +813,10 @@ def validate_triple_screen_hierarchy(
     ladder: Sequence[str],
     path: Path,
 ) -> None:
-    """Проверка иерархии ТФ привязок с профилем `triple_screen` (дефолты Элдера).
-
-    Для каждой привязки ``filter = "triple_screen"`` вычисляется ``tf_hierarchy``;
-    при выходе шага множителя за пределы лестницы ``TIMEFRAMES`` — ``ConfigError``
-    с указанием привязки.
-    """
-    for ticker, items in bindings.items():
-        for item in items:
-            if getattr(item, "filter_profile", None) != "triple_screen":
-                continue
-            try:
-                tf_hierarchy(item.timeframe, multiplier, ladder)
-            except ValueError as exc:
-                raise ConfigError(
-                    f"{path}: привязка {ticker!r} (стратегия {item.strategy}, "
-                    f"таймфрейм {item.timeframe!r}) несовместима с профилем "
-                    f"triple_screen: {exc}"
-                ) from exc
+    """Проверка иерархии ТФ привязок с профилем `triple_screen` — ``src.catalog.validation``;
+    ошибка — ``ConfigError`` с указанием привязки."""
+    with catalog_errors():
+        _validate_triple_screen_hierarchy(bindings, multiplier, ladder, path)
 
 
 def _parse_notifier_subsection(
@@ -1028,33 +948,12 @@ def _validate_combined_config(config: Mapping[str, Any], path: Path) -> None:
     if timeout <= beat:
         raise ConfigError(f"{path}: [contours] heartbeat_timeout_secs ({timeout}) должен быть больше "
                           f"heartbeat_secs ({beat})")
-    assignment_ids: set[str] = set()
     floor = config.get("contract_expiry_block_days", 2)
     for family, settings in config.get("historical_rollover", {}).get("families", {}).items():
         if settings.get("lead_days", floor) < floor:
             raise ConfigError(f"{path}: [historical.rollover.families.{family}] lead_days не может быть меньше contract_expiry_block_days ({floor})")
-    assignments: list[dict[str, Any]] = []
-    for source in ("share_strategies", "future_strategies"):
-        for table in config.get(source, {}).values():
-            if not isinstance(table, dict) or not isinstance(table.get("strategies"), list):
-                continue
-            for assignment in table["strategies"]:
-                if not isinstance(assignment, dict):
-                    continue
-                assignment_id = assignment["id"]
-                if assignment_id in assignment_ids:
-                    raise ConfigError(f"{path}: повторяющийся id привязки {assignment_id!r}")
-                assignment_ids.add(assignment_id)
-                assignments.append(assignment)
-
-    profiles = config.get("trade_management_profiles")
-    if profiles is not None:
-        for assignment in assignments:
-            management = assignment["management"]
-            if management not in profiles:
-                raise ConfigError(f"{path}: привязка {assignment['id']!r} ссылается на неизвестный management {management!r}")
-            if profiles[management]["type"] == "pattern_targets" and assignment["name"] not in _PATTERN_STRATEGIES:
-                raise ConfigError(f"{path}: привязка {assignment['id']!r}: pattern_targets несовместим со стратегией {assignment['name']!r}")
+    with catalog_errors():
+        validate_ids_and_management(config, path)
 
     database_file = config.get("database_file")
     if database_file is not None:

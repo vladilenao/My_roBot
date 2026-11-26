@@ -1,6 +1,5 @@
 import os
 from pathlib import Path
-from typing import cast
 from dotenv import load_dotenv
 from t_tech.invest import CandleInterval
 import pandas as pd
@@ -12,14 +11,13 @@ from src.config_loader import (
     HISTORY_SCHEDULE_DEFAULTS,
     ConfigError,
     app_dir,
+    catalog_errors,
     load_config,
-    validate_triple_screen_hierarchy,
 )
+from src.catalog import BindingCatalog, CatalogSource, TomlCatalogSource
 from src.clusters.settings import ClusterSettings
 from src.trade_management.intraday_settings import IntradaySettings
 from src.decision.filters.triple_screen import TripleScreenParams
-from src.strategies.contracts import DEFAULT_FILTER_PROFILE, Assignment
-from src.strategies.names import StrategyName
 from src.events.types import NOTIFICATION_EVENT_TYPES, TRADING_EVENT_TYPES
 
 load_dotenv()  # загружает переменные из .env
@@ -289,106 +287,26 @@ NOTIFIER_TELEGRAM_MAX_TRANSPORT_ATTEMPTS: int = int(
     _CONFIG["notifier_telegram_max_transport_attempts"]
 )
 
-def _checked_timeframe(value: str, where: str) -> str:
-    """Таймфрейм привязки/тикера обязан быть ключом TIMEFRAMES (иначе ConfigError)."""
-    if value not in TIMEFRAMES:
-        raise ConfigError(
-            f"robot.toml: недопустимый таймфрейм {value!r} ({where}); "
-            f"допустимые: {', '.join(sorted(TIMEFRAMES))}"
-        )
-    return value
-
-
-def _to_assignments(raw: dict[str, dict]) -> dict[str, list[Assignment]]:
-    """Раскрытие явной записи привязок в Assignment.
-
-    Каскад таймфрейма: `tf` инлайн-записи → `timeframe` таблицы тикера →
-    глобальный TIMEFRAME раздела робота.
-    """
-    result: dict[str, list[Assignment]] = {}
-    assignment_ids: set[str] = set()
-    for ticker, table in raw.items():
-        ticker_tf = table.get("timeframe")
-        if ticker_tf is not None:
-            _checked_timeframe(ticker_tf, f"timeframe тикера {ticker!r}")
-        assignments: list[Assignment] = []
-        for item in table["strategies"]:
-            if isinstance(item, str):
-                raise ConfigError(f"robot.toml: привязка для {ticker!r} должна содержать id и management")
-            assignment_id = item.get("id")
-            management = item.get("management")
-            if not isinstance(assignment_id, str) or not assignment_id:
-                raise ConfigError(f"robot.toml: у привязки {item.get('name')!r} для {ticker!r} отсутствует непустой id")
-            if assignment_id in assignment_ids:
-                raise ConfigError(f"robot.toml: повторяющийся id привязки {assignment_id!r}")
-            if not isinstance(management, str) or not management:
-                raise ConfigError(f"robot.toml: у привязки {assignment_id!r} отсутствует management")
-            assignment_ids.add(assignment_id)
-            tf = item.get("tf") or ticker_tf or TIMEFRAME
-            _checked_timeframe(tf, f"tf привязки {item['name']!r} для {ticker!r}")
-            assignments.append(
-                Assignment(
-                    id=assignment_id,
-                    strategy=cast(StrategyName, item["name"]),
-                    management=management,
-                    filter_profile=item.get("filter", DEFAULT_FILTER_PROFILE),
-                    priority=item.get("priority", 0),
-                    timeframe=tf,
-                    clusters=item.get("clusters", "off"),
-                )
-            )
-        result[ticker] = assignments
-    return result
-
-
-def _validate_global_assignment_ids(*sources: dict[str, list[Assignment]]) -> None:
-    assignment_ids = [
-        assignment.id
-        for source in sources
-        for assignments in source.values()
-        for assignment in assignments
-    ]
-    if len(assignment_ids) != len(set(assignment_ids)):
-        raise ConfigError("robot.toml: id привязки должен быть глобально уникальным")
-
-
-SHARE_STRATEGIES: dict[str, list[Assignment]] = _to_assignments(_CONFIG["share_strategies"])
-
-# Фьючерсы: ключ — двухбуквенный код базового актива в верхнем регистре.
-# Запись не привязана к конкретному контракту и действует на любой контракт актива
-# (например "NG" покрывает NGU6, NGZ7 и любые последующие контракты природного газа).
-FUTURE_STRATEGIES: dict[str, list[Assignment]] = _to_assignments(_CONFIG["future_strategies"])
-
-_validate_global_assignment_ids(SHARE_STRATEGIES, FUTURE_STRATEGIES)
-
 # Параметры профиля triple_screen (методика Элдера) из [strategies.filter.triple_screen];
 # при отсутствии секции — дефолты (множитель 5, MACD 12/26/9, Stochastic 14/3/3, 20/80).
 TRIPLE_SCREEN_PARAMS: TripleScreenParams = TripleScreenParams.from_config(
     _CONFIG.get("triple_screen_params") or {}
 )
 
+# Справочник инструментов и привязок (refactor-binding-catalog): источник — таблицы
+# [strategies.share.*] (тикер акции) и [strategies.future.*] (двухбуквенный код базового
+# актива: "NG" покрывает NGU6, NGZ7 и любые следующие контракты). Снимок строится при импорте:
+# недопустимые привязки, ТФ и иерархия triple_screen — fail-fast ConfigError. Модули получают
+# снимок от точки сборки (run.py) и не читают его отсюда.
+CATALOG_SOURCE: CatalogSource = TomlCatalogSource(
+    _CONFIG, default_timeframe=TIMEFRAME, timeframes=tuple(TIMEFRAMES),
+    triple_screen_multiplier=TRIPLE_SCREEN_PARAMS.multiplier, path=app_dir() / "robot.toml",
+)
+with catalog_errors():
+    BINDING_CATALOG: BindingCatalog = CATALOG_SOURCE.load()
+
 # Кластерный фильтр входа: пороги из [clusters], режим — у каждой привязки.
 CLUSTER_SETTINGS: ClusterSettings = ClusterSettings.from_config(_CONFIG.get("clusters_params") or {})
-CLUSTERS_ENABLED: bool = any(
-    assignment.clusters != "off"
-    for items in (*SHARE_STRATEGIES.values(), *FUTURE_STRATEGIES.values())
-    for assignment in items
-)
-
-# Fail-fast на недопустимую иерархию ТФ: шаг множителя не должен выходить за лестницу TIMEFRAMES.
-validate_triple_screen_hierarchy(
-    {**SHARE_STRATEGIES, **FUTURE_STRATEGIES},
-    TRIPLE_SCREEN_PARAMS.multiplier,
-    tuple(TIMEFRAMES),
-    app_dir() / "robot.toml",
-)
-
-# Множество таймфреймов, задействованных привязками (ритм планировщика).
-ACTIVE_TIMEFRAMES: frozenset[str] = frozenset(
-    assignment.timeframe
-    for items in (*SHARE_STRATEGIES.values(), *FUTURE_STRATEGIES.values())
-    for assignment in items
-)
 
 # Значения по умолчанию для fallback (тесты, одиночный запуск).
 # При обычном запуске интерактивный выбор заменяет эти константы.

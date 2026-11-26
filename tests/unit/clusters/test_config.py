@@ -29,11 +29,11 @@ def test_defaults_without_section(tmp_path):
 
 
 def test_assignment_without_key_is_off(tmp_path):
-    from src.config import _to_assignments
+    from src.catalog.validation import expand_tables
 
     config = _load(tmp_path, _strategies())
 
-    assert _to_assignments(config["future_strategies"])["BR"][0].clusters == "off"
+    assert expand_tables(config["future_strategies"], "1h", ("1h",))["BR"][0].clusters == "off"
 
 
 def test_invalid_mode(tmp_path):
