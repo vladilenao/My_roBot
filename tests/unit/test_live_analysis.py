@@ -216,6 +216,33 @@ def test_state_messages_continue_without_successful_analysis_and_do_not_spam():
     assert any(e.type is EventType.TICK_FINISHED and not e.get("completed") for e in events)
 
 
+def test_binding_added_while_running_waits_for_overview_without_tick_error():
+    # fix-binding-warmup-tick: привязка с новой парой (SBER 15m) добавлена на
+    # работающий контур, а SBER уже в цикле — состояния пары до обзора нет.
+    live, cache, data, events, clock = setup()
+    bindings = live.bot._share_strategies["SBER"]
+    added = next(item for item in bindings if item.timeframe == "15m")
+    bindings.remove(added)
+    live.bootstrap()
+    assert ("SBER", "15m") not in live.states
+    bindings.append(added)  # так управление контуром начинает прогрев привязки
+    before = len(events)
+    live.step()
+    live.step()
+    assert ("SBER", "15m") not in live.states
+    assert not [e for e in events[before:] if e.timeframe == "15m" and e.instrument == "SBER"]
+    assert live.states["SBER", "1h"].received_bar is not None
+    sber = live.bot._instruments[0]
+    live.register_needs_for(sber)  # прогрев: потребности новой пары — полосе ядра
+    live.worker.run_until_idle()
+    live.bootstrap_instrument(sber)  # прогрев окончен: обзор, привязка торгует
+    clock[0] += timedelta(hours=1)
+    live.step()
+    assert live.states["SBER", "15m"].received_bar is not None
+    assert any(e.type is EventType.MARKET_DATA_STATUS and e.instrument == "SBER" and e.timeframe == "15m"
+               for e in events[before:])
+
+
 def test_unknown_coverage_in_warmup_is_visible_not_a_fake_hold():
     live, cache, _, events, _ = setup()
     cache.coverage_for = lambda *args: False
