@@ -59,11 +59,14 @@ def indicators_href(name: str, timeframe: str) -> str:
 class IndicatorsView:
     """Ресурс индикаторов: привязки и стратегии конфигурации, кэш точек и очередь расчёта."""
 
-    def __init__(self, *, share_strategies: dict, future_strategies: dict, strategy_map: dict, profiles: dict,
-                 triple_screen, ladder: tuple[str, ...], depth: int, cache_points: int = CACHE_POINTS) -> None:
-        self._assignments = {item.id.lower(): item for strategies in (share_strategies, future_strategies)
-                             for items in strategies.values() for item in items}
-        self._catalog = binding_catalog(share_strategies, future_strategies)
+    def __init__(self, *, share_strategies: dict | None = None, future_strategies: dict | None = None,
+                 strategy_map: dict, profiles: dict, triple_screen, ladder: tuple[str, ...], depth: int,
+                 cache_points: int = CACHE_POINTS, catalog=None) -> None:
+        # ``catalog`` — поставщик текущего снимка справочника (add-binding-catalog-edit): привязки новой ревизии
+        # видны сразу; без него — словари снимка старта.
+        self._provider = catalog
+        self._fixed = (share_strategies or {}, future_strategies or {})
+        self._seen: tuple[int, dict, dict] | None = None
         self._strategy_map = strategy_map
         self._profiles, self._triple_screen, self._ladder, self._depth = profiles, triple_screen, ladder, depth
         self._binding_depths: dict[str, tuple[int, int]] = {}
@@ -73,6 +76,30 @@ class IndicatorsView:
         self._lock = threading.Lock()
         # Сколько точек посчитано заново — для проверки кэша.
         self.computed_points = 0
+
+    def _bindings(self) -> tuple[dict, dict]:
+        """``(id в нижнем регистре → привязка, id → карточка)`` текущей ревизии; пересборка — при смене ревизии."""
+        if self._provider is None:
+            share, future, revision = *self._fixed, None
+        else:
+            catalog = self._provider()
+            share, future, revision = catalog.share, catalog.future, catalog.revision
+        if self._seen is None or (revision is not None and self._seen[0] != revision):
+            assignments = {item.id.lower(): item for strategies in (share, future)
+                           for items in strategies.values() for item in items}
+            self._seen = (revision, assignments, binding_catalog(share, future))
+            # Глубины и точки считаются заново: у той же привязки новая ревизия могла сменить фильтр.
+            self._binding_depths.clear()
+            self._cache.clear()
+        return self._seen[1], self._seen[2]
+
+    @property
+    def _assignments(self) -> dict:
+        return self._bindings()[0]
+
+    @property
+    def _catalog(self) -> dict:
+        return self._bindings()[1]
 
     def known(self, binding_id: str) -> bool:
         """Привязка есть в текущей конфигурации — у неё может быть ``_links.indicators``."""

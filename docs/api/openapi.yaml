@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.16.0
+  version: 2.17.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -55,6 +55,14 @@ info:
       привязки со статусами и ревизиями, «где торгуется» и журнал изменений;
       `catalog` в `GET /api/v1/core`, `catalog_revision` у прогона истории,
       `priority` и `clusters` у его связок.
+    * `/api/v1/catalog` (2.17.0, add-binding-catalog-edit) — правка
+      справочника командами: инструмент (добавить с проверкой у брокера,
+      ТФ по умолчанию, архив, возврат) и привязка (создать, скопировать как
+      новую, изменить настройки, сменить статус `draft`/`active`, архив).
+      `If-Match` — ревизия справочника (`412`), ответ — ресурс с `ETag` и
+      `notices`; `_actions` справочника — разрешённые команды, `_disabled` —
+      запрещённые с причиной. `current.catalog_revision` контуров — какую
+      ревизию справочника применил процесс; `drafts` у прогона истории.
     Общие части (целевое и текущее состояние, процесс, участник
     состава, ошибки) — общие схемы. Будущий контур «Счёт» встанет рядом на
     них же.
@@ -116,7 +124,7 @@ tags:
   - name: Счёт Финам
     description: Контур на счёте робота у брокера Финам (2.14.0, add-finam-contour; 2.15.0, add-finam-orders) — тот же ресурс, что «Счёт»; при `[contours.finam] orders = false` только читает счёт и команды состава отвечают 409 ACCOUNT_READ_ONLY, при `orders = true` торгует привязками.
   - name: Справочник
-    description: Справочник инструментов и привязок в `core.sqlite3` (2.16.0, add-binding-catalog-store) — только чтение; правка через API — следующий этап.
+    description: Справочник инструментов и привязок в `core.sqlite3` (2.16.0, add-binding-catalog-store); правка командами (2.17.0, add-binding-catalog-edit) — новая ревизия справочника на каждую команду, журнал изменений, подхват работающими контурами на границе тика.
   - name: Свечи
     description: Свечи рядов рыночной базы ядра для графиков UI — только чтение.
   - name: Индикаторы
@@ -2150,9 +2158,10 @@ paths:
         Справочник инструментов и привязок в `core.sqlite3` (2.16.0,
         add-binding-catalog-store): ревизия, когда и откуда импортирован,
         число инструментов и привязок по статусам, расхождение
-        `[strategies.*]` конфигурации со справочником. Только чтение:
-        `_actions` пустые до этапа правки (К2). `ETag` — ревизия справочника;
-        `304` по `If-None-Match` не отдаётся.
+        `[strategies.*]` конфигурации со справочником, `edited` — правился ли
+        справочник через API (тогда расхождение с `robot.toml` ожидаемо).
+        `_actions` — `add-instrument`, `add-binding` (2.17.0). `ETag` —
+        ревизия справочника; `304` по `If-None-Match` не отдаётся.
       operationId: getCatalog
       security:
         - ControlToken: []
@@ -2171,6 +2180,7 @@ paths:
                 updated_at: '2026-11-26T09:00:00Z'
                 instruments: {active: 23, archived: 0}
                 bindings: {draft: 0, active: 88, archived: 0}
+                edited: false
                 config: {diverged: false, differences: []}
                 _links:
                   self: {href: /api/v1/catalog}
@@ -2178,7 +2188,12 @@ paths:
                   bindings: {href: /api/v1/catalog/bindings}
                   changes: {href: /api/v1/catalog/changes}
                   home: {href: /api/v1}
-                _actions: []
+                _actions:
+                  - {name: add-instrument, title: Добавить инструмент, method: POST, href: /api/v1/catalog/instruments,
+                     body: {type: share, key: ''}}
+                  - {name: add-binding, title: Добавить привязку, method: POST, href: /api/v1/catalog/bindings,
+                     body: {instrument: {type: share, key: ''}, strategy: '', management: '', status: draft}}
+                _disabled: []
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/ForbiddenHost'}
@@ -2212,6 +2227,44 @@ paths:
         '403': {$ref: '#/components/responses/ForbiddenHost'}
         '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/CatalogNotReady'}
+    post:
+      tags: [Справочник]
+      summary: Добавить инструмент
+      description: |
+        2.17.0. Новый инструмент `active` в конце своего типа. Робот проверяет его
+        у брокера клиентом ядра: акция — тикер существует и по нему идут свечи,
+        фьючерс — у семейства есть действующий контракт (`broker` в ответе).
+        Ядро не готово — `503 CORE_NOT_READY`; брокер не подтвердил —
+        `422 INSTRUMENT_REJECTED`; ключ уже есть (и в архиве) — `409 CATALOG_EXISTS`.
+      operationId: addCatalogInstrument
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CatalogInstrumentCreate'}
+            example: {type: share, key: GAZP}
+      responses:
+        '201':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+            Location:
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogInstrumentCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
 
   /api/v1/catalog/instruments/{type}/{key}:
     parameters:
@@ -2236,6 +2289,102 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/ForbiddenHost'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+    patch:
+      tags: [Справочник]
+      summary: ТФ по умолчанию инструмента
+      description: |
+        2.17.0. ТФ по умолчанию для новых привязок; ТФ существующих привязок не
+        меняется (он часть их основы). Только у инструмента `active`.
+      operationId: setCatalogInstrumentTimeframe
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CatalogInstrumentPatch'}
+            example: {timeframe: 4h}
+      responses:
+        '200':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogInstrumentCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/instruments/{type}/{key}/archive:
+    parameters:
+      - $ref: '#/components/parameters/CatalogInstrumentType'
+      - $ref: '#/components/parameters/CatalogInstrumentKey'
+    post:
+      tags: [Справочник]
+      summary: Архивировать инструмент
+      description: |
+        2.17.0. Только без привязок `draft`/`active` (`409 CATALOG_CONFLICT` со
+        списком). Инструмент уходит из снимка торговли; строки не удаляются.
+      operationId: archiveCatalogInstrument
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      responses:
+        '200':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogInstrumentCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/instruments/{type}/{key}/restore:
+    parameters:
+      - $ref: '#/components/parameters/CatalogInstrumentType'
+      - $ref: '#/components/parameters/CatalogInstrumentKey'
+    post:
+      tags: [Справочник]
+      summary: Вернуть инструмент из архива
+      description: |
+        2.17.0. Из `archived` в `active`; его привязки в архиве остаются в архиве.
+      operationId: restoreCatalogInstrument
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      responses:
+        '200':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogInstrumentCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
         '503': {$ref: '#/components/responses/CatalogNotReady'}
 
   /api/v1/catalog/bindings:
@@ -2268,6 +2417,45 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/ForbiddenHost'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+    post:
+      tags: [Справочник]
+      summary: Создать привязку
+      description: |
+        2.17.0. Черновик (`draft`, по умолчанию) или сразу `active` на
+        инструменте `active`. Проверки — те же, что у импорта из `robot.toml`:
+        стратегия, профиль управления (`pattern_targets` — только с
+        `harmonic_abcd`), фильтр, ТФ, режим кластеров, иерархия `triple_screen`
+        — `422 CATALOG_INVALID`. Занятый `id` — `409 CATALOG_EXISTS`.
+        `notices` — что заработает в полную силу после перезапуска робота.
+      operationId: createCatalogBinding
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CatalogBindingCreate'}
+            example: {instrument: {type: share, key: SBER}, strategy: flat_triangle, management: levels_rr, status: draft}
+      responses:
+        '201':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+            Location:
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogBindingCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
         '503': {$ref: '#/components/responses/CatalogNotReady'}
 
   /api/v1/catalog/bindings/{binding_id}:
@@ -2327,11 +2515,168 @@ paths:
                   self: {href: /api/v1/catalog/bindings/share-sber-flat}
                   instrument: {href: /api/v1/catalog/instruments/share/SBER}
                   changes: {href: '/api/v1/catalog/changes?binding=share-sber-flat'}
-                _actions: []
+                _actions:
+                  - {name: edit, title: Изменить настройки, method: PATCH, href: /api/v1/catalog/bindings/share-sber-flat,
+                     body: {management: '', filter: '', priority: 0, clusters: ''}}
+                  - {name: copy, title: Скопировать как новую, method: POST,
+                     href: /api/v1/catalog/bindings/share-sber-flat/copy, body: {status: draft}}
+                _disabled:
+                  - {name: deactivate, title: Снять в черновик,
+                     reason: 'Привязка в составе контура: Эмуляция, Песочница. Сначала уберите её из состава.'}
+                  - {name: archive, title: В архив,
+                     reason: 'Привязка в составе контура: Эмуляция, Песочница. Сначала уберите её из состава.'}
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/ForbiddenHost'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+    patch:
+      tags: [Справочник]
+      summary: Изменить настройки привязки
+      description: |
+        2.17.0. Новая ревизия привязки: `management`, `filter`, `priority`,
+        `clusters`. Работающие контуры подхватывают её на границе тика: новые
+        входы — по новым настройкам, открытые сделки — по своему плану. Привязка
+        `active` в составе контура вида «счёт» — только с `confirm: true`, иначе
+        `409 CONFIRM_REQUIRED`; контур после применения пишет в свой канал.
+        Привязка в архиве — `409 CATALOG_CONFLICT`.
+      operationId: updateCatalogBinding
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CatalogBindingSettings'}
+            example: {filter: raw}
+      responses:
+        '200':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogBindingCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/bindings/{binding_id}/copy:
+    parameters:
+      - $ref: '#/components/parameters/CatalogBindingId'
+    post:
+      tags: [Справочник]
+      summary: Скопировать привязку как новую
+      description: |
+        2.17.0. Новая привязка из полей исходной и переданных изменений — так
+        меняется основа (инструмент, стратегия, ТФ). Исходная не меняется, её
+        можно потом архивировать. Работает и для привязки в архиве.
+      operationId: copyCatalogBinding
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CatalogBindingCopy'}
+            example: {timeframe: 4h}
+      responses:
+        '201':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+            Location:
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogBindingCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/bindings/{binding_id}/status:
+    parameters:
+      - $ref: '#/components/parameters/CatalogBindingId'
+    post:
+      tags: [Справочник]
+      summary: Сменить статус привязки
+      description: |
+        2.17.0. `draft` → `active` — привязка проходит проверки, инструмент
+        `active`. `active` → `draft` — только если привязка не в составе ни
+        одного контура и без незакрытых сделок (`409 CATALOG_CONFLICT` с
+        причиной); проверка состава — в одной транзакции с записью.
+      operationId: setCatalogBindingStatus
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CatalogBindingStatus'}
+            example: {status: active}
+      responses:
+        '200':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogBindingCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/bindings/{binding_id}/archive:
+    parameters:
+      - $ref: '#/components/parameters/CatalogBindingId'
+    post:
+      tags: [Справочник]
+      summary: Архивировать привязку
+      description: |
+        2.17.0. Только если привязка не в составе ни одного контура и в журналах
+        контуров нет её незакрытых сделок; журнал контура не читается — тоже
+        отказ. Из архива не возвращается: `id` занят навсегда.
+      operationId: archiveCatalogBinding
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      responses:
+        '200':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogBindingCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
         '503': {$ref: '#/components/responses/CatalogNotReady'}
 
   /api/v1/catalog/changes:
@@ -3053,6 +3398,15 @@ components:
       required: true
       description: '`id` привязки справочника.'
       schema: {type: string, minLength: 1, example: share-sber-flat}
+    CatalogIfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: |
+        Ревизия справочника из `ETag` (2.17.0). Если справочник за это время
+        изменился, команда отклоняется `412 REVISION_CHANGED` и ничего не
+        пишет. Без заголовка команда применяется к текущей ревизии.
+      schema: {type: string, example: '"1"'}
     IfMatch:
       name: If-Match
       in: header
@@ -3375,6 +3729,26 @@ components:
       content:
         application/problem+json:
           schema: {$ref: '#/components/schemas/Problem'}
+    CatalogConflict:
+      description: |
+        Команда справочника сейчас невозможна (2.17.0): `CATALOG_EXISTS` —
+        `id` или ключ занят; `CATALOG_CONFLICT` — привязка в составе контура,
+        есть незакрытые сделки, инструмент или привязка в архиве;
+        `CONFIRM_REQUIRED` — правка привязки в составе «счёта» без `confirm`.
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+          example:
+            type: 'urn:my-robot:problem:confirm-required'
+            title: Нужно подтверждение
+            status: 409
+            code: CONFIRM_REQUIRED
+            detail: 'Привязка торгует в «Счёт»: новые настройки подействуют на новые входы реального счёта, открытые сделки — по своему плану. Повторите с confirm: true.'
+    CatalogRejected:
+      description: '`CATALOG_INVALID` — привязка или инструмент не проходят проверку (текст — как у ошибки `robot.toml`); `INSTRUMENT_REJECTED` — брокер не подтвердил инструмент (2.17.0).'
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
     RevisionChanged:
       description: '`If-Match` не совпал с текущей ревизией (`REVISION_CHANGED`); перечитайте контур.'
       content:
@@ -3571,14 +3945,29 @@ components:
       properties:
         name: {type: string, example: stop}
         title: {type: string, example: 'Остановить, сделки доживают'}
-        method: {type: string, enum: [GET, POST, PUT, DELETE]}
+        method: {type: string, enum: [GET, POST, PUT, PATCH, DELETE]}
         href: {type: string}
         body:
           type: object
           description: Готовое тело запроса; поля-списки клиент заполняет сам.
+        confirm:
+          type: string
+          description: 'Текст подтверждения (2.17.0): UI спрашивает его у пользователя до отправки; в `body` уже `confirm: true`.'
     Actions:
       type: array
       items: {$ref: '#/components/schemas/Action'}
+    DisabledAction:
+      type: object
+      additionalProperties: false
+      required: [name, title, reason]
+      description: Команда, которую сервер сейчас не примет (2.17.0); UI рисует её неактивной с подсказкой `reason`.
+      properties:
+        name: {type: string, example: archive}
+        title: {type: string, example: В архив}
+        reason: {type: string, example: 'Привязка в составе контура: Песочница. Сначала уберите её из состава.'}
+    DisabledActions:
+      type: array
+      items: {$ref: '#/components/schemas/DisabledAction'}
     Problem:
       type: object
       description: RFC 9457 и поле `code`. Дополнительные поля — только у кодов, где они названы.
@@ -3594,7 +3983,8 @@ components:
                  ALREADY_RUNNING, STOPPING, NOT_RUNNING, MODE_CONFLICT, CORE_NOT_READY,
                  CONTOUR_DIR_BUSY, REVISION_CHANGED, INSTRUMENTS_REJECTED, BINDINGS_REJECTED,
                  HISTORY_UNAVAILABLE, INTERNAL, MARKET_DATA_NOT_READY, JOURNAL_UNAVAILABLE, SOURCE_UNAVAILABLE,
-                 GUARD_NOT_RESETTABLE, CONFIRM_REQUIRED, ACCOUNT_READ_ONLY, CATALOG_NOT_READY]
+                 GUARD_NOT_RESETTABLE, CONFIRM_REQUIRED, ACCOUNT_READ_ONLY, CATALOG_NOT_READY,
+                 CATALOG_INVALID, CATALOG_EXISTS, CATALOG_CONFLICT, INSTRUMENT_REJECTED]
         rejections:
           type: array
           description: Только у `INSTRUMENTS_REJECTED` (инструменты) и `BINDINGS_REJECTED` (привязки песочницы).
@@ -3933,15 +4323,18 @@ components:
       properties:
         revision: {type: integer, minimum: 1}
         config_diverged: {type: boolean, description: 'Расходятся ли `[strategies.*]` конфигурации со справочником; торгует справочник.'}
+        edited: {type: boolean, description: 'Справочник правился через API (2.17.0): расхождение с конфигурацией ожидаемо.'}
         config_differences:
           type: array
           items: {$ref: '#/components/schemas/CatalogDifference'}
     CatalogSummary:
       type: object
       additionalProperties: false
-      required: [revision, imported_at, import_source, updated_at, instruments, bindings, config, _links, _actions]
+      required: [revision, imported_at, import_source, updated_at, edited, instruments, bindings, config, _links,
+                 _actions, _disabled]
       properties:
         revision: {type: integer, minimum: 1, description: 'Ревизия справочника; она же `ETag`.'}
+        edited: {type: boolean, description: 'Справочник правился через API (2.17.0).'}
         imported_at: {type: string, format: date-time}
         import_source: {type: string, description: 'Откуда импортирован: `robot.toml` (с вшитыми дефолтами).'}
         updated_at: {type: string, format: date-time}
@@ -3964,10 +4357,16 @@ components:
               items: {$ref: '#/components/schemas/CatalogDifference'}
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
+        _disabled: {$ref: '#/components/schemas/DisabledActions'}
     CatalogInstrument:
       type: object
       additionalProperties: false
-      required: [type, key, timeframe, status, catalog_revision, created_at, updated_at, counts, _links, _actions]
+      required: [type, key, timeframe, status, catalog_revision, created_at, updated_at, counts, _links, _actions,
+                 _disabled]
+      description: |
+        Инструмент справочника. `_actions` (2.17.0): `add-binding`,
+        `set-timeframe`, `archive` (без привязок `draft`/`active`), у архивного —
+        `restore`; запрещённые сейчас — в `_disabled` с причиной.
       properties:
         type: {type: string, enum: [share, future]}
         key: {type: string, description: Тикер акции или код семейства фьючерса.}
@@ -3979,6 +4378,7 @@ components:
         counts: {$ref: '#/components/schemas/CatalogCounts'}
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
+        _disabled: {$ref: '#/components/schemas/DisabledActions'}
     CatalogInstrumentList:
       type: object
       additionalProperties: false
@@ -3991,8 +4391,11 @@ components:
     CatalogInstrumentCard:
       type: object
       additionalProperties: false
-      required: [type, key, timeframe, status, catalog_revision, created_at, updated_at, counts, bindings, _links, _actions]
-      description: Поля `CatalogInstrument` и все привязки инструмента.
+      required: [type, key, timeframe, status, catalog_revision, created_at, updated_at, counts, bindings, _links, _actions,
+                 _disabled]
+      description: |
+        Поля `CatalogInstrument` и все привязки инструмента. Ответ команды
+        (2.17.0) — ещё `notices` и, у добавления, `broker`.
       properties:
         type: {type: string, enum: [share, future]}
         key: {type: string}
@@ -4007,6 +4410,22 @@ components:
           items: {$ref: '#/components/schemas/CatalogBinding'}
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
+        _disabled: {$ref: '#/components/schemas/DisabledActions'}
+        notices: {$ref: '#/components/schemas/CatalogNotices'}
+        broker:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [name]
+          description: 'Только у `POST /api/v1/catalog/instruments`: что подтвердил брокер. У фьючерса — ближайший действующий контракт.'
+          properties:
+            name: {type: string, description: Короткое имя акции или код семейства.}
+            contract: {type: string, description: Короткое имя ближайшего контракта.}
+            days_to_expiry: {type: integer}
+    CatalogNotices:
+      type: array
+      description: 'Только в ответе команды (2.17.0): что заработает в полную силу после перезапуска робота (новый ТФ, кластеры).'
+      items: {type: string}
     CatalogInstrumentRef:
       type: object
       additionalProperties: false
@@ -4018,11 +4437,14 @@ components:
       type: object
       additionalProperties: false
       required: [id, instrument, strategy, timeframe, filter, management, priority, clusters, status, revision,
-                 catalog_revision, created_at, updated_at, trades_in, open_trades, _links, _actions]
+                 catalog_revision, created_at, updated_at, trades_in, open_trades, _links, _actions, _disabled]
       description: |
         Привязка справочника. Основа — инструмент, стратегия, ТФ — неизменна;
         настройки (`filter`, `management`, `priority`, `clusters`) меняются
-        ревизией привязки (К2).
+        ревизией привязки. `_actions` (2.17.0): `edit` (у привязки в составе
+        «счёта» — с `confirm`), `copy`, `activate` (черновик), `deactivate`
+        (активная), `archive`; запрещённые сейчас — в `_disabled` с причиной
+        (в составе контура, незакрытые сделки, журнал не читается).
       properties:
         id: {type: string, description: 'Постоянный `id` привязки; не переиспользуется.'}
         instrument: {$ref: '#/components/schemas/CatalogInstrumentRef'}
@@ -4044,6 +4466,7 @@ components:
         open_trades: {type: integer, minimum: 0, description: Незакрытые сделки привязки (с позицией и ожидающие) во всех журналах контуров.}
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
+        _disabled: {$ref: '#/components/schemas/DisabledActions'}
     CatalogBindingList:
       type: object
       additionalProperties: false
@@ -4072,8 +4495,9 @@ components:
       type: object
       additionalProperties: false
       required: [id, instrument, strategy, timeframe, filter, management, priority, clusters, status, revision,
-                 catalog_revision, created_at, updated_at, trades_in, open_trades, contours, changes, _links, _actions]
-      description: Поля `CatalogBinding`, «где торгуется» по контурам и последние изменения.
+                 catalog_revision, created_at, updated_at, trades_in, open_trades, contours, changes, _links, _actions,
+                 _disabled]
+      description: Поля `CatalogBinding`, «где торгуется» по контурам и последние изменения; ответ команды — ещё `notices`.
       properties:
         id: {type: string}
         instrument: {$ref: '#/components/schemas/CatalogInstrumentRef'}
@@ -4101,6 +4525,8 @@ components:
           items: {$ref: '#/components/schemas/CatalogChange'}
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
+        _disabled: {$ref: '#/components/schemas/DisabledActions'}
+        notices: {$ref: '#/components/schemas/CatalogNotices'}
     CatalogChange:
       type: object
       additionalProperties: false
@@ -4125,6 +4551,75 @@ components:
           type: array
           items: {$ref: '#/components/schemas/CatalogChange'}
         _links: {$ref: '#/components/schemas/Links'}
+    CatalogInstrumentCreate:
+      type: object
+      additionalProperties: false
+      required: [type, key]
+      properties:
+        type: {type: string, enum: [share, future]}
+        key: {type: string, description: 'Тикер акции (`SBER`) или код семейства фьючерса (`NG`, `Si`, `RI` → `RTS`); хранится каноническим.'}
+        timeframe: {type: string, nullable: true, description: 'ТФ по умолчанию для новых привязок; `null` — глобальный `TIMEFRAME`.'}
+    CatalogInstrumentPatch:
+      type: object
+      additionalProperties: false
+      required: [timeframe]
+      properties:
+        timeframe: {type: string, nullable: true}
+    CatalogBindingCreate:
+      type: object
+      additionalProperties: false
+      required: [instrument, strategy, management]
+      description: |
+        Новая привязка. `id` — необязательный: без него сервер строит
+        `<тип>-<ключ>-<стратегия>-<ТФ>` (занятый — с суффиксом `-2`, …);
+        заданный — строчные латинские буквы, цифры, `-`, `_`, `.`, уникален
+        навсегда (включая архив). ТФ по умолчанию — ТФ инструмента, затем
+        `TIMEFRAME`; `filter` — `basic_levels`, `priority` — 0, `clusters` —
+        `off`, `status` — `draft`.
+      properties:
+        id: {type: string}
+        instrument: {$ref: '#/components/schemas/CatalogInstrumentRef'}
+        strategy: {type: string}
+        timeframe: {type: string}
+        management: {type: string}
+        filter: {type: string}
+        priority: {type: integer}
+        clusters: {type: string, enum: ['off', shadow, enforce]}
+        status: {type: string, enum: [draft, active]}
+    CatalogBindingCopy:
+      type: object
+      additionalProperties: false
+      description: Поля новой привязки поверх исходной; все необязательные. По умолчанию `status = draft`.
+      properties:
+        id: {type: string}
+        instrument: {$ref: '#/components/schemas/CatalogInstrumentRef'}
+        strategy: {type: string}
+        timeframe: {type: string}
+        management: {type: string}
+        filter: {type: string}
+        priority: {type: integer}
+        clusters: {type: string, enum: ['off', shadow, enforce]}
+        status: {type: string, enum: [draft, active]}
+    CatalogBindingSettings:
+      type: object
+      additionalProperties: false
+      description: |
+        Настройки привязки — новой ревизией привязки; хотя бы одно поле.
+        Основа (`instrument`, `strategy`, `timeframe`) — `422 CATALOG_INVALID`
+        с подсказкой скопировать как новую. `confirm: true` — обязателен, если
+        привязка `active` в составе контура вида «счёт».
+      properties:
+        management: {type: string}
+        filter: {type: string}
+        priority: {type: integer}
+        clusters: {type: string, enum: ['off', shadow, enforce]}
+        confirm: {type: boolean, default: false}
+    CatalogBindingStatus:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: {type: string, enum: [draft, active]}
 
     # ------------------------------ общие части торговых контуров (эмуляция, счёт)
     TradingState:
@@ -4161,6 +4656,7 @@ components:
       properties:
         state: {type: string, nullable: true, enum: [running, stopping_no_entries, stopping_close_all, stopped, null]}
         applied_revision: {type: integer, minimum: 0, nullable: true}
+        catalog_revision: {type: integer, minimum: 1, nullable: true, description: 'Ревизия справочника, которую применил процесс контура (2.17.0); `null` — процесс прежней версии.'}
         open_positions: {type: integer, minimum: 0, nullable: true}
         pending_entries: {type: integer, minimum: 0, nullable: true}
         last_tick_at: {type: string, format: date-time, nullable: true}
@@ -4341,6 +4837,7 @@ components:
       properties:
         state: {type: string, nullable: true, enum: [running, stopped, failed, null]}
         applied_revision: {type: integer, minimum: 0, nullable: true}
+        catalog_revision: {type: integer, minimum: 1, nullable: true, description: 'Ревизия справочника, которую применил процесс контура (2.17.0); `null` — процесс прежней версии.'}
         account: {type: string, nullable: true, description: 'Последние четыре символа номера счёта, например `…09c3`.'}
         capital:
           type: object
@@ -4589,6 +5086,7 @@ components:
       properties:
         state: {type: string, nullable: true, enum: [running, stopped, failed, null]}
         applied_revision: {type: integer, minimum: 0, nullable: true}
+        catalog_revision: {type: integer, minimum: 1, nullable: true, description: 'Ревизия справочника, которую применил процесс контура (2.17.0); `null` — процесс прежней версии.'}
         account: {type: string, nullable: true, description: 'Последние четыре символа номера счёта, например `…09c3`.'}
         capital:
           type: object
@@ -4693,6 +5191,7 @@ components:
       properties:
         state: {type: string, nullable: true, enum: [running, stopped, failed, null]}
         applied_revision: {type: integer, minimum: 0, nullable: true}
+        catalog_revision: {type: integer, minimum: 1, nullable: true, description: 'Ревизия справочника, которую применил процесс контура (2.17.0); `null` — процесс прежней версии.'}
         account: {type: string, nullable: true, description: 'Последние четыре символа номера счёта, например `…09c3`.'}
         capital:
           type: object
@@ -5018,6 +5517,10 @@ components:
           minItems: 1
           items: {type: string, minLength: 1}
           description: Тикеры акций, коды семейств (автоматическая цепочка) и короткие имена контрактов (фиксированный); без поля — `all`.
+        drafts:
+          type: array
+          items: {type: string, minLength: 1}
+          description: '`id` черновиков привязок, которые прогон торгует наравне с активными (2.17.0); не черновик — `422 BINDINGS_REJECTED`.'
     HistoryRunState:
       type: string
       enum: [queued, starting, running, stopping, finished, stopped, failed, cancelled, interrupted]
@@ -5025,7 +5528,7 @@ components:
       type: object
       additionalProperties: false
       required: [id, state, request, accepted_at, started_at, finished_at, queue_position, reason,
-                 market_data_sync, progress, process, bindings, catalog_revision, _links, _actions]
+                 market_data_sync, progress, process, bindings, catalog_revision, drafts, _links, _actions]
       properties:
         id: {type: string, example: '20261024-101500'}
         state: {$ref: '#/components/schemas/HistoryRunState'}
@@ -5066,6 +5569,10 @@ components:
           minimum: 1
           nullable: true
           description: 'Ревизия снимка справочника, по которому торгует прогон (2.16.0): снимок фиксируется при постановке; `null` — прогон принят прежней версией.'
+        drafts:
+          type: array
+          items: {type: string}
+          description: Черновики привязок, которые прогон торгует наравне с активными (2.17.0).
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
     HistoryRunList:

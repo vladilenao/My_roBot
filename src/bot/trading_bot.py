@@ -806,6 +806,16 @@ class TradingBot:
         )
 
     # ── диспетчеризация привязок по типу инструмента ──
+    def forget_bindings(self, ids) -> None:
+        """Новая ревизия справочника (add-binding-catalog-edit): требования привязок пересчитываются заново."""
+        for binding_id in ids:
+            self._binding_minimums.pop(binding_id, None)
+        live = getattr(self, "_live_analysis", None)
+        if live is not None:
+            for binding_id in ids:
+                live.requirements.pop(binding_id, None)
+                live.depths.pop(binding_id, None)
+
     def _strategies_for(self, instrument: Instrument) -> list[Assignment]:
         return assignments_for(instrument, self._share_strategies, self._future_strategies)
 

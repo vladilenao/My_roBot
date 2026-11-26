@@ -1,0 +1,330 @@
+"""Команды справочника ``/api/v1/catalog`` (add-binding-catalog-edit, design.md решения 1–7, 9).
+
+Разбор тела → проверки ``src/catalog/validation.py`` → запись ``CatalogStore`` одной транзакцией (``If-Match``,
+ревизия, журнал; состав контуров — колбэком в той же транзакции) → пересборка снимка робота (``LiveCatalog``)
+→ ответ видом ресурса из ``CatalogView`` с ``notices``.
+
+«Можно ли» решают ``binding_rules``/``instrument_rules`` из ``catalog_view``: те же правила рисуют ``_actions``.
+"""
+
+from __future__ import annotations
+
+from http import HTTPStatus
+from typing import Any, Callable, Mapping
+
+from src.bot import control_views as views
+from src.bot.catalog_view import (ACTIVE, CatalogViewError, binding_href, confirm_text, in_use_reason,
+                                  instrument_href, membership, path_parts)
+from src.catalog.store import (ARCHIVED, CATALOG_CONFLICT, CATALOG_EXISTS, CATALOG_INVALID, CONFIRM_REQUIRED, DRAFT,
+                               NOT_FOUND, CatalogConflict, CatalogMissing, CatalogRefused)
+from src.catalog.validation import CatalogError, check_binding_id, check_instrument, checked_timeframe, validate_binding
+from src.strategies.contracts import DEFAULT_FILTER_PROFILE
+
+CREATE_FIELDS = {"id", "instrument", "strategy", "timeframe", "management", "filter", "priority", "clusters", "status"}
+SETTING_FIELDS = {"management": "management", "filter": "filter_profile", "priority": "priority",
+                  "clusters": "clusters"}
+BASE_FIELDS = {"instrument", "strategy", "timeframe", "id"}
+
+STATUS_CODES = {NOT_FOUND: HTTPStatus.NOT_FOUND, CATALOG_INVALID: HTTPStatus.UNPROCESSABLE_ENTITY,
+                CATALOG_EXISTS: HTTPStatus.CONFLICT, CATALOG_CONFLICT: HTTPStatus.CONFLICT,
+                CONFIRM_REQUIRED: HTTPStatus.CONFLICT}
+
+
+class InstrumentRejected(Exception):
+    """Брокер не подтвердил инструмент: причина для пользователя, без текста запроса и секретов."""
+
+
+class CoreNotReady(Exception):
+    """Ядро ещё не готово к запросу брокеру."""
+
+
+def _bad(detail: str) -> CatalogViewError:
+    return CatalogViewError(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST", detail)
+
+
+def _object(body, allowed: set[str], *, required: tuple[str, ...] = ()) -> dict:
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        raise _bad("Тело команды — JSON-объект.")
+    unknown = sorted(set(body) - allowed)
+    if unknown:
+        raise _bad(f"Неизвестные поля: {', '.join(unknown)}; допустимые: {', '.join(sorted(allowed)) or 'нет'}.")
+    missing = [name for name in required if name not in body]
+    if missing:
+        raise _bad(f"Обязательные поля: {', '.join(missing)}.")
+    return body
+
+
+def _string(body: dict, key: str, *, optional: bool = True) -> str | None:
+    value = body.get(key)
+    if value is None and optional:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise _bad(f"{key} — непустая строка.")
+    return value.strip()
+
+
+def _priority(body: dict) -> int | None:
+    value = body.get("priority")
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _bad("priority — целое число.")
+    return value
+
+
+def _instrument_ref(body: dict) -> tuple[str, str] | None:
+    value = body.get("instrument")
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"type", "key"}:
+        raise _bad("instrument — объект {\"type\": \"share\" | \"future\", \"key\": \"SBER\"}.")
+    try:
+        key = check_instrument(value["type"], value["key"])
+    except CatalogError as exc:
+        raise CatalogRefused(CATALOG_INVALID, str(exc)) from None
+    return value["type"], key
+
+
+class CatalogCommands:
+    """Команды справочника робота.
+
+    ``live`` — ``LiveCatalog``; ``view`` — ``CatalogView`` (ответ и «где торгуется»); ``members_in(conn)`` —
+    составы контуров тем же соединением транзакции; ``check_instrument(kind, key)`` — карточка брокера или
+    ``InstrumentRejected``/``CoreNotReady``; ``notices(assignment)`` — что заработает после перезапуска робота.
+    """
+
+    def __init__(self, *, store, live, view, profiles: Mapping[str, Mapping[str, Any]] | None,
+                 timeframes: tuple[str, ...], triple_screen_multiplier: int, default_timeframe: str,
+                 members_in: Callable[[Any], dict[str, tuple]],
+                 check_instrument: Callable[[str, str], dict] | None = None,
+                 notices: Callable[[Any], list[str]] = lambda assignment: [],
+                 strategies: frozenset[str] | None = None, filters: frozenset[str] | None = None) -> None:
+        self._store = store
+        self._live = live
+        self._view = view
+        self._profiles = profiles
+        self._timeframes = tuple(timeframes)
+        self._multiplier = triple_screen_multiplier
+        self._default_timeframe = default_timeframe
+        self._members_in = members_in
+        self._check_instrument = check_instrument
+        self._notices = notices
+        self._strategies = strategies
+        self._filters = filters
+        view.commands = self
+
+    # --- вход ------------------------------------------------------------------
+    def handle(self, method: str, path: str, body, expected: int | None) -> tuple[int, dict, dict | None]:
+        """Команда → ``(код, тело, заголовки)``; ошибки — ``CatalogViewError`` с кодом ``problem+json``."""
+        parts = path_parts(path)
+        try:
+            route = self._route(method, parts)
+            if route is None:
+                raise CatalogViewError(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Эндпоинт не найден.")
+            return route(body, expected)
+        except CatalogConflict as exc:
+            raise CatalogViewError(HTTPStatus.PRECONDITION_FAILED, "REVISION_CHANGED", str(exc)) from None
+        except CatalogRefused as exc:
+            raise CatalogViewError(STATUS_CODES.get(exc.code, HTTPStatus.CONFLICT), exc.code, exc.detail) from None
+        except CatalogMissing as exc:
+            raise CatalogViewError(HTTPStatus.SERVICE_UNAVAILABLE, "CATALOG_NOT_READY", str(exc)) from None
+        except CatalogError as exc:
+            raise CatalogViewError(HTTPStatus.UNPROCESSABLE_ENTITY, CATALOG_INVALID, str(exc)) from None
+
+    def _route(self, method: str, parts: list[str]):
+        if method == "POST" and parts == ["instruments"]:
+            return self.add_instrument
+        if parts[:1] == ["instruments"] and len(parts) in (3, 4):
+            kind, key, verb = parts[1], parts[2], (parts[3] if len(parts) == 4 else None)
+            if method == "PATCH" and verb is None:
+                return lambda body, expected: self.set_timeframe(kind, key, body, expected)
+            if method == "POST" and verb in ("archive", "restore"):
+                return lambda body, expected: self.instrument_status(kind, key, verb, body, expected)
+        if method == "POST" and parts == ["bindings"]:
+            return self.create_binding
+        if parts[:1] == ["bindings"] and len(parts) in (2, 3):
+            binding_id, verb = parts[1], (parts[2] if len(parts) == 3 else None)
+            if method == "PATCH" and verb is None:
+                return lambda body, expected: self.update_binding(binding_id, body, expected)
+            if method == "POST" and verb == "copy":
+                return lambda body, expected: self.copy_binding(binding_id, body, expected)
+            if method == "POST" and verb == "status":
+                return lambda body, expected: self.binding_status(binding_id, body, expected)
+            if method == "POST" and verb == "archive":
+                return lambda body, expected: self.archive_binding(binding_id, body, expected)
+        return None
+
+    # --- ответы ------------------------------------------------------------------
+    def _instrument_reply(self, status: int, kind: str, key: str, write, extra: dict | None = None):
+        self._live.refresh()
+        payload, revision = self._view.get(instrument_href(kind, key), {})
+        headers = {**views.etag(revision), **({"Location": instrument_href(kind, key)}
+                                               if status == HTTPStatus.CREATED else {})}
+        return int(status), {**payload, **(extra or {}), "notices": []}, headers
+
+    def _binding_reply(self, status: int, write, notices: list[str] | None = None):
+        self._live.refresh()
+        href = binding_href(write.item.binding_id)
+        payload, revision = self._view.get(href, {})
+        headers = {**views.etag(revision), **({"Location": href} if status == HTTPStatus.CREATED else {})}
+        return int(status), {**payload, "notices": list(notices or ())}, headers
+
+    def _validate(self, assignment) -> None:
+        validate_binding(assignment, profiles=self._profiles, timeframes=self._timeframes,
+                         triple_screen_multiplier=self._multiplier, strategies=self._strategies,
+                         filters=self._filters)
+
+    def _notices_for(self, row) -> list[str]:
+        return list(self._notices(row.assignment())) if row.status == ACTIVE else []
+
+    def _row(self, binding_id: str):
+        _, _, bindings = self._store.contents()
+        found = next((item for item in bindings if item.binding_id == binding_id), None)
+        if found is None:
+            raise CatalogRefused(NOT_FOUND, f"Привязки {binding_id!r} нет в справочнике.")
+        return found
+
+    # --- инструменты ---------------------------------------------------------------
+    def add_instrument(self, body, expected):
+        body = _object(body, {"type", "key", "timeframe"}, required=("type", "key"))
+        kind = body["type"]
+        key = check_instrument(kind, body["key"])
+        timeframe = body.get("timeframe")
+        if timeframe is not None:
+            if not isinstance(timeframe, str):
+                raise _bad("timeframe — строка или null.")
+            checked_timeframe(timeframe, f"timeframe инструмента {key!r}", self._timeframes)
+        broker = None
+        if self._check_instrument is not None:
+            try:
+                broker = self._check_instrument(kind, key)
+            except CoreNotReady as exc:
+                raise CatalogViewError(HTTPStatus.SERVICE_UNAVAILABLE, "CORE_NOT_READY", str(exc)) from None
+            except InstrumentRejected as exc:
+                raise CatalogViewError(HTTPStatus.UNPROCESSABLE_ENTITY, "INSTRUMENT_REJECTED", str(exc)) from None
+        write = self._store.add_instrument(kind, key, timeframe, expected=expected)
+        return self._instrument_reply(HTTPStatus.CREATED, kind, key, write, {"broker": broker})
+
+    def set_timeframe(self, kind: str, key: str, body, expected):
+        body = _object(body, {"timeframe"}, required=("timeframe",))
+        timeframe = body["timeframe"]
+        if timeframe is not None:
+            if not isinstance(timeframe, str):
+                raise _bad("timeframe — строка или null.")
+            checked_timeframe(timeframe, f"timeframe инструмента {key!r}", self._timeframes)
+        write = self._store.set_instrument_timeframe(kind, key, timeframe, expected=expected)
+        return self._instrument_reply(HTTPStatus.OK, kind, key, write)
+
+    def instrument_status(self, kind: str, key: str, verb: str, body, expected):
+        _object(body, set())
+        status = ARCHIVED if verb == "archive" else ACTIVE
+        write = self._store.set_instrument_status(kind, key, status, expected=expected)
+        return self._instrument_reply(HTTPStatus.OK, kind, key, write)
+
+    # --- привязки ------------------------------------------------------------------
+    def create_binding(self, body, expected, *, source=None):
+        body = _object(body, CREATE_FIELDS, required=() if source is not None else ("instrument", "strategy",
+                                                                                     "management"))
+        instrument = _instrument_ref(body) or (None if source is None else (source.instrument_type,
+                                                                            source.instrument_key))
+        binding_id = body.get("id")
+        if binding_id is not None:
+            check_binding_id(binding_id)
+        status = body.get("status", DRAFT)
+        if status not in (DRAFT, ACTIVE):
+            raise _bad("status новой привязки — draft или active.")
+
+        def pick(key: str, field: str, default):
+            if key in body:
+                return _priority(body) if key == "priority" else _string(body, key)
+            return getattr(source, field) if source is not None else default
+
+        strategy = pick("strategy", "strategy", None)
+        management = pick("management", "management", None)
+        same_base = source is not None and instrument == (source.instrument_type, source.instrument_key) \
+            and strategy == source.strategy
+        timeframe = _string(body, "timeframe") if "timeframe" in body else \
+            (source.timeframe if same_base or (source is not None and "instrument" not in body) else None)
+        write = self._store.create_binding(
+            instrument_type=instrument[0], key=instrument[1], strategy=strategy, timeframe=timeframe,
+            management=management, filter_profile=pick("filter", "filter_profile", DEFAULT_FILTER_PROFILE),
+            priority=pick("priority", "priority", 0), clusters=pick("clusters", "clusters", "off"), status=status,
+            binding_id=binding_id, default_timeframe=self._default_timeframe, validate=self._validate,
+            expected=expected, message=None if source is None else f"Копия привязки {source.binding_id}")
+        return self._binding_reply(HTTPStatus.CREATED, write, self._notices_for(write.item))
+
+    def copy_binding(self, binding_id: str, body, expected):
+        return self.create_binding(body, expected, source=self._row(binding_id))
+
+    def update_binding(self, binding_id: str, body, expected):
+        body = _object(body, {*SETTING_FIELDS, *BASE_FIELDS, "confirm", "status"})
+        base = sorted(set(body) & BASE_FIELDS)
+        if base:
+            raise CatalogRefused(CATALOG_INVALID, f"Основа привязки неизменна ({', '.join(base)}): скопируйте её "
+                                                  "как новую — POST …/bindings/{id}/copy.")
+        if "status" in body:
+            raise _bad("Статус меняется командой POST …/bindings/{id}/status или …/archive.")
+        confirm = body.get("confirm", False)
+        if not isinstance(confirm, bool):
+            raise _bad("confirm — true или false.")
+        changes = {}
+        for key, field in SETTING_FIELDS.items():
+            if key in body:
+                changes[field] = _priority(body) if key == "priority" else _string(body, key, optional=False)
+        if not changes:
+            raise _bad(f"Нечего менять: передайте хотя бы одно из {', '.join(SETTING_FIELDS)}.")
+        write = self._store.update_binding(binding_id, changes, validate=self._validate,
+                                           guard=self._edit_guard(confirm), expected=expected)
+        return self._binding_reply(HTTPStatus.OK, write, self._notices_for(write.item) if write.changed else [])
+
+    def binding_status(self, binding_id: str, body, expected):
+        body = _object(body, {"status"}, required=("status",))
+        status = body["status"]
+        if status not in (DRAFT, ACTIVE):
+            raise _bad("status — draft или active; в архив — POST …/bindings/{id}/archive.")
+        if status == DRAFT:
+            self._refuse_in_use(binding_id)
+        write = self._store.set_binding_status(binding_id, status, validate=self._validate,
+                                               guard=self._status_guard, expected=expected)
+        return self._binding_reply(HTTPStatus.OK, write, self._notices_for(write.item) if write.changed else [])
+
+    def archive_binding(self, binding_id: str, body, expected):
+        _object(body, set())
+        self._refuse_in_use(binding_id)
+        write = self._store.set_binding_status(binding_id, ARCHIVED, guard=self._status_guard, expected=expected)
+        return self._binding_reply(HTTPStatus.OK, write)
+
+    # --- состав и сделки -------------------------------------------------------------
+    def _refuse_in_use(self, binding_id: str) -> None:
+        """До транзакции: незакрытые сделки по журналам контуров (другие файлы); состав — ещё и в транзакции."""
+        row = self._row(binding_id)
+        if row.status == ARCHIVED:
+            return
+        reason = in_use_reason(self._view.where([row])[binding_id], self._view.titles)
+        if reason is not None:
+            raise CatalogRefused(CATALOG_CONFLICT, reason)
+
+    def _membership(self, conn, row) -> dict[str, str | None]:
+        return {contour: membership(row, members, contour) for contour, members in self._members_in(conn).items()}
+
+    def _status_guard(self, conn, row, action: str) -> None:
+        """В транзакции записи: привязка не в составе ни одного контура."""
+        members = [self._view.titles.get(contour, contour)
+                   for contour, member in self._membership(conn, row).items() if member == ACTIVE]
+        if members:
+            raise CatalogRefused(CATALOG_CONFLICT, f"Привязка в составе контура: {', '.join(members)}. "
+                                                   "Сначала уберите её из состава.")
+
+    def _edit_guard(self, confirm: bool):
+        def guard(conn, row, action: str) -> None:
+            """В транзакции записи: привязка в составе контура вида «счёт» — нужна явная ``confirm``."""
+            if confirm:
+                return
+            where = {contour: {"member": member} for contour, member in self._membership(conn, row).items()}
+            text = confirm_text(where, self._view.confirm)
+            if text is not None:
+                raise CatalogRefused(CONFIRM_REQUIRED, text)
+
+        return guard

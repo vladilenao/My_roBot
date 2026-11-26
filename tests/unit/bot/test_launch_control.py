@@ -368,7 +368,7 @@ def test_server_needs_some_key(tmp_path):
 
 class TestContract:
     def test_version_and_control_routes(self):
-        assert SPEC["info"]["version"] == "2.16.0"   # add-binding-catalog-store
+        assert SPEC["info"]["version"] == "2.17.0"   # add-binding-catalog-edit
         put = SPEC["paths"]["/api/v1/emulation/target"]["put"]
         assert put["security"] == [{"ControlToken": []}]
         assert set(put["responses"]) >= {"200", "202", "400", "401", "403", "409", "412", "422"}
@@ -405,7 +405,7 @@ class TestContract:
         srv, _ = server
         address, port = srv.address
         with request.urlopen(f"http://{address}:{port}/openapi.yaml", timeout=5) as response:
-            assert "version: 2.16.0" in response.read().decode("utf-8")
+            assert "version: 2.17.0" in response.read().decode("utf-8")
 
     def test_schemas_use_only_openapi_keywords(self):
         """Запятая в описании без кавычек превращает хвост фразы в ключ схемы — такой контракт невалиден."""
@@ -508,7 +508,8 @@ class TestStopAndRelaunch:
                                                  "members": [{"key": "NG-12.26", "state": "trading"}]})
         control.put_target("no_entries", None)
         view = control.emulation()
-        assert view["current"] == {"state": "running", "applied_revision": 1, "open_positions": 2,
+        assert view["current"] == {"state": "running", "applied_revision": 1, "catalog_revision": None,
+                                   "open_positions": 2,
                                    "pending_entries": 0, "last_tick_at": "2026-10-24T10:00:00Z", "core_link": "lost"}
         assert view["target"]["revision"] == 2 and view["state"] == "stopping_no_entries"
         (directory / "status.json").write_text("{broken", encoding="utf-8")

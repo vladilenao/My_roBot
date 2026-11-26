@@ -111,8 +111,12 @@ def _pair_payload(pair) -> dict:
 
 
 def _request_payload(request) -> dict:
-    return {"from": f"{request.start:%Y-%m-%d %H:%M}", "to": f"{request.end:%Y-%m-%d %H:%M}",
-            "pause": float(request.pause), "instruments": list(request.instruments)}
+    payload = {"from": f"{request.start:%Y-%m-%d %H:%M}", "to": f"{request.end:%Y-%m-%d %H:%M}",
+               "pause": float(request.pause), "instruments": list(request.instruments)}
+    drafts = list(getattr(request, "drafts", ()) or ())
+    if drafts:
+        payload["drafts"] = drafts       # черновики привязок прогона (add-binding-catalog-edit)
+    return payload
 
 
 def _now() -> str:
@@ -212,6 +216,7 @@ class HistoryRuns:
         self._share = share_strategies
         self._future = future_strategies
         # Снимок справочника (add-binding-catalog-store): фиксируется у прогона при постановке; None — без снимка.
+        # Поставщик текущего снимка (``LiveCatalog``, add-binding-catalog-edit) — новая ревизия и черновики.
         self._catalog = catalog
         self._log_file = log_file
         self._provider_factory = provider_factory
@@ -288,19 +293,23 @@ class HistoryRuns:
         from src.bot.launch import classify_tokens
         from src.history.bindings import target_bindings
 
-        targets, rejections = classify_tokens(request.instruments, self._share, self._future)
+        catalog, refused = self._run_catalog(request)
+        if refused is not None:
+            return 422, refused
+        share, future = (self._share, self._future) if catalog is None else catalog.strategies
+        targets, rejections = classify_tokens(request.instruments, share, future)
         if rejections:
             return 422, _rejected(rejections, "Прогон не поставлен в очередь.")
         payload = _request_payload(request)
         # Связки — на момент постановки: смена конфигурации потом их не меняет (add-history-preflight-api).
-        bindings = target_bindings(targets, self._share, self._future)
+        bindings = target_bindings(targets, share, future)
         snapshot = None
-        if self._catalog is not None:
+        if catalog is not None:
             from src.catalog.model import catalog_payload
 
             # Полный снимок справочника (add-binding-catalog-store): прогон торгует по нему, а связки — все поля.
-            snapshot = catalog_payload(self._catalog)
-            full = {item.id: item for item in self._catalog.bindings()}
+            snapshot = catalog_payload(catalog)
+            full = {item.id: item for item in catalog.bindings()}
             bindings = [{**row, "priority": full[row["id"]].priority, "clusters": full[row["id"]].clusters}
                         if row["id"] in full else row for row in bindings]
         with self._lock:
@@ -312,13 +321,44 @@ class HistoryRuns:
         self._wake.set()
         return 202, self.payload(run)
 
+    def _run_catalog(self, request):
+        """Снимок прогона: текущая ревизия справочника и черновики запроса (add-binding-catalog-edit).
+
+        Возвращает ``(снимок или None, отказ или None)``; ``None`` вместо снимка — робот без справочника
+        (тесты), торгуют словари конструктора.
+        """
+        drafts = tuple(getattr(request, "drafts", ()) or ())
+        current = getattr(self._catalog, "current", None)
+        if current is None:
+            if drafts:
+                return None, {"code": "BINDINGS_REJECTED", "message": "Черновики недоступны: справочника нет.",
+                              "rejections": [{"binding": item, "reason": "Справочника нет."} for item in drafts]}
+            return self._catalog, None
+        if not drafts:
+            return current(), None
+        from src.catalog.validation import CatalogError
+
+        try:
+            catalog, refused = self._catalog.with_drafts(drafts)
+        except CatalogError as exc:
+            return None, {"code": "BINDINGS_REJECTED", "message": str(exc),
+                          "rejections": [{"binding": item, "reason": str(exc)} for item in drafts]}
+        if refused:
+            return None, {"code": "BINDINGS_REJECTED", "message": "Прогон не принят: черновики не найдены.",
+                          "rejections": [{"binding": item, "reason": reason} for item, reason in refused]}
+        return catalog, None
+
     def preflight(self, request) -> tuple[int, dict]:
         """Проверка прогона без очереди: те же отказы, сверка и предпроверка, что у прогона; файлов нет."""
         from src.api.emulator_client import EmulatorError
         from src.bot import control_views as views
         from src.bot.launch import classify_tokens
 
-        _, rejections = classify_tokens(request.instruments, self._share, self._future)
+        catalog, refused = self._run_catalog(request)
+        if refused is not None:
+            return 422, refused
+        share, future = (self._share, self._future) if catalog is None else catalog.strategies
+        _, rejections = classify_tokens(request.instruments, share, future)
         if rejections:
             return 422, _rejected(rejections, "Прогон не проверен.")
         if self._checker is None:
@@ -327,7 +367,9 @@ class HistoryRuns:
         try:
             with self._sync_lock:
                 sync, _, _ = self._prepare(provider)
-            outcome = self._checker(request, provider)
+            # Черновики — снимком только этой проверки; без них проверка берёт текущий снимок робота.
+            outcome = self._checker(request, provider, catalog) if getattr(request, "drafts", ()) \
+                else self._checker(request, provider)
         except EmulatorError as exc:
             log.warning("Проверка прогона не выполнена: эмулятор данных — %s", exc.code)
             return 503, {"code": "SOURCE_UNAVAILABLE", "message": f"Проверка не выполнена — {exc.message}"
@@ -459,6 +501,7 @@ class HistoryRuns:
                                                            "snapshot_generation": sync.get("snapshot_generation")},
             "progress": progress, "process": process, "bindings": run.bindings,
             "catalog_revision": None if run.catalog is None else run.catalog.get("revision"),
+            "drafts": list((run.request or {}).get("drafts") or []),
             "_links": links, "_actions": views.run_action_list(run_id, views.run_actions(run.state)),
         }
 

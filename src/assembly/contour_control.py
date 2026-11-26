@@ -27,6 +27,7 @@ from typing import Callable
 from src.assembly.contracts import contracts_from_payload, instrument_from_payload
 from src.assembly.core_state import CLOSE_ALL, read_desired
 from src.assembly.pulse import LINK_LOST, LINK_OK
+from src.instruments.model import instrument_key
 from src.logging_setup import get_logger
 
 log = get_logger(__name__)
@@ -68,7 +69,7 @@ class ContourControl:
 
     def __init__(self, *, core_db: Path, contour_id: str, journal_db: Path, status_path: Path,
                  request_stop: Callable[[str], None], version: str = "", pid: int | None = None,
-                 warm_timeout: float = 600.0, clock: Callable[[], float] = time.monotonic) -> None:
+                 warm_timeout: float = 600.0, clock: Callable[[], float] = time.monotonic, catalog=None) -> None:
         self._core_db = Path(core_db)
         self._contour_id = contour_id
         self._journal_db = Path(journal_db)
@@ -94,6 +95,10 @@ class ContourControl:
         self._core_link = LINK_OK
         self._alive_at: str | None = None
         self._exited: tuple[str, str] | None = None
+        # Ревизия справочника на ходу (add-binding-catalog-edit): ``CatalogFollower`` или None (без подхвата).
+        self._catalog = catalog
+        # Инструменты, получившие привязку с новым ТФ: прогрев и обзор заново, ключ → состояние.
+        self._rewarm: dict[str, dict] = {}
 
     @property
     def core_link(self) -> str:
@@ -130,10 +135,15 @@ class ContourControl:
         self._remainder = self._count()
         self._write_status()
 
+    @property
+    def catalog_revision(self) -> int | None:
+        return None if self._catalog is None else self._catalog.revision
+
     def before_tick(self) -> None:
         """Начало завершения тика: новое поколение применяется, остановка повторяется до пустого остатка."""
         if self._manager is not None:
             self._manager.hold_entries(self._core_link == LINK_LOST)
+        self._apply_catalog()
         desired = self._read()
         if desired is not None and desired.generation != self._generation:
             self._apply(desired)
@@ -184,6 +194,42 @@ class ContourControl:
         self._state = RUNNING if mode is None else f"stopping_{mode}"
         self._generation = desired.generation
         self._save()
+
+    # ── Ревизия справочника на ходу (add-binding-catalog-edit, design.md решение 8) ──
+
+    def _apply_catalog(self) -> None:
+        """Новая ревизия — в словари бота до состава; открытые сделки ведёт план, а не привязка."""
+        if self._catalog is None or self._roster is None:
+            return
+        update = self._catalog.poll()
+        changed = () if update is None else self._roster.rebind(update.catalog, everything=True)
+        for instrument, new_timeframe in changed:
+            key = instrument_key(instrument)
+            if new_timeframe:
+                log.info("Контур %s: у %s новый ТФ привязки — прогрев", self._contour_id,
+                         instrument.short_name or instrument.label)
+                self._rewarm[key] = {"instrument": instrument, "since": self._clock(), "warmed": False}
+            elif key not in self._rewarm:
+                self._roster.warm(instrument)
+        if self._rewarm:
+            self._progress_rewarm()
+
+    def _progress_rewarm(self) -> None:
+        now = self._clock()
+        for key, entry in list(self._rewarm.items()):
+            instrument = entry["instrument"]
+            if key not in self._roster.keys():
+                self._rewarm.pop(key)
+                continue
+            if not entry["warmed"]:
+                entry["warmed"] = self._roster.warm(instrument)
+                continue
+            if not self._roster.ready(instrument) and now - entry["since"] < self._warm_timeout:
+                continue
+            self._roster.admit(instrument)
+            self._rewarm.pop(key)
+            log.info("Контур %s: %s торгует новыми привязками", self._contour_id,
+                     instrument.short_name or instrument.label)
 
     # ── Состав контура (add-contour-membership) ──
 
@@ -293,6 +339,7 @@ class ContourControl:
             "contour_id": self._contour_id, "state": self._state, "applied_generation": self._generation,
             "stop_mode": self._mode, "open_positions": positions, "pending_entries": entries,
             "last_tick_at": self._last_tick_at, "version": self._version, "pid": self._pid,
+            "catalog_revision": self.catalog_revision,
             "members": [{"key": key, "name": entry["member"].name, "state": entry["state"]}
                         for key, entry in self._members.items()],
         }

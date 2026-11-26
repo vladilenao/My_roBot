@@ -32,7 +32,7 @@ def test_robot_imports_once_and_trades_the_stored_catalog(tmp_path, monkeypatch,
     monkeypatch.setattr(run, "BINDING_CATALOG", CATALOG)
     with caplog.at_level(logging.INFO, logger="run"):
         info = run._prepare_catalog(path)
-    assert info == {"revision": 1, "config_diverged": False, "config_differences": []}
+    assert info == {"revision": 1, "config_diverged": False, "config_differences": [], "edited": False}
     assert run._catalog().revision == 1 and run._catalog().instruments == CATALOG.instruments
     assert "Справочник привязок импортирован из конфигурации в core.sqlite3: инструментов 2, привязок 2" in caplog.text
 
@@ -44,7 +44,7 @@ def test_robot_imports_once_and_trades_the_stored_catalog(tmp_path, monkeypatch,
     with caplog.at_level(logging.INFO, logger="run"):
         info = run._prepare_catalog(path)
     assert info == {"revision": 1, "config_diverged": True,
-                    "config_differences": [{"binding": "share-sber-flat", "change": "changed"}]}
+                    "config_differences": [{"binding": "share-sber-flat", "change": "changed"}], "edited": False}
     assert run._catalog().binding("share-sber-flat").filter_profile == "basic_levels"
     assert "импортирован" not in caplog.text
     assert "[strategies.*] конфигурации расходятся со справочником (1): share-sber-flat" in caplog.text
@@ -191,3 +191,48 @@ def test_history_process_trades_its_snapshot_not_the_current_catalog(tmp_path, m
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
     assert run.main(["--contour", "history", name]) == 0
     assert seen["catalog"].instruments == CATALOG.instruments
+
+
+# --- правка справочника на ходу (add-binding-catalog-edit) ---------------------------------
+def test_robot_catalog_commands_refresh_process_snapshot(tmp_path, monkeypatch):
+    from src.bot import control_views as views
+    from src.catalog.live import LiveCards
+
+    path = tmp_path / "core.sqlite3"
+    core_state = CoreStateStore(path)
+    monkeypatch.setattr(run, "BINDING_CATALOG", CATALOG)
+    try:
+        info = run._prepare_catalog(path)
+        live = run._live_catalog(path)
+        cards = run._binding_cards()
+        assert isinstance(cards, LiveCards) and cards["share-sber-flat"]["filter"] == "basic_levels"
+        view = run._catalog_view(tmp_path, core_state, {}, lambda: info)
+        assert view.commands is not None and view.confirm == {"account": "Счёт", "finam": "Счёт Финам"}
+        live.on_change(lambda catalog: info.update(revision=catalog.revision, edited=True))
+        status, payload, headers = view.commands.handle(
+            "PATCH", views.CATALOG_BINDINGS + "/share-sber-flat", {"filter": "raw"}, 1)
+        assert status == 200 and headers["ETag"] == '"2"'
+        # Снимок процесса робота и карточки слоя API — новой ревизии; сводка ядра — тоже.
+        assert run._catalog().revision == 2 and run._catalog().binding("share-sber-flat").filter_profile == "raw"
+        assert cards["share-sber-flat"]["filter"] == "raw" and info["revision"] == 2 and info["edited"] is True
+        # Новый ТФ: ядро соберёт его после перезапуска — ответ команды говорит об этом.
+        status, payload, _ = view.commands.handle("POST", views.CATALOG_BINDINGS + "/share-sber-flat/copy",
+                                                  {"timeframe": "1d", "status": "active"}, None)
+        assert status == 201 and any("1d" in notice for notice in payload["notices"])
+    finally:
+        run._use_catalog(None)
+        run._use_live(None)
+
+
+def test_contour_follower_reads_store_readonly(tmp_path, monkeypatch):
+    path = tmp_path / "core.sqlite3"
+    CoreStateStore(path)
+    CatalogStore(path).import_catalog(CATALOG, source="robot.toml")
+    try:
+        run._process_catalog(tmp_path)
+        follower = run._catalog_follower(tmp_path, "sandbox")
+        CatalogStore(path).update_binding("share-sber-flat", {"priority": 4}, validate=lambda assignment: None)
+        update = follower.poll()
+        assert update.catalog.revision == 2 and update.changed == {"share-sber-flat"}
+    finally:
+        run._use_catalog(None)

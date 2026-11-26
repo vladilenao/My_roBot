@@ -57,6 +57,8 @@ class LaunchRequest:
     wait_command: bool = False
     # Ревизия из If-Match команды эмуляции (rework-contour-api); None — без проверки.
     expected_revision: int | None = None
+    # Черновики привязок, которые прогон истории торгует наравне с активными (add-binding-catalog-edit).
+    drafts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

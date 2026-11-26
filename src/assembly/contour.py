@@ -324,6 +324,32 @@ class _Roster:
         if instrument_key(instrument) not in self.keys():
             self._bot._instruments.append(instrument)
 
+    def forget(self, ids) -> None:
+        """Требования привязок новой ревизии считаются заново (add-binding-catalog-edit)."""
+        self._bot.forget_bindings(ids)
+
+    def rebind(self, catalog, *, everything: bool) -> list[tuple[object, bool]]:
+        """Новая ревизия справочника в словарях бота (add-binding-catalog-edit, design.md решение 8).
+
+        Кэши требований изменённых привязок сбрасываются. Возвращает инструменты состава, чьи привязки
+        изменились, с признаком «появился новый ТФ» — такой инструмент проходит прогрев и обзор заново.
+        """
+        from src.catalog.live import replace_assignments
+
+        bot = self._bot
+        before = {instrument_key(item): {a.timeframe for a in bot._strategies_for(item)} for item in bot._instruments}
+        assigned = {instrument_key(item): list(bot._strategies_for(item)) for item in bot._instruments}
+        changed = replace_assignments((bot._share_strategies, bot._future_strategies), catalog,
+                                      everything=everything)
+        self.forget(changed)
+        affected = []
+        for item in bot._instruments:
+            key = instrument_key(item)
+            now = list(bot._strategies_for(item))
+            if now != assigned[key]:
+                affected.append((item, bool({a.timeframe for a in now} - before[key])))
+        return affected
+
     def retire(self, instrument) -> None:
         key = instrument_key(instrument)
         self._bot._instruments[:] = [item for item in self._bot._instruments if instrument_key(item) != key]

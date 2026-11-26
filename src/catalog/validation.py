@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -227,6 +228,26 @@ def validate_triple_screen_hierarchy(
                 ) from exc
 
 
+def _check_binding_fields(binding, *, profiles: Mapping[str, Mapping[str, Any]] | None, timeframes: Sequence[str],
+                          path: Path | str) -> None:
+    """Правила привязки, общие для загрузки снимка и команд API: ТФ, кластеры, профиль управления."""
+    if binding.timeframe not in timeframes:
+        raise CatalogError(f"{path}: привязка {binding.id!r}: недопустимый таймфрейм {binding.timeframe!r}; "
+                           f"допустимые: {', '.join(sorted(timeframes))}")
+    try:
+        check_mode(binding.clusters)
+    except ValueError as exc:
+        raise CatalogError(f"{path}: привязка {binding.id!r}: {exc}") from None
+    if profiles is not None:
+        if binding.management not in profiles:
+            raise CatalogError(f"{path}: привязка {binding.id!r} ссылается на неизвестный management "
+                               f"{binding.management!r}")
+        if profiles[binding.management].get("type") == "pattern_targets" \
+                and binding.strategy not in PATTERN_STRATEGIES:
+            raise CatalogError(f"{path}: привязка {binding.id!r}: pattern_targets несовместим со стратегией "
+                               f"{binding.strategy!r}")
+
+
 def validate_catalog(catalog, *, profiles: Mapping[str, Mapping[str, Any]] | None, timeframes: Sequence[str],
                      triple_screen_multiplier: int, path: Path | str) -> None:
     """Проверка снимка справочника из базы (add-binding-catalog-store, design.md решение 4).
@@ -243,20 +264,74 @@ def validate_catalog(catalog, *, profiles: Mapping[str, Mapping[str, Any]] | Non
             if binding.id in seen:
                 raise CatalogError(f"{path}: повторяющийся id привязки {binding.id!r}")
             seen.add(binding.id)
-            if binding.timeframe not in timeframes:
-                raise CatalogError(f"{path}: привязка {binding.id!r}: недопустимый таймфрейм {binding.timeframe!r}; "
-                                   f"допустимые: {', '.join(sorted(timeframes))}")
-            try:
-                check_mode(binding.clusters)
-            except ValueError as exc:
-                raise CatalogError(f"{path}: привязка {binding.id!r}: {exc}") from None
-            if profiles is not None:
-                if binding.management not in profiles:
-                    raise CatalogError(f"{path}: привязка {binding.id!r} ссылается на неизвестный management "
-                                       f"{binding.management!r}")
-                if profiles[binding.management].get("type") == "pattern_targets" \
-                        and binding.strategy not in PATTERN_STRATEGIES:
-                    raise CatalogError(f"{path}: привязка {binding.id!r}: pattern_targets несовместим со стратегией "
-                                       f"{binding.strategy!r}")
+            _check_binding_fields(binding, profiles=profiles, timeframes=timeframes, path=path)
     validate_triple_screen_hierarchy({item.key: item.bindings for item in catalog.instruments},
                                      triple_screen_multiplier, timeframes, path)
+
+
+# --- правка справочника через API (add-binding-catalog-edit, design.md решение 3) -----
+BINDING_ID = re.compile(r"[a-z0-9][a-z0-9_.-]{1,63}")
+SHARE_KEY = re.compile(r"[A-Z0-9]{1,12}")
+INSTRUMENT_KINDS = ("share", "future")
+
+
+def check_binding_id(binding_id: Any) -> str:
+    """``id`` привязки: строчные латинские буквы, цифры, ``-``, ``_``, ``.``; 2–64 знака."""
+    if not isinstance(binding_id, str) or not BINDING_ID.fullmatch(binding_id):
+        raise CatalogError(f"id привязки {binding_id!r}: строчные латинские буквы, цифры, «-», «_», «.»; "
+                           "2–64 знака, первый — буква или цифра")
+    return binding_id
+
+
+def check_instrument(kind: Any, key: Any) -> str:
+    """Тип и ключ инструмента; возвращает ключ в виде справочника (семейство — каноническим кодом)."""
+    if kind not in INSTRUMENT_KINDS:
+        raise CatalogError(f"тип инструмента {kind!r}: допустимые — share, future")
+    if not isinstance(key, str) or not key.strip():
+        raise CatalogError("ключ инструмента — непустая строка: тикер акции или код семейства фьючерса")
+    key = key.strip()
+    if kind == "share":
+        if not SHARE_KEY.fullmatch(key.upper()):
+            raise CatalogError(f"тикер акции {key!r}: латинские буквы и цифры, до 12 знаков")
+        return key.upper()
+    from src.instruments.futures import FAMILIES, family_key
+
+    try:
+        return family_key(key)
+    except ValueError:
+        raise CatalogError(f"семейство фьючерса {key!r} неизвестно; известные: {', '.join(sorted(FAMILIES))}") \
+            from None
+
+
+def strategy_names() -> frozenset[str]:
+    """Стратегии реестра — те же, что принимает бот (``validate_assignments``)."""
+    from src.strategies.registry import strategy_names as registered
+
+    return frozenset(registered())
+
+
+def filter_names() -> frozenset[str]:
+    """Профили фильтра сигналов из реестра ``PROFILES``."""
+    from src.decision.filters import profile_names
+
+    return frozenset(profile_names())
+
+
+def validate_binding(binding, *, profiles: Mapping[str, Mapping[str, Any]] | None, timeframes: Sequence[str],
+                     triple_screen_multiplier: int, strategies: frozenset[str] | None = None,
+                     filters: frozenset[str] | None = None, path: Path | str = "справочник") -> None:
+    """Привязка целиком после команды API: те же правила, что у импорта и загрузки снимка, плюс известные
+    стратегия и фильтр (их бот проверил бы только на старте контура)."""
+    check_binding_id(binding.id)
+    strategies = strategy_names() if strategies is None else strategies
+    filters = filter_names() if filters is None else filters
+    if str(binding.strategy) not in strategies:
+        raise CatalogError(f"{path}: привязка {binding.id!r}: неизвестная стратегия {str(binding.strategy)!r}; "
+                           f"доступны: {', '.join(sorted(strategies))}")
+    if binding.filter_profile not in filters:
+        raise CatalogError(f"{path}: привязка {binding.id!r}: неизвестный фильтр {binding.filter_profile!r}; "
+                           f"доступны: {', '.join(sorted(filters))}")
+    if not isinstance(binding.priority, int) or isinstance(binding.priority, bool):
+        raise CatalogError(f"{path}: привязка {binding.id!r}: приоритет — целое число")
+    _check_binding_fields(binding, profiles=profiles, timeframes=timeframes, path=path)
+    validate_triple_screen_hierarchy({binding.id: [binding]}, triple_screen_multiplier, timeframes, path)

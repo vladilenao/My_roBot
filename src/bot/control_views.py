@@ -53,7 +53,7 @@ EMULATION_ACCOUNT = EMULATION + "/account"
 BINDING_STATES = ("warming", "trading", "draining", "closing", "rejected", "watching")
 # Свечи рыночной базы ядра для графиков UI (add-candles-api): только чтение.
 CANDLES = "/api/v1/candles"
-# Справочник инструментов и привязок (add-binding-catalog-store): только чтение до К2.
+# Справочник инструментов и привязок (add-binding-catalog-store); правка командами — add-binding-catalog-edit.
 CATALOG = "/api/v1/catalog"
 CATALOG_INSTRUMENTS = CATALOG + "/instruments"
 CATALOG_BINDINGS = CATALOG + "/bindings"
@@ -88,6 +88,11 @@ PROBLEM_TITLES = {
     "CONFIRM_REQUIRED": "Нужно подтверждение",
     "ACCOUNT_READ_ONLY": "Счёт только на чтение",
     "CATALOG_NOT_READY": "Справочник не готов",
+    # Команды справочника (add-binding-catalog-edit).
+    "CATALOG_INVALID": "Привязка или инструмент не проходят проверку",
+    "CATALOG_EXISTS": "Уже есть в справочнике",
+    "CATALOG_CONFLICT": "Сейчас нельзя",
+    "INSTRUMENT_REJECTED": "Брокер не подтвердил инструмент",
 }
 _CORE_BRIEF = ("state", "error", "attempts", "next_retry_at")
 

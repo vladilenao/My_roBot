@@ -1,5 +1,6 @@
 import src.grpc_fork  # noqa: F401  — первым, до загрузки gRPC
 from src import __version__
+import contextvars
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -101,13 +102,21 @@ _SECRETS = (TINKOFF_TOKEN, TELEGRAM_BOT_TOKEN, CLOUDFLARE_URL,
 _CATALOG: BindingCatalog | None = None
 
 
+# Снимок на время одного вызова в своём потоке (add-binding-catalog-edit): проверка прогона с черновиками.
+_CATALOG_SCOPE: contextvars.ContextVar[BindingCatalog | None] = contextvars.ContextVar("catalog_scope", default=None)
+
+
 def _catalog() -> BindingCatalog:
     """Снимок справочника инструментов и привязок (refactor-binding-catalog): точка сборки берёт его
     здесь и передаёт ядру, службам, контурам и API; модули ``src/`` глобалы привязок не читают.
 
     Источник — справочник в ``core.sqlite3`` (add-binding-catalog-store): у робота и контуров — из базы,
     у прогона истории — снимок его постановки. Пока вход процесса снимок не поставил (тесты внутренних
-    функций), — снимок конфигурации ``BINDING_CATALOG``."""
+    функций), — снимок конфигурации ``BINDING_CATALOG``. Проверка прогона с черновиками подменяет снимок
+    только в своём потоке (``_CATALOG_SCOPE``)."""
+    scoped = _CATALOG_SCOPE.get()
+    if scoped is not None:
+        return scoped
     return _CATALOG if _CATALOG is not None else BINDING_CATALOG
 
 
@@ -115,6 +124,36 @@ def _use_catalog(catalog: BindingCatalog | None) -> BindingCatalog | None:
     global _CATALOG
     _CATALOG = catalog
     return catalog
+
+
+# Текущий снимок робота (add-binding-catalog-edit): ставит ``_run_robot``; правка справочника пересобирает его.
+_LIVE = None
+
+
+def _use_live(live):
+    global _LIVE
+    _LIVE = live
+    return live
+
+
+def _binding_cards(everything: bool = False):
+    """Карточки привязок для слоя API: текущая ревизия справочника робота (``LiveCards``), иначе снимок.
+
+    ``everything`` — и черновики, и архив: имена стратегий в ресурсах торговли."""
+    if _LIVE is None:
+        return _catalog().cards()
+    from src.catalog.live import LiveCards
+
+    return LiveCards(_LIVE, everything=everything)
+
+
+def _live_catalog(path: Path):
+    """Поставщик текущего снимка робота: после команды справочника — снимок из базы с проверкой."""
+    from src.catalog.live import LiveCatalog
+    from src.catalog.store import CatalogStore
+
+    return _use_live(LiveCatalog(CatalogStore(path), lambda: _use_catalog(_stored_catalog(path, readonly=False)),
+                                 initial=_catalog(), validate=lambda catalog: _check_catalog(catalog, path.name)))
 
 
 def _check_catalog(catalog: BindingCatalog, where: str) -> BindingCatalog:
@@ -145,14 +184,18 @@ def _prepare_catalog(path: Path) -> dict:
     if outcome.imported:
         log.info("Справочник привязок импортирован из конфигурации в %s: инструментов %s, привязок %s, ревизия %s",
                  path.name, outcome.instruments, outcome.bindings, outcome.revision)
+    store = CatalogStore(path)
     catalog = _use_catalog(_stored_catalog(path, readonly=False))
     differences = compare_catalogs(BINDING_CATALOG, catalog)
+    # Справочник правился через API (add-binding-catalog-edit) — расхождение с robot.toml ожидаемо.
+    edited = store.edited()
     if differences:
         shown = ", ".join(item.get("binding") or item.get("instrument") for item in differences[:5])
-        log.warning("[strategies.*] конфигурации расходятся со справочником (%s): %s%s; торгует справочник в %s, "
-                    "правка привязок — через API", len(differences), shown, " …" if len(differences) > 5 else "",
-                    path.name)
-    return {"revision": catalog.revision, "config_diverged": bool(differences), "config_differences": differences}
+        (log.info if edited else log.warning)(
+            "[strategies.*] конфигурации расходятся со справочником (%s): %s%s; торгует справочник в %s, "
+            "правка привязок — через API", len(differences), shown, " …" if len(differences) > 5 else "", path.name)
+    return {"revision": catalog.revision, "config_diverged": bool(differences), "config_differences": differences,
+            "edited": edited}
 
 
 def _process_catalog(data_dir: Path) -> BindingCatalog | None:
@@ -163,6 +206,15 @@ def _process_catalog(data_dir: Path) -> BindingCatalog | None:
         log.error("Справочник привязок не загружен: %s", exc)
         print(f"Справочник привязок не загружен: {exc}")
         return None
+
+
+def _catalog_follower(data_dir: Path, contour_id: str):
+    """Ревизия справочника на ходу в процессе контура (add-binding-catalog-edit): только чтение базы ядра."""
+    from src.catalog.live import CatalogFollower
+
+    path = data_dir / CORE_DATABASE_FILE
+    return CatalogFollower(path, catalog=_catalog(), load=lambda: _stored_catalog(path, readonly=True),
+                           contour_id=contour_id)
 
 
 def _history_catalog(launch: dict, data_dir: Path) -> BindingCatalog:
@@ -206,6 +258,7 @@ def main(argv=None):
         return _main(argv)
     finally:
         _use_catalog(None)     # снимок справочника — на время процесса; тесты зовут main много раз
+        _use_live(None)
 
 
 def _main(argv=None):
@@ -277,7 +330,8 @@ def _run_contour(kind: str, args=()) -> int:
     control = ContourControl(core_db=data_dir / CORE_DATABASE_FILE, contour_id=kind,
                              journal_db=directory / DATABASE_FILE, status_path=directory / STATUS_FILE,
                              request_stop=stop.request, version=__version__,
-                             warm_timeout=MARKET_DATA_SETTINGS.startup_wait_timeout_secs)
+                             warm_timeout=MARKET_DATA_SETTINGS.startup_wait_timeout_secs,
+                             catalog=_catalog_follower(data_dir, kind))
     # Пульс ядра (add-contour-recovery): без него — запрет входов, «остановлено» и чужая версия — выход.
     pulse = CorePulse(data_dir / CORE_DATABASE_FILE, version=__version__, interval=CONTOURS_HEARTBEAT_SECS,
                       timeout=CONTOURS_HEARTBEAT_TIMEOUT_SECS, on_stop=stop.request, on_check=control.touch)
@@ -367,7 +421,8 @@ def _run_broker_contour(contour_id: str) -> int:
         account_id_env=spec.account_id_env,
         bot_token=contour_env(contour_id, "telegram_bot_env"), bot_env=setting("telegram_bot_env"),
         channel_id=contour_env(contour_id, "telegram_channel_env"), channel_env=setting("telegram_channel_env"),
-        reconcile_every_secs=setting("reconcile_every_min") * 60, catalog=_catalog())
+        reconcile_every_secs=setting("reconcile_every_min") * 60, catalog=_catalog(),
+        catalog_load=lambda: _stored_catalog(data_dir / CORE_DATABASE_FILE, readonly=True))
     bus, channels = EventBus(), []
     if settings.bot_token and settings.channel_id:
         channels = build_channels(bot_token=settings.bot_token, channel_id=settings.channel_id, directory=directory,
@@ -570,19 +625,21 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
         _say(f"Робот не запущен: справочник привязок — {exc}")
         pulse.stop()
         return 2
+    live = _live_catalog(state_dir / CORE_DATABASE_FILE)
     control = LaunchControl(core_state=core_state, contour_dir=contour_dir(state_dir, MODE_EMULATION),
-                            log_file=LOGGING_FILE, share_strategies=_catalog().share,
-                            future_strategies=_catalog().future)
+                            log_file=LOGGING_FILE, catalog=_binding_cards())
     control.accept_commands()
     history = HistoryRuns(core_state, state_dir, max_runs=CONTOURS_MAX_HISTORY_RUNS, version=__version__,
                           heartbeat_timeout=CONTOURS_HEARTBEAT_TIMEOUT_SECS, share_strategies=_catalog().share,
                           future_strategies=_catalog().future, log_file=LOGGING_FILE,
                           provider_factory=EmulatorClientProvider, say=_say, checker=_history_preflight,
-                          catalog=_catalog())
+                          catalog=live)
     history.recover()
     control.history = history
     core = LiveCore(state_dir, client_provider, catalog=_catalog())
     core.catalog_info = catalog_info
+    # Правка справочника: ревизия в GET /api/v1/core; ядро (ТФ полос, кластеры) остаётся на снимке старта.
+    live.on_change(lambda catalog: catalog_info.update(revision=catalog.revision, edited=True))
     core.pulse = pulse
     core.starter = CoreStarter(core, token_required=client_provider is None)
     control.core_status = core.core_snapshot
@@ -604,7 +661,7 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
     server.comparison = _contour_comparison(server.trading, core_state)
     server.account_comparison = _account_comparison(server.trading, core_state)
     server.indicators = _indicators_view()
-    server.catalog = _catalog_view(state_dir, core_state, server.trading, lambda: core.catalog_info)
+    server.catalog = _catalog_view(state_dir, core_state, server.trading, lambda: core.catalog_info, core=core)
     host, port = server.address
     _say(f"Робот запущен, API: http://{host}:{port}")
     history.start()
@@ -684,7 +741,7 @@ def _account_control(spec, supervisor, core_state, resolve_binding=None):
 
         extras = fee_probe_extras         # разведка комиссий на чужих сделках — только у Т-Инвест
     return AccountControl(kind=supervisor.contour_id, core_state=core_state, supervisor=supervisor,
-                          share_strategies=_catalog().share, future_strategies=_catalog().future,
+                          catalog=_binding_cards(),
                           emulation_members=emulation_members, log_file=LOGGING_FILE,
                           resolve_binding=resolve_binding, orders_enabled=bool(contour_setting(spec.contour_id, "orders")),
                           sandbox_members=lambda: _active_members(core_state, SANDBOX),
@@ -704,7 +761,7 @@ def _account_comparison(trading: dict, core_state):
         return None
     return AccountComparison(account=trading[views.ACCOUNT], sandbox=trading[views.SANDBOX],
                              emulation=trading[views.EMULATION], members=lambda: _active_members(core_state, ACCOUNT),
-                             catalog=_catalog().cards())
+                             catalog=_binding_cards())
 
 
 def _indicators_view():
@@ -713,8 +770,9 @@ def _indicators_view():
     from src.bot.indicators_view import IndicatorsView
     from src.config import ANALYSIS_DEPTH, TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
 
+    live = _LIVE
     return IndicatorsView(share_strategies=_catalog().share, future_strategies=_catalog().future,
-                          strategy_map=_strategy_map(), profiles=TRADE_MANAGEMENT_PROFILES,
+                          catalog=None if live is None else live.current, strategy_map=_strategy_map(), profiles=TRADE_MANAGEMENT_PROFILES,
                           triple_screen=TRIPLE_SCREEN_PARAMS, ladder=tuple(TIMEFRAMES), depth=ANALYSIS_DEPTH)
 
 
@@ -726,7 +784,7 @@ def _contour_trading(state_dir, sandbox, live=None):
     from src.broker_contour.store import BROKER_DATABASE_FILE
     from src.config import DATABASE_FILE, INITIAL_DEPOSIT
 
-    catalog = _catalog().cards()
+    catalog = _binding_cards(everything=True)   # имена стратегий — и у сделок архивных привязок
     emulation = contour_dir(state_dir, MODE_EMULATION) / DATABASE_FILE
     return {
         views.EMULATION: ContourTrades(base=views.EMULATION, journal=lambda: emulation, catalog=catalog,
@@ -740,18 +798,96 @@ def _contour_trading(state_dir, sandbox, live=None):
     }
 
 
-def _catalog_view(state_dir, core_state, trading: dict, divergence):
-    """Справочник для API (add-binding-catalog-store): таблицы справочника, состав и журналы сделок контуров."""
+def _catalog_view(state_dir, core_state, trading: dict, divergence, core=None):
+    """Справочник для API (add-binding-catalog-store): таблицы справочника, состав и журналы сделок контуров;
+    с текущим снимком робота — и команды правки (add-binding-catalog-edit)."""
+    from src.assembly.core_state import members_in
+    from src.bot.catalog_commands import CatalogCommands
     from src.bot.catalog_view import CatalogView
+    from src.broker_contour import ACCOUNT
+    from src.broker_contour.contours import LIVE_CONTOURS
     from src.catalog.store import CatalogStore
+    from src.config import TIMEFRAME, TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
 
     def members(contour: str) -> tuple:
         desired = core_state.desired(contour)
         return () if desired is None else desired.members
 
     contours = {base.rsplit("/", 1)[-1]: resource for base, resource in trading.items()}
-    return CatalogView(store=CatalogStore(state_dir / CORE_DATABASE_FILE), trading=contours, members=members,
-                       divergence=divergence)
+    store = CatalogStore(state_dir / CORE_DATABASE_FILE)
+    view = CatalogView(store=store, trading=contours, members=members, divergence=divergence,
+                       titles={spec.contour_id: spec.name for spec in LIVE_CONTOURS},
+                       confirm={spec.contour_id: spec.name for spec in LIVE_CONTOURS if spec.kind == ACCOUNT})
+    if _LIVE is not None:
+        CatalogCommands(store=store, live=_LIVE, view=view, profiles=TRADE_MANAGEMENT_PROFILES,
+                        timeframes=tuple(TIMEFRAMES), triple_screen_multiplier=TRIPLE_SCREEN_PARAMS.multiplier,
+                        default_timeframe=TIMEFRAME, members_in=members_in,
+                        check_instrument=None if core is None else _instrument_checker(core),
+                        notices=_restart_notices(getattr(core, "catalog", None) or _catalog()))
+    return view
+
+
+def _restart_notices(started: BindingCatalog):
+    """Что заработает в полную силу после перезапуска робота (add-binding-catalog-edit, design.md решение 9):
+    ядро строит ТФ полос и кластерный приёмник по снимку своего старта."""
+    from src.assembly.services import _timeframes
+
+    timeframes, clusters = set(_timeframes(started)), started.clusters_enabled
+
+    def notices(assignment) -> list[str]:
+        result = []
+        if assignment.timeframe not in timeframes:
+            result.append(f"ТФ {assignment.timeframe} ядро начнёт собирать после перезапуска робота: до этого "
+                          "привязка ждёт данных.")
+        if assignment.clusters != "off" and not clusters:
+            result.append("Кластеры собираются ядром только если они нужны привязкам на старте: режим "
+                          f"{assignment.clusters} заработает после перезапуска робота.")
+        return result
+
+    return notices
+
+
+def _instrument_checker(core):
+    """Проверка нового инструмента справочника у брокера клиентом ядра (add-binding-catalog-edit): акция —
+    тикер существует и торгуется, фьючерс — у семейства есть действующий контракт. Без текста запроса и секретов."""
+    from src.bot.catalog_commands import CoreNotReady, InstrumentRejected
+
+    def check(kind: str, key: str) -> dict:
+        from src.api.instruments import find_working_instrument_with_name
+        from src.assembly.contracts import BatchClient
+        from src.bot.launch import _entry_family
+        from src.instruments.selector import active_futures_with_expiry
+
+        if core.client_provider is None or not getattr(core.starter, "ready", True):
+            raise CoreNotReady("Ядро не готово: проверить инструмент у брокера нельзя; состояние — GET /api/v1/core.")
+        try:
+            with core.client_provider.client_context() as raw_client:
+                budget = core.request_budget
+                client = BatchClient(raw_client if budget is None else budget.wrap_client(raw_client,
+                                                                                          lane="interactive"))
+                if kind == "share":
+                    try:
+                        _, short = find_working_instrument_with_name(client, key, "share")
+                    except ValueError:
+                        raise InstrumentRejected(f"Брокер не подтвердил акцию {key}: нет такого тикера или "
+                                                 "по ней не идут свечи.") from None
+                    return {"name": short or key}
+                from datetime import datetime, timezone
+
+                now = datetime.now(timezone.utc).replace(tzinfo=None)
+                contracts = sorted((entry for entry in active_futures_with_expiry(client, now)
+                                    if _entry_family(entry) == key), key=lambda entry: entry[4])
+        except (InstrumentRejected, CoreNotReady):
+            raise
+        except Exception as exc:  # noqa: BLE001 — сеть и прочие сбои: только тип, без текста запроса
+            log.warning("Проверка инструмента %s/%s у брокера не выполнена: %s", kind, key, type(exc).__name__)
+            raise InstrumentRejected(f"Проверка у брокера не выполнена ({type(exc).__name__}).") from None
+        if not contracts:
+            raise InstrumentRejected(f"У семейства {key} нет действующих контрактов у брокера.")
+        nearest = contracts[0]
+        return {"name": key, "contract": nearest[3], "days_to_expiry": int((nearest[4] - now).total_seconds() // 86400)}
+
+    return check
 
 
 def _contour_comparison(trading: dict, core_state):
@@ -765,7 +901,7 @@ def _contour_comparison(trading: dict, core_state):
         return set() if desired is None else {member.key for member in desired.members if member.active}
 
     return ContourComparison(emulation=trading[views.EMULATION], sandbox=trading[views.SANDBOX], members=members,
-                             catalog=_catalog().cards())
+                             catalog=_binding_cards())
 
 
 def _binding_resolver(core):
@@ -825,7 +961,7 @@ def _sandbox_control(supervisor, core_state, resolve_binding=None):
         return () if desired is None else desired.members
 
     return SandboxControl(kind=supervisor.contour_id, core_state=core_state, supervisor=supervisor,
-                          share_strategies=_catalog().share, future_strategies=_catalog().future,
+                          catalog=_binding_cards(),
                           emulation_members=emulation_members, log_file=LOGGING_FILE,
                           resolve_binding=resolve_binding)
 
@@ -1161,7 +1297,18 @@ def _history_check(instruments, *, session, clock, client_provider, state_dir=No
                          None if report.ok else report.message())
 
 
-def _history_preflight(request, provider) -> PreflightOutcome:
+def _history_preflight(request, provider, catalog: BindingCatalog | None = None) -> PreflightOutcome:
+    """Проверка прогона; ``catalog`` — снимок с черновиками (add-binding-catalog-edit) только для этого вызова."""
+    if catalog is None:
+        return _history_preflight_now(request, provider)
+    token = _CATALOG_SCOPE.set(catalog)
+    try:
+        return _history_preflight_now(request, provider)
+    finally:
+        _CATALOG_SCOPE.reset(token)
+
+
+def _history_preflight_now(request, provider) -> PreflightOutcome:
     """Проверка прогона для ``POST /api/v1/history/preflight`` (add-history-preflight-api).
 
     Те же шаги, что у процесса прогона до первого тика: разрешение инструментов

@@ -55,9 +55,12 @@ def resolved(member: Member) -> bool:
     return instrument.get("instrument_type") != "future" or bool(member.contract)
 
 
-def unknown_bindings(ids, catalog: dict) -> list[tuple[str, str]]:
-    """Отказы ``(id, причина)`` для привязок, которых нет в конфигурации."""
-    return [(item, "Привязки нет в конфигурации.") for item in ids if item not in catalog]
+def unknown_bindings(ids, catalog) -> list[tuple[str, str]]:
+    """Отказы ``(id, причина)`` для привязок, которых нет среди активных; у карточек текущей ревизии справочника
+    (``LiveCards``) — причина по статусу: черновик, архив, нет в справочнике (add-binding-catalog-edit)."""
+    why = getattr(catalog, "reason", None)
+    return [(item, (why(item) if why is not None else None) or "Привязки нет в конфигурации.")
+            for item in ids if item not in catalog]
 
 
 def emulation_traded(card: dict, emulation_members) -> bool:

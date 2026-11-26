@@ -421,6 +421,28 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._json(HTTPStatus.OK, payload, headers=views.etag(revision))
 
+    def _catalog_command(self, path: str) -> None:
+        """Команды справочника (add-binding-catalog-edit): ``If-Match`` — ревизия, ответ — ресурс с ``ETag``."""
+        from src.bot.catalog_view import CatalogViewError
+
+        catalog = self.export_server.catalog
+        commands = None if catalog is None else catalog.commands
+        if commands is None:
+            self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Правка справочника недоступна в этом процессе.")
+            return
+        expected = _if_match(self.headers.get("If-Match"))
+        try:
+            body = self._read_json()
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            self._problem(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST", "Тело команды — JSON-объект.")
+            return
+        try:
+            status, payload, headers = commands.handle(self.command, path, body, expected)
+        except CatalogViewError as exc:
+            self._problem(exc.status, exc.code, exc.detail)
+            return
+        self._json(HTTPStatus(status), payload, headers=headers)
+
     def _candles_get(self, path: str, query: dict[str, list[str]]) -> None:
         """Свечи рыночной базы ядра (add-candles-api): только чтение, без брокера."""
         from src.bot.candles_view import CandlesError, series_list, series_window
@@ -578,6 +600,12 @@ class _Handler(BaseHTTPRequestHandler):
         from src.bot.launch_control import BadCommand, parse_add, parse_history, parse_remove, parse_target
 
         control = self.export_server.control
+        if path == views.CATALOG or path.startswith(views.CATALOG + "/"):
+            self._catalog_command(path)
+            return
+        if self.command == "PATCH":
+            self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Эндпоинт не найден.")
+            return
         if path == views.SANDBOX or path.startswith(views.SANDBOX + "/"):
             self._sandbox_command(path)
             return
@@ -717,6 +745,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if self._control_allowed():
             self._control_command(parsed.path)
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        """Правка справочника (add-binding-catalog-edit); других маршрутов ``PATCH`` нет."""
+        self.do_POST()
 
     def _authorised(self) -> bool:
         return _bearer_matches(self.headers.get("Authorization", ""), self.export_server.token)

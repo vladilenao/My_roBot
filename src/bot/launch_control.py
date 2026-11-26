@@ -36,7 +36,7 @@ CONTOUR_ID = "emulation"
 REPLY_TIMEOUT_SECS = 60.0
 TARGET_MODES = (views.MODE_ON, views.NO_ENTRIES, views.CLOSE_ALL)
 STOP_MODES = (views.NO_ENTRIES, views.CLOSE_ALL)
-_HISTORY_FIELDS = {"from", "to", "pause", "instruments"}
+_HISTORY_FIELDS = {"from", "to", "pause", "instruments", "drafts"}
 LOG_TAIL_DEFAULT = 200
 LOG_TAIL_MAX = 1000
 
@@ -93,7 +93,11 @@ def parse_history(body) -> LaunchRequest:
         start, end, pause = validate_range(parse_moment(start), parse_moment(end), pause)
     except (ValueError, RunConfigurationError) as exc:
         raise BadCommand("INVALID_REQUEST", str(exc)) from None
-    return LaunchRequest(MODE_HISTORY, SOURCE_API, tokens, start=start, end=end, pause=pause)
+    drafts = body.get("drafts", [])
+    if not isinstance(drafts, list) or any(not isinstance(item, str) or not item.strip() for item in drafts):
+        raise BadCommand("INVALID_REQUEST", "drafts — список id черновиков привязок.")
+    return LaunchRequest(MODE_HISTORY, SOURCE_API, tokens, start=start, end=end, pause=pause,
+                         drafts=tuple(dict.fromkeys(item.strip() for item in drafts)))
 
 
 def _tokens(raw) -> tuple[str, ...]:
@@ -182,10 +186,13 @@ class LaunchControl:
 
     def __init__(self, *, reply_timeout: float = REPLY_TIMEOUT_SECS, clock=None, core_state=None,
                  contour_dir: Path | None = None, log_file: str = "bot_debug.log",
-                 share_strategies: dict | None = None, future_strategies: dict | None = None) -> None:
+                 share_strategies: dict | None = None, future_strategies: dict | None = None,
+                 catalog=None) -> None:
         self._lock = threading.Lock()
-        # Привязки конфигурации — для ``bindings`` участников эмуляции (add-binding-profiles-api).
-        self._catalog = binding_catalog(share_strategies or {}, future_strategies or {})
+        # Привязки — для ``bindings`` участников эмуляции (add-binding-profiles-api); ``catalog`` — карточки
+        # текущей ревизии справочника робота (add-binding-catalog-edit), иначе словари снимка.
+        self._catalog = catalog if catalog is not None else binding_catalog(share_strategies or {},
+                                                                            future_strategies or {})
         self._queue: queue.Queue[_Pending] = queue.Queue()
         self._reply_timeout = reply_timeout
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -254,6 +261,7 @@ class LaunchControl:
         status = self._status() if launched else None
         current = None if status is None else {
             "state": status.get("state"), "applied_revision": status.get("applied_generation"),
+            "catalog_revision": status.get("catalog_revision"),
             "open_positions": status.get("open_positions"), "pending_entries": status.get("pending_entries"),
             "last_tick_at": status.get("last_tick_at"), "core_link": status.get("core_link")}
         return {

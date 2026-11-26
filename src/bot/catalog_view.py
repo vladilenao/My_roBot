@@ -4,7 +4,9 @@
 «где торгуется»: участие в составе каждого контура робота (эмуляция — по инструменту участника, контуры
 на брокере — по ``id`` привязки) и её незакрытые сделки в журнале контура (``ContourTrades.binding_trades``).
 
-``ETag`` — ревизия справочника. ``_actions`` пустые: правка через API — этап К2.
+``ETag`` — ревизия справочника. ``_actions`` — команды справочника, которые сервер примет сейчас, ``_disabled`` —
+запрещённые с причиной (add-binding-catalog-edit, design.md решение 6): правила — ``binding_rules`` и
+``instrument_rules``, их же вызывают команды (``src.bot.catalog_commands``).
 """
 
 from __future__ import annotations
@@ -20,6 +22,9 @@ from src.catalog.store import (ACTIVE, ARCHIVED, BINDING_STATUSES, DRAFT, INSTRU
                                StoredBinding, StoredInstrument, instrument_ref)
 
 EMULATION = "emulation"
+REMOVED = "removed"
+# Названия контуров в причинах отказа; контуры вида «счёт» дописывает сборка по описаниям.
+CONTOUR_TITLES = {EMULATION: "Эмуляция", "sandbox": "Песочница"}
 CHANGES_LIMIT_DEFAULT = 100
 CHANGES_LIMIT_MAX = 1000
 CARD_CHANGES = 20
@@ -82,6 +87,107 @@ def _href(path: str, **query: str | None) -> str:
     return path + (f"?{urlencode(pairs)}" if pairs else "")
 
 
+# --- правила команд (add-binding-catalog-edit, design.md решения 5–7) -------------------
+def _action(name: str, title: str, method: str, href: str, body: dict | None = None, confirm: str | None = None
+            ) -> dict:
+    action = {"name": name, "title": title, "method": method, "href": href}
+    if body is not None:
+        action["body"] = body
+    if confirm is not None:
+        action["confirm"] = confirm
+    return action
+
+
+def _disabled(name: str, title: str, reason: str) -> dict:
+    return {"name": name, "title": title, "reason": reason}
+
+
+def in_use_reason(where: Mapping[str, dict], titles: Mapping[str, str]) -> str | None:
+    """Почему привязку нельзя снять в черновик или в архив: состав, незакрытые сделки, нечитаемый журнал."""
+    members = [titles.get(contour, contour) for contour, info in where.items() if info.get("member") == ACTIVE]
+    if members:
+        return f"Привязка в составе контура: {', '.join(members)}. Сначала уберите её из состава."
+    broken = [titles.get(contour, contour) for contour, info in where.items()
+              if info.get("journal") == JOURNAL_UNAVAILABLE]
+    if broken:
+        return f"Журнал контура не читается ({', '.join(broken)}): нельзя проверить, что сделок нет."
+    trades = [f"{titles.get(contour, contour)} — {(info.get('open') or 0) + (info.get('pending') or 0)}"
+              for contour, info in where.items() if (info.get("open") or 0) + (info.get("pending") or 0)]
+    if trades:
+        return f"У привязки незакрытые сделки: {', '.join(trades)}."
+    return None
+
+
+def confirm_text(where: Mapping[str, dict], confirm: Mapping[str, str]) -> str | None:
+    """Привязка торгует на реальном счёте — текст подтверждения правки; иначе ``None``."""
+    contours = [title for contour, title in confirm.items() if (where.get(contour) or {}).get("member") == ACTIVE]
+    if not contours:
+        return None
+    names = ", ".join(f"«{title}»" for title in contours)
+    return (f"Привязка торгует в {names}: новые настройки подействуют на новые входы реального счёта, "
+            "открытые сделки — по своему плану. Повторите с confirm: true.")
+
+
+SETTINGS_BODY = {"management": "", "filter": "", "priority": 0, "clusters": ""}
+
+
+def binding_rules(item: StoredBinding, where: Mapping[str, dict], *, instrument_active: bool,
+                  titles: Mapping[str, str], confirm: Mapping[str, str]) -> tuple[list[dict], list[dict]]:
+    """Команды привязки: ``(_actions, _disabled)``. Статус → набор команд; «можно ли» — по составу и сделкам."""
+    href = binding_href(item.binding_id)
+    actions, disabled = [], []
+    copy = _action("copy", "Скопировать как новую", "POST", href + "/copy", {"status": DRAFT})
+    if item.status != ARCHIVED:
+        text = confirm_text(where, confirm)
+        body = {**SETTINGS_BODY, **({"confirm": True} if text else {})}
+        actions.append(_action("edit", "Изменить настройки", "PATCH", href, body, text))
+    if instrument_active:
+        actions.append(copy)
+    else:
+        disabled.append(_disabled("copy", copy["title"], "Инструмент в архиве: сначала верните его."))
+    if item.status == DRAFT:
+        if instrument_active:
+            actions.append(_action("activate", "Сделать активной", "POST", href + "/status", {"status": ACTIVE}))
+        else:
+            disabled.append(_disabled("activate", "Сделать активной", "Инструмент в архиве: сначала верните его."))
+    if item.status != ARCHIVED:
+        reason = in_use_reason(where, titles)
+        changes = ([("deactivate", "Снять в черновик", "/status", {"status": DRAFT})] if item.status == ACTIVE
+                   else []) + [("archive", "В архив", "/archive", {})]
+        for name, title, tail, body in changes:
+            if reason is None:
+                actions.append(_action(name, title, "POST", href + tail, body))
+            else:
+                disabled.append(_disabled(name, title, reason))
+    return actions, disabled
+
+
+def instrument_rules(item: StoredInstrument, bindings) -> tuple[list[dict], list[dict]]:
+    """Команды инструмента: ``(_actions, _disabled)``."""
+    href = instrument_href(item.instrument_type, item.key)
+    if item.status == ARCHIVED:
+        return ([_action("restore", "Вернуть из архива", "POST", href + "/restore", {})],
+                [_disabled("add-binding", "Добавить привязку", "Инструмент в архиве: сначала верните его.")])
+    actions = [_action("add-binding", "Добавить привязку", "POST", views.CATALOG_BINDINGS,
+                       {"instrument": {"type": item.instrument_type, "key": item.key}, "strategy": "",
+                        "management": "", "status": DRAFT}),
+               _action("set-timeframe", "ТФ по умолчанию", "PATCH", href, {"timeframe": item.timeframe})]
+    live = [binding.binding_id for binding in bindings if binding.status != ARCHIVED
+            and (binding.instrument_type, binding.instrument_key) == (item.instrument_type, item.key)]
+    if live:
+        from src.catalog.store import instrument_archive_refusal
+
+        return actions, [_disabled("archive", "В архив", instrument_archive_refusal(live))]
+    return actions + [_action("archive", "В архив", "POST", href + "/archive", {})], []
+
+
+def summary_actions() -> list[dict]:
+    return [_action("add-instrument", "Добавить инструмент", "POST", views.CATALOG_INSTRUMENTS,
+                    {"type": "share", "key": ""}),
+            _action("add-binding", "Добавить привязку", "POST", views.CATALOG_BINDINGS,
+                    {"instrument": {"type": "share", "key": ""}, "strategy": "", "management": "", "status": DRAFT})]
+
+
 class CatalogView:
     """Справочник для API: таблицы справочника, состав контуров, журналы сделок контуров.
 
@@ -90,11 +196,17 @@ class CatalogView:
     """
 
     def __init__(self, *, store, trading: Mapping, members: Callable[[str], tuple],
-                 divergence: Callable[[], dict | None] = lambda: None) -> None:
+                 divergence: Callable[[], dict | None] = lambda: None, titles: Mapping[str, str] | None = None,
+                 confirm: Mapping[str, str] | None = None) -> None:
         self._store = store
         self._trading = trading
         self._members = members
         self._divergence = divergence
+        # Названия контуров в причинах; ``confirm`` — контуры вида «счёт»: номер → название (правка с подтверждением).
+        self.titles = {**CONTOUR_TITLES, **(titles or {})}
+        self.confirm = dict(confirm or {})
+        # Команды справочника (src.bot.catalog_commands.CatalogCommands) или None — только чтение.
+        self.commands = None
 
     # --- вход ------------------------------------------------------------------
     def get(self, path: str, query: Mapping[str, list[str]]) -> tuple[dict, int]:
@@ -103,8 +215,7 @@ class CatalogView:
         if state is None:
             raise CatalogViewError(HTTPStatus.SERVICE_UNAVAILABLE, "CATALOG_NOT_READY",
                                    "Справочника ещё нет: его импортирует ядро при старте робота.")
-        tail = path[len(views.CATALOG):].strip("/")
-        parts = [unquote(part) for part in tail.split("/")] if tail else []
+        parts = path_parts(path)
         if not parts:
             return self.summary(query, state, instruments, bindings), state.revision
         if parts == ["instruments"]:
@@ -129,11 +240,13 @@ class CatalogView:
             "instruments": {status: sum(item.status == status for item in instruments)
                             for status in INSTRUMENT_STATUSES},
             "bindings": _counts(bindings),
+            "edited": self._store.edited(),
             "config": {"diverged": bool(divergence.get("config_diverged")),
                        "differences": list(divergence.get("config_differences") or [])},
             "_links": views.links(self=views.CATALOG, instruments=views.CATALOG_INSTRUMENTS,
                                   bindings=views.CATALOG_BINDINGS, changes=views.CATALOG_CHANGES, home=views.HOME),
-            "_actions": [],
+            "_actions": summary_actions() if self.commands is not None else [],
+            "_disabled": [],
         }
 
     def instruments(self, query, instruments, bindings) -> dict:
@@ -152,9 +265,9 @@ class CatalogView:
         if found is None:
             raise _missing(f"Инструмента {kind}/{key} нет в справочнике.")
         own = [item for item in bindings if (item.instrument_type, item.instrument_key) == (kind, key)]
-        where = self._where(own)
+        where = self.where(own)
         return {**self._instrument_view(found, bindings),
-                "bindings": [self._binding_view(item, where[item.binding_id]) for item in own]}
+                "bindings": [self._binding_view(item, where[item.binding_id], _active(instruments)) for item in own]}
 
     def bindings(self, query, instruments, bindings) -> dict:
         _known(query, ("type", "instrument", "status", "strategy"))
@@ -167,8 +280,9 @@ class CatalogView:
                   and (instrument is None or item.instrument_key.upper() == instrument.upper())
                   and (status is None or item.status == status)
                   and (strategy is None or item.strategy == strategy)]
-        where = self._where(chosen)
-        return {"items": [self._binding_view(item, where[item.binding_id]) for item in chosen],
+        where = self.where(chosen)
+        active = _active(instruments)
+        return {"items": [self._binding_view(item, where[item.binding_id], active) for item in chosen],
                 "_links": views.links(self=_href(views.CATALOG_BINDINGS, type=kind, instrument=instrument,
                                                  status=status, strategy=strategy), catalog=views.CATALOG)}
 
@@ -177,8 +291,8 @@ class CatalogView:
         found = next((item for item in bindings if item.binding_id == binding_id), None)
         if found is None:
             raise _missing(f"Привязки {binding_id!r} нет в справочнике.")
-        where = self._where([found])[binding_id]
-        return {**self._binding_view(found, where),
+        where = self.where([found])[binding_id]
+        return {**self._binding_view(found, where, _active(instruments)),
                 "contours": [{"contour": contour, **info} for contour, info in where.items()],
                 "changes": self._store.changes(entity="binding", entity_id=binding_id, limit=CARD_CHANGES)}
 
@@ -204,6 +318,7 @@ class CatalogView:
     def _instrument_view(self, item: StoredInstrument, bindings) -> dict:
         own = [binding for binding in bindings
                if (binding.instrument_type, binding.instrument_key) == (item.instrument_type, item.key)]
+        actions, disabled = instrument_rules(item, own) if self.commands is not None else ([], [])
         return {"type": item.instrument_type, "key": item.key, "timeframe": item.timeframe, "status": item.status,
                 "catalog_revision": item.catalog_revision, "created_at": item.created_at,
                 "updated_at": item.updated_at, "counts": _counts(own),
@@ -212,10 +327,14 @@ class CatalogView:
                                                      instrument=item.key),
                                       changes=_href(views.CATALOG_CHANGES,
                                                     instrument=instrument_ref(item.instrument_type, item.key))),
-                "_actions": []}
+                "_actions": actions, "_disabled": disabled}
 
-    @staticmethod
-    def _binding_view(item: StoredBinding, where: dict[str, dict]) -> dict:
+    def binding_rules(self, item: StoredBinding, where: dict[str, dict], active: set) -> tuple[list[dict], list[dict]]:
+        return binding_rules(item, where, instrument_active=(item.instrument_type, item.instrument_key) in active,
+                             titles=self.titles, confirm=self.confirm)
+
+    def _binding_view(self, item: StoredBinding, where: dict[str, dict], active: set) -> dict:
+        actions, disabled = self.binding_rules(item, where, active) if self.commands is not None else ([], [])
         return {"id": item.binding_id, "instrument": {"type": item.instrument_type, "key": item.instrument_key},
                 "strategy": item.strategy, "timeframe": item.timeframe, "filter": item.filter_profile,
                 "management": item.management, "priority": item.priority, "clusters": item.clusters,
@@ -226,9 +345,9 @@ class CatalogView:
                 "_links": views.links(self=binding_href(item.binding_id),
                                       instrument=instrument_href(item.instrument_type, item.instrument_key),
                                       changes=_href(views.CATALOG_CHANGES, binding=item.binding_id)),
-                "_actions": []}
+                "_actions": actions, "_disabled": disabled}
 
-    def _where(self, bindings: list[StoredBinding]) -> dict[str, dict[str, dict]]:
+    def where(self, bindings: list[StoredBinding]) -> dict[str, dict[str, dict]]:
         """«Где торгуется»: ``id`` → контур → участие в составе, сделки с позицией и без, состояние журнала."""
         from src.bot.trades_view import TradesError
 
@@ -245,18 +364,28 @@ class CatalogView:
             for item in bindings:
                 counts = (trades or {}).get(item.binding_id, {})
                 result[item.binding_id][contour] = {
-                    "member": _membership(item, members, contour),
+                    "member": membership(item, members, contour),
                     "open": None if journal == JOURNAL_UNAVAILABLE else counts.get("open", 0),
                     "pending": None if journal == JOURNAL_UNAVAILABLE else counts.get("pending", 0),
                     "journal": journal}
         return result
 
 
+def _active(instruments) -> set[tuple[str, str]]:
+    return {(item.instrument_type, item.key) for item in instruments if item.status == ACTIVE}
+
+
+def path_parts(path: str) -> list[str]:
+    """Части пути после ``/api/v1/catalog``: ``["bindings", "share-sber-flat", "archive"]``."""
+    tail = path[len(views.CATALOG):].strip("/")
+    return [unquote(part) for part in tail.split("/")] if tail else []
+
+
 def _counts(bindings) -> dict[str, int]:
     return {status: sum(item.status == status for item in bindings) for status in (DRAFT, ACTIVE, ARCHIVED)}
 
 
-def _membership(item: StoredBinding, members: tuple, contour: str) -> str | None:
+def membership(item: StoredBinding, members: tuple, contour: str) -> str | None:
     """Участие привязки в составе контура: ``active``, ``removed`` (снята, доводит сделки) или ``None``."""
     if contour == EMULATION:
         # Эмуляция торгует инструментами: привязка в составе, если её инструмент — участник.
@@ -264,9 +393,9 @@ def _membership(item: StoredBinding, members: tuple, contour: str) -> str | None
         if emulation_traded(card, [member for member in members if member.active]):
             return ACTIVE
         removed = [replace(member, active=True) for member in members if not member.active]
-        return "removed" if emulation_traded(card, removed) else None
+        return REMOVED if emulation_traded(card, removed) else None
     member = next((member for member in members if member.key == item.binding_id), None)
     if member is None:
         return None
-    return ACTIVE if member.active else "removed"
+    return ACTIVE if member.active else REMOVED
 

@@ -80,6 +80,8 @@ class BrokerContourSettings:
     # Снимок справочника привязок (refactor-binding-catalog): индекс ``id → привязка`` для состава.
     catalog: BindingCatalog
     step_secs: float = STEP_SECS
+    # Перечитать справочник с проверкой (add-binding-catalog-edit): ревизии на ходу; None — снимок старта навсегда.
+    catalog_load: Callable[[], BindingCatalog] | None = None
     orders: bool = False
     exit_policy: object = None
     max_daily_loss_pct: float = 3.0       # предохранители (add-account-guards)
@@ -347,9 +349,16 @@ class BrokerContour:
 
         # Свои изменяемые словари стратегий: в них управление кладёт привязки состава контура.
         strategies: tuple[dict, dict] = ({}, {})
+        follower = None
+        if settings.catalog_load is not None:
+            from src.catalog.live import CatalogFollower
+
+            follower = CatalogFollower(settings.core_db, catalog=settings.catalog, load=settings.catalog_load,
+                                       contour_id=settings.contour_id)
         control = BrokerControl(
             core_db=settings.core_db, contour_id=settings.contour_id,
-            index=settings.catalog.index(), strategies=strategies,
+            index=settings.catalog.index(), strategies=strategies, catalog=follower,
+            on_catalog=self._catalog_changed,
             request_stop=self._stop.request, status=self._write, poll=lambda: self._poll(holder, session, account,
                                                                                          reconciler),
             broker_busy=lambda: holder["broker"].busy() if "broker" in holder else False,
@@ -432,6 +441,15 @@ class BrokerContour:
         """Знаковые лоты счёта по UID: снимок хранит короткие имена, ``names`` — их UID."""
         by_name = {short: uid for uid, short in snapshot.names.items()}
         return {by_name.get(name, name): lots for name, lots in snapshot.holdings}
+
+    def _catalog_changed(self, update, bindings: list[str]) -> None:
+        """Привязки состава изменились в новой ревизии справочника: сообщение в канал контура (design.md решение 7)."""
+        from src.catalog.live import journal_lines
+
+        for binding_id in bindings:
+            before, after, lines = journal_lines(update, binding_id)
+            self.notifier.catalog_changed(binding_id, before=before, after=after, changes=lines,
+                                          catalog_revision=update.catalog.revision)
 
     def _execution_alarm(self, raised, resumed, holds) -> None:
         """Сторож исполнения 1m: тревога и возобновление — в канал, текущие удержания — в ``status.json``."""

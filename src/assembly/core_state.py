@@ -286,6 +286,43 @@ def read_desired(path: Path, contour_id: str) -> Desired | None:
         return _desired(conn, conn.execute("SELECT * FROM contours WHERE contour_id=?", (contour_id,)).fetchone())
 
 
+class CatalogStatusRefused(Exception):
+    """Привязки состава — черновик или в архиве справочника (add-binding-catalog-edit): состав не меняется."""
+
+    def __init__(self, refused: list[tuple[str, str]]) -> None:
+        super().__init__("; ".join(f"{key}: {reason}" for key, reason in refused))
+        self.refused = refused
+
+
+_STATUS_REASONS = {"draft": "Привязка — черновик: в состав контура на брокере входят только активные.",
+                   "archived": "Привязка в архиве справочника."}
+
+
+def _catalog_refusals(conn, keys) -> list[tuple[str, str]]:
+    """Добавляемые привязки не в статусе ``active`` справочника — в той же транзакции, что состав.
+
+    Строки справочника нет (справочника нет, тестовая база) — решает снимок управления, как до К2.
+    """
+    refused = []
+    for key in keys:
+        try:
+            row = conn.execute("SELECT status FROM catalog_bindings WHERE binding_id=?", (key,)).fetchone()
+        except sqlite3.OperationalError:
+            return []
+        if row is not None and row[0] != "active":
+            refused.append((key, _STATUS_REASONS.get(row[0], f"Привязка в статусе {row[0]}.")))
+    return refused
+
+
+def members_in(conn) -> dict[str, tuple]:
+    """Составы всех контуров тем же соединением (add-binding-catalog-edit): проверка справочника в транзакции."""
+    try:
+        ids = [row[0] for row in conn.execute("SELECT contour_id FROM contours ORDER BY contour_id").fetchall()]
+    except sqlite3.OperationalError:
+        return {}
+    return {contour_id: _members(conn, contour_id) for contour_id in ids}
+
+
 class CoreStateStore:
     """База ядра: желаемое контуров с поколениями и журнал команд управления."""
 
@@ -474,6 +511,9 @@ class CoreStateStore:
                 now = _now()
                 self._expect(conn, contour_id, "launch", payload if payload is not None else {"instruments": instruments},
                              expected, now)
+                refused = _catalog_refusals(conn, [member.key for member in members])
+                if refused:
+                    raise CatalogStatusRefused(refused)
                 generation = self._generation(conn, contour_id) + 1
                 conn.execute("""INSERT INTO contours(contour_id,kind,desired,stop_mode,generation,instruments_json,
                     source,command,updated_at) VALUES(?,?,'running',NULL,?,?,?,?,?)
@@ -630,6 +670,16 @@ class CoreStateStore:
                 current = _desired(conn, row)
                 members = {member.key: member for member in current.members}
                 changes, outcome = [], None
+                # Черновик и архив справочника — не в состав (add-binding-catalog-edit), в той же транзакции.
+                refused = _catalog_refusals(conn, [member.key for member in add
+                                                   if members.get(member.key) is None
+                                                   or not members[member.key].active])
+                if refused:
+                    error = CatalogStatusRefused(refused)
+                    self._log(conn, contour_id, action, payload, current.generation or None, REJECTED, str(error),
+                              now)
+                    conn.commit()
+                    raise error
                 for member in add:
                     old = members.get(member.key)
                     if old is None or not old.active:
