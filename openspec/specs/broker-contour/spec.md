@@ -1253,7 +1253,7 @@
 | Номер | Вид | Брокер | Провайдер | Адаптер | Заголовок | Токен | Номер счёта | Заявки |
 |---|---|---|---|---|---|---|---|---|
 | `account` | `account` | `account` | `tinvest` | `tinvest-account` | СЧЁТ | `TINKOFF_TRADE_TOKEN` | `TINKOFF_ACCOUNT_ID` | да |
-| `finam` | `account` | `finam` | `finam` | `finam-account` | СЧЁТ ФИНАМ | `FINAM_SECRET_TOKEN` | `FINAM_ACCOUNT_ID` | нет |
+| `finam` | `account` | `finam` | `finam` | `finam-account` | СЧЁТ ФИНАМ | `FINAM_SECRET_TOKEN` | `FINAM_ACCOUNT_ID` | да |
 | `sandbox` | `sandbox` | `sandbox` | `tinvest` | `tinvest-sandbox` | ПЕСОЧНИЦА | `TINKOFF_SANDBOX_TOKEN` | — | да |
 
 Порядок описаний — порядок подъёма при старте ядра: `account`, `finam`, `sandbox`.
