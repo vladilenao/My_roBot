@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Mapping, Sequence
 
 from src.strategies.contracts import Assignment
 
 SHARE, FUTURE = "share", "future"
+# Виды профилей справочника (add-binding-catalog-profiles): управление сделкой и фильтр сигналов.
+MANAGEMENT, FILTER = "management", "filter"
 
 
 def instrument_assignments(instrument, share_strategies: Mapping, future_strategies: Mapping):
@@ -51,19 +53,79 @@ class CatalogInstrument:
 
 
 @dataclass(frozen=True)
-class BindingCatalog:
-    """Неизменяемый снимок справочника: ревизия и инструменты в порядке конфигурации.
+class CatalogProfile:
+    """Профиль справочника (add-binding-catalog-profiles): вид, имя, тип, параметры, ревизия профиля.
 
-    Словари ``share``/``future`` — каждый раз новые: снимок нельзя изменить снаружи.
+    ``parameters`` профиля управления содержит и ``type`` — как в конфигурации: код читает параметры одним словарём.
+    """
+
+    kind: str
+    name: str
+    profile_type: str
+    parameters: Mapping[str, Any] = field(default_factory=dict, hash=False)
+    revision: int = 1
+
+    @property
+    def ref(self) -> str:
+        return f"{self.kind}:{self.name}"
+
+    def payload(self) -> dict:
+        return {"kind": self.kind, "name": self.name, "type": self.profile_type,
+                "parameters": _plain(self.parameters), "revision": self.revision}
+
+
+def _plain(value):
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
+
+
+def profile_from_payload(payload: Mapping) -> CatalogProfile:
+    return CatalogProfile(payload["kind"], payload["name"], payload["type"], dict(payload.get("parameters") or {}),
+                          int(payload.get("revision", 1)))
+
+
+def config_profiles(management: Mapping[str, Mapping[str, Any]], triple_screen) -> tuple[CatalogProfile, ...]:
+    """Профили конфигурации: ``[trade_management.profiles.*]`` (имя = тип) и три фильтра — ``raw``, ``basic_levels``
+    без параметров и ``triple_screen`` со всеми полями ``TripleScreenParams`` (источник первого импорта и сверки)."""
+    from dataclasses import asdict, is_dataclass
+
+    params = asdict(triple_screen) if is_dataclass(triple_screen) else dict(triple_screen or {})
+    return (*(CatalogProfile(MANAGEMENT, name, str(values.get("type", name)), _plain(values))
+              for name, values in management.items()),
+            CatalogProfile(FILTER, "raw", "raw", {}), CatalogProfile(FILTER, "basic_levels", "basic_levels", {}),
+            CatalogProfile(FILTER, "triple_screen", "triple_screen", params))
+
+
+def _config_fallback() -> tuple[CatalogProfile, ...]:
+    """Снимок без профилей (тесты, снимок прогона до К4, база без таблицы профилей) — профили конфигурации.
+
+    Единственное место, где справочник читает профили конфигурации; уйдёт в К5 вместе со вшитыми дефолтами.
+    """
+    from src.config import CATALOG_PROFILES
+
+    return CATALOG_PROFILES
+
+
+@dataclass(frozen=True)
+class BindingCatalog:
+    """Неизменяемый снимок справочника: ревизия, инструменты в порядке конфигурации и активные профили.
+
+    Словари ``share``/``future`` — каждый раз новые: снимок нельзя изменить снаружи. ``profiles=None`` — профили
+    конфигурации (``_config_fallback``).
     """
 
     instruments: tuple[CatalogInstrument, ...] = ()
     revision: int = 0
+    profiles: tuple[CatalogProfile, ...] | None = None
 
     @classmethod
     def from_mappings(cls, share: Mapping[str, Sequence[Assignment]] | None = None,
                       future: Mapping[str, Sequence[Assignment]] | None = None, *, revision: int = 0,
-                      timeframes: Mapping[tuple[str, str], str | None] | None = None) -> "BindingCatalog":
+                      timeframes: Mapping[tuple[str, str], str | None] | None = None,
+                      profiles: Sequence[CatalogProfile] | None = None) -> "BindingCatalog":
         """Снимок из словарей ``ключ → привязки`` (сборка источником и тесты)."""
         timeframes = timeframes or {}
         instruments = tuple(
@@ -71,7 +133,44 @@ class BindingCatalog:
             for kind, source in ((SHARE, share or {}), (FUTURE, future or {}))
             for key, items in source.items()
         )
-        return cls(instruments, revision)
+        return cls(instruments, revision, None if profiles is None else tuple(profiles))
+
+    # --- профили (add-binding-catalog-profiles, design.md решение 4) -------------
+    def profile_list(self) -> tuple[CatalogProfile, ...]:
+        """Активные профили снимка; снимок без профилей — профили конфигурации."""
+        return self.profiles if self.profiles is not None else _config_fallback()
+
+    def profile(self, kind: str, name: str) -> CatalogProfile | None:
+        return next((item for item in self.profile_list() if item.kind == kind and item.name == name), None)
+
+    def management_profiles(self) -> dict[str, dict]:
+        """Профили управления: имя → параметры с ``type`` (форма прежнего ``TRADE_MANAGEMENT_PROFILES``)."""
+        return {item.name: {**_plain(item.parameters), "type": item.profile_type}
+                for item in self.profile_list() if item.kind == MANAGEMENT}
+
+    def profile_versions(self) -> dict[str, int]:
+        """Профиль управления → ревизия профиля (версия в плане сделки)."""
+        return {item.name: item.revision for item in self.profile_list() if item.kind == MANAGEMENT}
+
+    def filter_profiles(self) -> dict[str, tuple[str, dict]]:
+        """Фильтры: имя → (тип, параметры)."""
+        return {item.name: (item.profile_type, _plain(item.parameters))
+                for item in self.profile_list() if item.kind == FILTER}
+
+    def triple_screens(self) -> dict:
+        """Фильтры типа ``triple_screen``: имя → ``TripleScreenParams``."""
+        from src.decision.filters.triple_screen import TripleScreenParams
+
+        return {item.name: TripleScreenParams.from_config(dict(item.parameters))
+                for item in self.profile_list() if item.kind == FILTER and item.profile_type == "triple_screen"}
+
+    def multipliers(self) -> dict[str, int]:
+        """Фильтр типа ``triple_screen`` → множитель ТФ (иерархия Элдера)."""
+        return {name: params.multiplier for name, params in self.triple_screens().items()}
+
+    def binding_profiles(self, binding: Assignment) -> tuple[CatalogProfile | None, CatalogProfile | None]:
+        """Профиль управления и фильтр привязки в этом снимке."""
+        return self.profile(MANAGEMENT, binding.management), self.profile(FILTER, binding.filter_profile)
 
     # --- привязки ---------------------------------------------------------------
     def _mapping(self, kind: str) -> dict[str, list[Assignment]]:
@@ -152,16 +251,21 @@ def binding_from_payload(payload: Mapping) -> Assignment:
 
 
 def catalog_payload(catalog: BindingCatalog) -> dict:
-    """Снимок целиком: ревизия, инструменты в порядке справочника, все поля привязок."""
-    return {"revision": catalog.revision,
-            "instruments": [{"key": item.key, "instrument_type": item.instrument_type, "timeframe": item.timeframe,
-                             "bindings": [binding_payload(binding) for binding in item.bindings]}
-                            for item in catalog.instruments]}
+    """Снимок целиком: ревизия, инструменты в порядке справочника, все поля привязок, профили."""
+    payload = {"revision": catalog.revision,
+               "instruments": [{"key": item.key, "instrument_type": item.instrument_type, "timeframe": item.timeframe,
+                                "bindings": [binding_payload(binding) for binding in item.bindings]}
+                               for item in catalog.instruments]}
+    if catalog.profiles is not None:
+        payload["profiles"] = [item.payload() for item in catalog.profiles]
+    return payload
 
 
 def catalog_from_payload(payload: Mapping) -> BindingCatalog:
-    """Снимок из ``catalog_payload``: равен исходному, включая ревизию и порядок."""
+    """Снимок из ``catalog_payload``: равен исходному, включая ревизию, порядок и профили (снимок до К4 — без)."""
+    profiles = payload.get("profiles")
     return BindingCatalog(tuple(
         CatalogInstrument(item["key"], item["instrument_type"], item.get("timeframe"),
                           tuple(binding_from_payload(binding) for binding in item["bindings"]))
-        for item in payload["instruments"]), int(payload["revision"]))
+        for item in payload["instruments"]), int(payload["revision"]),
+        None if profiles is None else tuple(profile_from_payload(item) for item in profiles))

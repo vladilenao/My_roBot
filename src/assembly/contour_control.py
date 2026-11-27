@@ -209,8 +209,13 @@ class ContourControl:
         update = self._catalog.poll()
         if update is not None:
             self._note_draining(update)
+            # Профили и фильтры ревизии — до привязок (add-binding-catalog-profiles): требования считаются по ним.
+            reprofile = getattr(self._roster, "reprofile", None)
+            if reprofile is not None:
+                reprofile(update.catalog)
         changed = () if update is None else self._roster.rebind(update.catalog, everything=True,
-                                                                keep=tuple(self._draining.values()))
+                                                                keep=tuple(self._draining.values()),
+                                                                touched=update.profiled)
         self._hold_draining()
         for instrument, new_timeframe in changed:
             key = instrument_key(instrument)

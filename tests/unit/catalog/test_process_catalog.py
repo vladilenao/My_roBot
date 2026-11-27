@@ -47,8 +47,8 @@ def test_robot_imports_once_and_trades_the_stored_catalog(tmp_path, monkeypatch,
                     "config_differences": [{"binding": "share-sber-flat", "change": "changed"}], "edited": False}
     assert run._catalog().binding("share-sber-flat").filter_profile == "basic_levels"
     assert "импортирован" not in caplog.text
-    assert "[strategies.*] конфигурации расходятся со справочником (1): share-sber-flat" in caplog.text
-    assert len(CatalogStore(path).changes(limit=100)) == 1 + 2 + 2
+    assert "[strategies.*] и профили конфигурации расходятся со справочником (1): share-sber-flat" in caplog.text
+    assert len(CatalogStore(path).changes(limit=100)) == 1 + 2 + 2 + 7
 
 
 def test_robot_refuses_catalog_with_unknown_profile(tmp_path, monkeypatch):

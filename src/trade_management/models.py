@@ -180,6 +180,11 @@ class ProfileSnapshot:
             raise ValueError("profile version is required")
         object.__setattr__(self, "parameters", _freeze(dict(self.parameters)))
 
+    @property
+    def kind(self) -> str:
+        """Тип профиля (add-binding-catalog-profiles): ``type`` параметров; планы до справочника — имя (= тип)."""
+        return str(self.parameters.get("type") or self.name)
+
 
 @dataclass(frozen=True)
 class TradePlan:

@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
 
-from src.catalog.model import FUTURE, SHARE, BindingCatalog
+from src.catalog.model import FUTURE, SHARE, BindingCatalog, CatalogProfile
 from src.catalog.validation import expand_tables, validate_global_ids, validate_triple_screen_hierarchy
 
 # Ревизия справочника из конфигурации: ревизий у TOML нет (появятся в К2).
@@ -29,8 +29,10 @@ class TomlCatalogSource:
     """
 
     def __init__(self, config: Mapping[str, Any], *, default_timeframe: str, timeframes: Sequence[str],
-                 triple_screen_multiplier: int, path: Path | str) -> None:
+                 triple_screen_multiplier: int, path: Path | str,
+                 profiles: Sequence[CatalogProfile] | None = None) -> None:
         self._config = config
+        self._profiles = None if profiles is None else tuple(profiles)
         self._default_timeframe = default_timeframe
         self._timeframes = tuple(timeframes)
         self._multiplier = triple_screen_multiplier
@@ -45,4 +47,5 @@ class TomlCatalogSource:
         validate_triple_screen_hierarchy({**share, **future}, self._multiplier, self._timeframes, self._path)
         defaults = {(kind, key): table.get("timeframe") for kind in (SHARE, FUTURE)
                     for key, table in tables[kind].items()}
-        return BindingCatalog.from_mappings(share, future, revision=TOML_REVISION, timeframes=defaults)
+        return BindingCatalog.from_mappings(share, future, revision=TOML_REVISION, timeframes=defaults,
+                                            profiles=self._profiles)

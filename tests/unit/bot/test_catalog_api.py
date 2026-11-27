@@ -100,7 +100,7 @@ def test_summary(view):
     assert payload["bindings"] == {"draft": 0, "active": 4, "archived": 0}
     assert payload["import_source"] == "robot.toml" and payload["_actions"] == []
     assert payload["config"] == {"diverged": True, "differences": [{"binding": "share-sber-flat", "change": "changed"}]}
-    assert set(payload["_links"]) == {"self", "instruments", "bindings", "changes", "home"}
+    assert set(payload["_links"]) == {"self", "instruments", "bindings", "profiles", "changes", "home"}
 
 
 def test_instruments_and_filters(view):
@@ -187,7 +187,7 @@ def test_changes_paging(view):
     earlier = payload["_links"]["earlier"]["href"]
     assert earlier == f"/api/v1/catalog/changes?limit=3&before={payload['items'][-1]['id']}"
     rest, _ = _get(view, views.CATALOG_CHANGES, before=str(payload["items"][-1]["id"]))
-    assert len(rest["items"]) == 1 + 4 + 4 - 3 and "earlier" not in rest["_links"]
+    assert len(rest["items"]) == 1 + 4 + 4 + 7 - 3 and "earlier" not in rest["_links"]   # + 7 профилей конфигурации
     assert [item["entity_id"] for item in _get(view, views.CATALOG_CHANGES, instrument="future:NG")[0]["items"]] == [
         "future:NG"]
     for query in ({"limit": "0"}, {"limit": "1001"}, {"before": "x"}, {"binding": "a", "instrument": "b"}):

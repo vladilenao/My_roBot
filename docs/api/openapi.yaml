@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.18.0
+  version: 2.19.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -27,6 +27,9 @@ info:
       только чтение, для карточки «Позиции и сделки» UI.
     * Профили привязки (2.5.0): `filter` и `management` у привязок
       песочницы и каталога, `bindings` у участника эмуляции.
+    * Профили управления и фильтры в справочнике (2.19.0,
+      add-binding-catalog-profiles): `/api/v1/catalog/profiles` — чтение и
+      команды; параметры профилей больше не из `robot.toml`.
 
     * `/api/v1/candles/{instrument}/{timeframe}/indicators` (2.7.0) —
       индикаторы стратегии привязки на тех же свечах, что `/api/v1/candles…`:
@@ -2174,8 +2177,10 @@ paths:
         число инструментов и привязок по статусам, расхождение
         `[strategies.*]` конфигурации со справочником, `edited` — правился ли
         справочник через API (тогда расхождение с `robot.toml` ожидаемо).
-        `_actions` — `add-instrument`, `add-binding` (2.17.0). `ETag` —
-        ревизия справочника; `304` по `If-None-Match` не отдаётся.
+        `_actions` — `add-instrument`, `add-binding` (2.17.0), `add-profile`
+        (2.19.0); `profiles` — профили управления и фильтры по статусам
+        (2.19.0). `ETag` — ревизия справочника; `304` по `If-None-Match` не
+        отдаётся.
       operationId: getCatalog
       security:
         - ControlToken: []
@@ -2194,12 +2199,16 @@ paths:
                 updated_at: '2026-11-26T09:00:00Z'
                 instruments: {active: 23, archived: 0}
                 bindings: {draft: 0, active: 88, archived: 0}
+                profiles:
+                  management: {active: 4, archived: 0}
+                  filter: {active: 3, archived: 0}
                 edited: false
                 config: {diverged: false, differences: []}
                 _links:
                   self: {href: /api/v1/catalog}
                   instruments: {href: /api/v1/catalog/instruments}
                   bindings: {href: /api/v1/catalog/bindings}
+                  profiles: {href: /api/v1/catalog/profiles}
                   changes: {href: /api/v1/catalog/changes}
                   home: {href: /api/v1}
                 _actions:
@@ -2207,6 +2216,8 @@ paths:
                      body: {type: share, key: ''}}
                   - {name: add-binding, title: Добавить привязку, method: POST, href: /api/v1/catalog/bindings,
                      body: {instrument: {type: share, key: ''}, strategy: '', management: '', status: draft}}
+                  - {name: add-profile, title: Добавить профиль, method: POST, href: /api/v1/catalog/profiles,
+                     body: {kind: management, name: '', type: '', parameters: {}}}
                 _disabled: []
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
@@ -2419,6 +2430,8 @@ paths:
         - {name: instrument, in: query, required: false, description: 'Тикер акции или код семейства (без учёта регистра).', schema: {type: string}}
         - {name: status, in: query, required: false, schema: {type: string, enum: [draft, active, archived]}}
         - {name: strategy, in: query, required: false, schema: {type: string}}
+        - {name: management, in: query, required: false, description: 'Профиль управления привязки (2.19.0).', schema: {type: string}}
+        - {name: filter, in: query, required: false, description: 'Фильтр привязки (2.19.0).', schema: {type: string}}
       responses:
         '200':
           description: Привязки.
@@ -2440,7 +2453,9 @@ paths:
         инструменте `active`. Проверки — те же, что у импорта из `robot.toml`:
         стратегия, профиль управления (`pattern_targets` — только с
         `harmonic_abcd`), фильтр, ТФ, режим кластеров, иерархия `triple_screen`
-        — `422 CATALOG_INVALID`. Занятый `id` — `409 CATALOG_EXISTS`.
+        — `422 CATALOG_INVALID`. С 2.19.0 `management` и `filter` — активные
+        профили справочника (`/api/v1/catalog/profiles`); профиль в архиве —
+        `422`. Занятый `id` — `409 CATALOG_EXISTS`.
         `notices` — что заработает в полную силу после перезапуска робота.
       operationId: createCatalogBinding
       security:
@@ -2528,6 +2543,8 @@ paths:
                 _links:
                   self: {href: /api/v1/catalog/bindings/share-sber-flat}
                   instrument: {href: /api/v1/catalog/instruments/share/SBER}
+                  management: {href: /api/v1/catalog/profiles/management/levels_rr}
+                  filter: {href: /api/v1/catalog/profiles/filter/basic_levels}
                   changes: {href: '/api/v1/catalog/changes?binding=share-sber-flat'}
                 _actions:
                   - {name: edit, title: Изменить настройки, method: PATCH, href: /api/v1/catalog/bindings/share-sber-flat,
@@ -2693,6 +2710,287 @@ paths:
         '422': {$ref: '#/components/responses/CatalogRejected'}
         '503': {$ref: '#/components/responses/CatalogNotReady'}
 
+  /api/v1/catalog/profiles:
+    get:
+      tags: [Справочник]
+      summary: Профили управления и фильтры
+      description: |
+        2.19.0 (add-binding-catalog-profiles). Профили справочника в порядке
+        справочника (управление, затем фильтры), любых статусов: вид
+        (`management` — управление сделкой, `filter` — фильтр сигналов), имя,
+        тип, параметры, ревизия профиля, привязки по статусам (`counts`),
+        контуры, где профилем торгует хотя бы одна привязка (`trades_in`).
+        Импортированы из конфигурации при первом старте К4: четыре профиля
+        управления (`levels_rr`, `atr_trend`, `ma_cloud`, `pattern_targets`) и
+        три фильтра (`raw`, `basic_levels`, `triple_screen`).
+      operationId: getCatalogProfiles
+      security:
+        - ControlToken: []
+      parameters:
+        - {name: kind, in: query, required: false, schema: {type: string, enum: [management, filter]}}
+        - {name: type, in: query, required: false, description: Тип профиля., schema: {type: string}}
+        - {name: status, in: query, required: false, schema: {type: string, enum: [active, archived]}}
+      responses:
+        '200':
+          description: Профили.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogProfileList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+    post:
+      tags: [Справочник]
+      summary: Создать профиль
+      description: |
+        2.19.0. Новый профиль `active` известного типа: управление —
+        `levels_rr`, `atr_trend`, `ma_cloud`, `pattern_targets`; фильтр —
+        `raw`, `basic_levels`, `triple_screen`. Параметры проверяются теми же
+        правилами, что `[trade_management.profiles.*]` и
+        `[strategies.filter.triple_screen]` в `robot.toml` (`422
+        CATALOG_INVALID`). Имя занято (и архивом) — `409 CATALOG_EXISTS`. На
+        основе существующего — `…/copy`.
+      operationId: createCatalogProfile
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CatalogProfileCreate'}
+            example: {kind: filter, name: triple_screen_m4, type: triple_screen, parameters: {multiplier: 4}}
+      responses:
+        '201':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+            Location:
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogProfileCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/profiles/{kind}/{name}:
+    parameters:
+      - $ref: '#/components/parameters/CatalogProfileKind'
+      - $ref: '#/components/parameters/CatalogProfileName'
+    get:
+      tags: [Справочник]
+      summary: Карточка профиля
+      description: |
+        2.19.0. Профиль, привязки, которые на него ссылаются (любых
+        статусов, с контурами, где они торгуют), и последние 20 записей
+        журнала профиля.
+      operationId: getCatalogProfile
+      security:
+        - ControlToken: []
+      responses:
+        '200':
+          description: Профиль.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogProfileCard'}
+              example:
+                kind: management
+                name: levels_rr
+                type: levels_rr
+                parameters: {buffer_ticks: 1, target_R: [1.0, 2.0], shares: [0.5, 0.5], max_adds: 0, min_be_r: 1.5,
+                             min_stop_atr: 1.5, min_stop_ticks: 10, stop_beyond_bar: 1.0, max_stop_atr: 6.0}
+                status: active
+                revision: 1
+                catalog_revision: 2
+                created_at: '2026-11-27T09:00:00Z'
+                updated_at: '2026-11-27T09:00:00Z'
+                counts: {draft: 0, active: 60, archived: 0}
+                trades_in: [account, emulation, sandbox]
+                bindings:
+                  - {id: future-si-levels, status: active, instrument: {type: future, key: SI}, strategy: levels,
+                     timeframe: 1h, trades_in: [emulation, account],
+                     _links: {self: {href: /api/v1/catalog/bindings/future-si-levels}}}
+                changes: []
+                _links:
+                  self: {href: /api/v1/catalog/profiles/management/levels_rr}
+                  bindings: {href: '/api/v1/catalog/bindings?management=levels_rr'}
+                  changes: {href: '/api/v1/catalog/changes?profile=management%3Alevels_rr'}
+                _actions:
+                  - name: edit
+                    title: Изменить параметры
+                    method: PATCH
+                    href: /api/v1/catalog/profiles/management/levels_rr
+                    body: {parameters: {}, confirm: true}
+                    confirm: 'Профиль управления levels_rr ведёт привязки «Счёт»: future-si-levels: новые параметры подействуют на новые входы реального счёта, открытые сделки — по своему плану. Повторите с confirm: true.'
+                  - {name: copy, title: Скопировать как новый, method: POST,
+                     href: /api/v1/catalog/profiles/management/levels_rr/copy, body: {name: '', parameters: {}}}
+                _disabled:
+                  - {name: archive, title: В архив,
+                     reason: 'На профиль управления levels_rr ссылаются привязки (60): … Сначала переключите их на другой профиль или архивируйте.'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+    patch:
+      tags: [Справочник]
+      summary: Изменить параметры профиля
+      description: |
+        2.19.0. Новая ревизия профиля. `parameters` сливается с текущими:
+        ключ — новое значение, `null` — убрать ключ (действует значение по
+        умолчанию). Тип и имя неизменны — `422` с подсказкой скопировать как
+        новый. Проверяется профиль и каждая неархивная привязка на нём (например,
+        иерархия ТФ `triple_screen` с новым множителем). Работающие контуры
+        подхватывают ревизию на границе тика: новые входы и доборы — по новым
+        параметрам, открытые сделки — по снимку профиля в своём плане.
+        Профиль, которым ведётся привязка `active` в составе контура вида
+        «счёт», — только с `confirm: true`, иначе `409 CONFIRM_REQUIRED`;
+        контур после применения пишет в свой канал. Профиль в архиве —
+        `409 CATALOG_CONFLICT`.
+      operationId: updateCatalogProfile
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CatalogProfilePatch'}
+            example: {parameters: {target_R: [1.0, 3.0]}, confirm: true}
+      responses:
+        '200':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogProfileCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/profiles/{kind}/{name}/copy:
+    parameters:
+      - $ref: '#/components/parameters/CatalogProfileKind'
+      - $ref: '#/components/parameters/CatalogProfileName'
+    post:
+      tags: [Справочник]
+      summary: Скопировать профиль как новый
+      description: |
+        2.19.0. Новый профиль того же вида и типа с параметрами исходного и
+        изменениями из `parameters` (слияние, как у `PATCH`). Исходный не
+        меняется; работает и для профиля в архиве.
+      operationId: copyCatalogProfile
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CatalogProfileCopy'}
+            example: {name: levels_rr_wide, parameters: {target_R: [1.5, 3.0]}}
+      responses:
+        '201':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+            Location:
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogProfileCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/profiles/{kind}/{name}/archive:
+    parameters:
+      - $ref: '#/components/parameters/CatalogProfileKind'
+      - $ref: '#/components/parameters/CatalogProfileName'
+    post:
+      tags: [Справочник]
+      summary: Архивировать профиль
+      description: |
+        2.19.0. Только если на профиль не ссылается ни одна привязка `draft`
+        или `active` (иначе `409 CATALOG_CONFLICT` со списком); проверка — в
+        одной транзакции с записью. Открытые сделки архив не задевает: их
+        ведёт снимок профиля в плане. Профиль в архиве нельзя указать в
+        привязке и править; имя занято навсегда.
+      operationId: archiveCatalogProfile
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      responses:
+        '200':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogProfileCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogConflict'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/profiles/{kind}/{name}/restore:
+    parameters:
+      - $ref: '#/components/parameters/CatalogProfileKind'
+      - $ref: '#/components/parameters/CatalogProfileName'
+    post:
+      tags: [Справочник]
+      summary: Вернуть профиль из архива
+      description: 2.19.0. Профиль снова `active`, его можно указывать в привязках.
+      operationId: restoreCatalogProfile
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      responses:
+        '200':
+          description: Ресурс после команды; `ETag` — новая ревизия справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogProfileCard'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
   /api/v1/catalog/changes:
     get:
       tags: [Справочник]
@@ -2708,6 +3006,7 @@ paths:
       parameters:
         - {name: binding, in: query, required: false, description: '`id` привязки.', schema: {type: string}}
         - {name: instrument, in: query, required: false, description: 'Инструмент как `share:SBER` или `future:NG`.', schema: {type: string}}
+        - {name: profile, in: query, required: false, description: 'Профиль как `management:levels_rr` или `filter:triple_screen` (2.19.0).', schema: {type: string}}
         - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 1000, default: 100}}
         - {name: before, in: query, required: false, schema: {type: integer, minimum: 1}}
       responses:
@@ -3412,6 +3711,18 @@ components:
       required: true
       description: '`id` привязки справочника.'
       schema: {type: string, minLength: 1, example: share-sber-flat}
+    CatalogProfileKind:
+      name: kind
+      in: path
+      required: true
+      description: 'Вид профиля (2.19.0): `management` — управление сделкой, `filter` — фильтр сигналов.'
+      schema: {type: string, enum: [management, filter]}
+    CatalogProfileName:
+      name: name
+      in: path
+      required: true
+      description: Имя профиля (2.19.0).
+      schema: {type: string, minLength: 1, example: levels_rr}
     CatalogIfMatch:
       name: If-Match
       in: header
@@ -3749,6 +4060,8 @@ components:
         `id` или ключ занят; `CATALOG_CONFLICT` — привязка в составе контура,
         есть незакрытые сделки, инструмент или привязка в архиве;
         `CONFIRM_REQUIRED` — правка привязки в составе «счёта» без `confirm`.
+        С 2.19.0 — и профили: имя занято, архив профиля с привязками, правка
+        архивного, правка профиля привязок «счёта» без `confirm`.
       content:
         application/problem+json:
           schema: {$ref: '#/components/schemas/Problem'}
@@ -4321,12 +4634,15 @@ components:
       required: [change]
       description: |
         Различие `[strategies.*]` конфигурации со справочником: `binding` —
-        `id` привязки или `instrument` — `share:SBER` / `future:NG`.
-        `added` — есть в конфигурации, нет в справочнике; `removed` — наоборот;
-        `changed` — поля разные.
+        `id` привязки или `instrument` — `share:SBER` / `future:NG`; с 2.19.0 —
+        `profile` (`management:levels_rr`, `filter:triple_screen`): профиль
+        конфигурации против активного профиля справочника, по типу и
+        параметрам. `added` — есть в конфигурации, нет в справочнике;
+        `removed` — наоборот; `changed` — поля разные.
       properties:
         binding: {type: string}
         instrument: {type: string}
+        profile: {type: string}
         change: {type: string, enum: [added, removed, changed]}
     CoreCatalog:
       type: object
@@ -4360,6 +4676,14 @@ components:
             active: {type: integer, minimum: 0}
             archived: {type: integer, minimum: 0}
         bindings: {$ref: '#/components/schemas/CatalogCounts'}
+        profiles:
+          type: object
+          additionalProperties: false
+          required: [management, filter]
+          description: Профили по статусам (2.19.0).
+          properties:
+            management: {$ref: '#/components/schemas/CatalogProfileCounts'}
+            filter: {$ref: '#/components/schemas/CatalogProfileCounts'}
         config:
           type: object
           additionalProperties: false
@@ -4550,8 +4874,8 @@ components:
         revision: {type: integer, minimum: 1, description: 'Ревизия справочника, которую дало изменение.'}
         at: {type: string, format: date-time}
         action: {type: string, enum: [import, create, update, status]}
-        entity: {type: string, enum: [catalog, instrument, binding]}
-        entity_id: {type: string, description: '`id` привязки, `share:SBER` / `future:NG` или `catalog`.'}
+        entity: {type: string, enum: [catalog, instrument, binding, management, filter]}
+        entity_id: {type: string, description: '`id` привязки, `share:SBER` / `future:NG`, имя профиля (`management`, `filter`, 2.19.0) или `catalog`.'}
         before: {type: object, nullable: true, description: Состояние до изменения.}
         after: {type: object, nullable: true, description: Состояние после изменения.}
         source: {type: string, enum: [config, api]}
@@ -4628,6 +4952,125 @@ components:
         priority: {type: integer}
         clusters: {type: string, enum: ['off', shadow, enforce]}
         confirm: {type: boolean, default: false}
+    CatalogProfileCounts:
+      type: object
+      additionalProperties: false
+      required: [active, archived]
+      properties:
+        active: {type: integer, minimum: 0}
+        archived: {type: integer, minimum: 0}
+    CatalogProfile:
+      type: object
+      additionalProperties: false
+      required: [kind, name, type, parameters, status, revision, catalog_revision, created_at, updated_at, counts,
+                 trades_in, _links, _actions, _disabled]
+      description: |
+        Профиль справочника (2.19.0). Основа — вид, имя, тип — неизменна;
+        параметры меняются ревизией профиля. Ревизия профиля — версия в плане
+        новой сделки (`profile.version`). `_actions`: active — `edit` (у
+        профиля привязок «счёта» — с `confirm`), `copy`, `archive`; archived —
+        `restore`, `copy`; запрещённые — в `_disabled` с причиной.
+      properties:
+        kind: {type: string, enum: [management, filter]}
+        name: {type: string}
+        type:
+          type: string
+          description: 'Управление: `levels_rr`, `atr_trend`, `ma_cloud`, `pattern_targets`; фильтр: `raw`, `basic_levels`, `triple_screen`.'
+        parameters:
+          type: object
+          description: 'Параметры типа без ключа `type`: управление — как `[trade_management.profiles.*]`, `triple_screen` — все поля `[strategies.filter.triple_screen]`; у `raw` и `basic_levels` — `{}`.'
+        status: {type: string, enum: [active, archived]}
+        revision: {type: integer, minimum: 1, description: Ревизия профиля.}
+        catalog_revision: {type: integer, minimum: 1, description: Ревизия справочника последнего изменения профиля.}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        counts: {$ref: '#/components/schemas/CatalogCounts'}
+        trades_in:
+          type: array
+          description: Контуры, в составе которых сейчас хотя бы одна привязка профиля.
+          items: {type: string, enum: [emulation, sandbox, account, finam]}
+        _links: {$ref: '#/components/schemas/Links'}
+        _actions: {$ref: '#/components/schemas/Actions'}
+        _disabled: {$ref: '#/components/schemas/DisabledActions'}
+    CatalogProfileList:
+      type: object
+      additionalProperties: false
+      required: [items, _links]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/CatalogProfile'}
+        _links: {$ref: '#/components/schemas/Links'}
+    CatalogProfileUse:
+      type: object
+      additionalProperties: false
+      required: [id, status, instrument, strategy, timeframe, trades_in, _links]
+      description: Привязка, которая ссылается на профиль.
+      properties:
+        id: {type: string}
+        status: {type: string, enum: [draft, active, archived]}
+        instrument: {$ref: '#/components/schemas/CatalogInstrumentRef'}
+        strategy: {type: string}
+        timeframe: {type: string}
+        trades_in:
+          type: array
+          items: {type: string, enum: [emulation, sandbox, account, finam]}
+        _links: {$ref: '#/components/schemas/Links'}
+    CatalogProfileCard:
+      type: object
+      additionalProperties: false
+      required: [kind, name, type, parameters, status, revision, catalog_revision, created_at, updated_at, counts,
+                 trades_in, bindings, changes, _links, _actions, _disabled]
+      description: Поля `CatalogProfile`, привязки профиля и последние изменения; ответ команды — ещё `notices`.
+      properties:
+        kind: {type: string, enum: [management, filter]}
+        name: {type: string}
+        type: {type: string}
+        parameters: {type: object}
+        status: {type: string, enum: [active, archived]}
+        revision: {type: integer, minimum: 1}
+        catalog_revision: {type: integer, minimum: 1}
+        created_at: {type: string, format: date-time}
+        updated_at: {type: string, format: date-time}
+        counts: {$ref: '#/components/schemas/CatalogCounts'}
+        trades_in:
+          type: array
+          items: {type: string, enum: [emulation, sandbox, account, finam]}
+        bindings:
+          type: array
+          items: {$ref: '#/components/schemas/CatalogProfileUse'}
+        changes:
+          type: array
+          description: Последние 20 записей журнала профиля, новые первыми.
+          items: {$ref: '#/components/schemas/CatalogChange'}
+        _links: {$ref: '#/components/schemas/Links'}
+        _actions: {$ref: '#/components/schemas/Actions'}
+        _disabled: {$ref: '#/components/schemas/DisabledActions'}
+        notices: {$ref: '#/components/schemas/CatalogNotices'}
+    CatalogProfileCreate:
+      type: object
+      additionalProperties: false
+      required: [kind, name, type]
+      description: 'Новый профиль; имя — строчные латинские буквы, цифры, `-`, `_`, `.`, 2–64 знака, уникально в виде навсегда. Без `parameters` — `{}`: проверка типа решит, хватает ли.'
+      properties:
+        kind: {type: string, enum: [management, filter]}
+        name: {type: string}
+        type: {type: string}
+        parameters: {type: object}
+    CatalogProfileCopy:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: {type: string}
+        parameters: {type: object, description: 'Изменения поверх параметров исходного: ключ — значение, `null` — убрать.'}
+    CatalogProfilePatch:
+      type: object
+      additionalProperties: false
+      required: [parameters]
+      properties:
+        parameters: {type: object, description: 'Слияние с текущими: ключ — значение, `null` — убрать ключ (действует значение по умолчанию). `type` — `422`.'}
+        confirm: {type: boolean, default: false, description: 'Обязателен, если профилем ведётся привязка `active` в составе контура вида «счёт».'}
     CatalogBindingStatus:
       type: object
       additionalProperties: false

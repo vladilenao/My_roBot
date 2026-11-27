@@ -161,16 +161,39 @@ class CatalogUpdate:
     added: frozenset[str]
     removed: frozenset[str]
     changes: tuple[dict, ...] = field(default=())
+    # Привязки, у которых изменился только профиль управления или фильтр (add-binding-catalog-profiles); они же в
+    # ``changed``.
+    profiled: frozenset[str] = frozenset()
 
     def changes_of(self, binding_id: str) -> list[dict]:
-        return [item for item in self.changes if item.get("entity_id") == binding_id]
+        return [item for item in self.changes if item.get("entity") == "binding" and item.get("entity_id") == binding_id]
+
+    def profile_changes_of(self, binding_id: str) -> list[dict]:
+        """Записи журнала о профилях привязки (её профиль управления и фильтр в новом снимке)."""
+        found = self.catalog.binding(binding_id) or self.before.binding(binding_id)
+        if found is None:
+            return []
+        refs = {("management", found.management), ("filter", found.filter_profile)}
+        return [item for item in self.changes if (item.get("entity"), item.get("entity_id")) in refs]
+
+
+def profiled_bindings(before: BindingCatalog, after: BindingCatalog) -> frozenset[str]:
+    """Привязки обоих снимков с тем же ``id`` и настройками, у которых изменился профиль управления или фильтр
+    (тип, параметры или ревизия профиля; add-binding-catalog-profiles)."""
+    old, new = before.index(), after.index()
+    touched = set()
+    for key in old.keys() & new.keys():
+        if before.binding_profiles(old[key][2]) != after.binding_profiles(new[key][2]):
+            touched.add(key)
+    return frozenset(touched)
 
 
 def diff_catalogs(before: BindingCatalog, after: BindingCatalog) -> tuple[frozenset, frozenset, frozenset]:
-    """``(изменённые, новые, пропавшие)`` ``id`` привязок между снимками."""
+    """``(изменённые, новые, пропавшие)`` ``id`` привязок между снимками; изменённые — и с изменённым профилем."""
     old, new = before.index(), after.index()
     changed = frozenset(key for key in old.keys() & new.keys() if old[key] != new[key])
-    return changed, frozenset(new.keys() - old.keys()), frozenset(old.keys() - new.keys())
+    return changed | profiled_bindings(before, after), frozenset(new.keys() - old.keys()), \
+        frozenset(old.keys() - new.keys())
 
 
 class CatalogFollower:
@@ -228,21 +251,24 @@ class CatalogFollower:
         except sqlite3.Error:
             changes = ()
         changed, added, removed = diff_catalogs(before, catalog)
+        profiled = profiled_bindings(before, catalog)
         self._catalog = catalog
         self._failed = None
-        log.info("Контур %s: справочник ревизии %s → %s применён (изменено привязок %s, новых %s, ушло %s)",
-                 self._contour_id, before.revision, catalog.revision, len(changed), len(added), len(removed))
-        return CatalogUpdate(before, catalog, changed, added, removed, changes)
+        log.info("Контур %s: справочник ревизии %s → %s применён (изменено привязок %s, из них профилем %s, новых %s, "
+                 "ушло %s)", self._contour_id, before.revision, catalog.revision, len(changed), len(profiled),
+                 len(added), len(removed))
+        return CatalogUpdate(before, catalog, changed, added, removed, changes, profiled)
 
 
 def replace_assignments(strategies: tuple[dict, dict], catalog: BindingCatalog, *, everything: bool,
-                        keep=()) -> set[str]:
+                        keep=(), touched=()) -> set[str]:
     """Новая ревизия в словарях стратегий бота (на месте: бот держит те же объекты).
 
     ``everything`` — эмуляция: словари = все активные привязки снимка и ``keep`` — ``(вид, ключ, привязка)``,
     чьи сделки эмуляция доводит (add-binding-catalog-emulation). Иначе — контур на брокере: в словарях
     только привязки состава, каждая заменяется объектом новой ревизии того же ``id``; привязки, которой нет
-    в новой ревизии, остаётся прежней. Возвращает ``id``, чьи привязки изменились, появились или ушли.
+    в новой ревизии, остаётся прежней. Возвращает ``id``, чьи привязки изменились, появились или ушли, и
+    ``touched`` — привязки словарей, у которых изменился профиль (add-binding-catalog-profiles).
     """
     share, future = strategies
     before = {item.id: item for items in (*share.values(), *future.values()) for item in items}
@@ -261,7 +287,8 @@ def replace_assignments(strategies: tuple[dict, dict], catalog: BindingCatalog, 
             for items in target.values():
                 items[:] = [index[item.id][2] if item.id in index else item for item in items]
     after = {item.id: item for items in (*share.values(), *future.values()) for item in items}
-    return {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+    return {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)} | \
+        (set(touched) & after.keys())
 
 
 def journal_lines(update: CatalogUpdate, binding_id: str) -> tuple[int | None, int | None, list[str]]:
@@ -269,13 +296,35 @@ def journal_lines(update: CatalogUpdate, binding_id: str) -> tuple[int | None, i
     from src.catalog.store import setting_changes
 
     rows = update.changes_of(binding_id)
+    lines: list[str] = []
+    first = last = {}
+    if rows:
+        first, last = rows[0].get("before") or {}, rows[-1].get("after") or {}
+        lines = setting_changes(first, last)
+        if first.get("status") != last.get("status"):
+            lines.append(f"статус {first.get('status')} → {last.get('status')}")
+    lines += profile_lines(update.profile_changes_of(binding_id))
     if not rows:
-        return None, None, []
-    first, last = rows[0].get("before") or {}, rows[-1].get("after") or {}
-    lines = setting_changes(first, last)
-    if first.get("status") != last.get("status"):
-        lines.append(f"статус {first.get('status')} → {last.get('status')}")
+        return None, None, lines
     return first.get("revision"), last.get("revision"), lines
+
+
+def profile_lines(rows: list[dict]) -> list[str]:
+    """«профиль управления levels_rr версия 1 → 2: target_R [1.0, 2.0] → [1.0, 3.0]» по записям журнала профилей."""
+    from src.catalog.store import PROFILE_TITLES, parameter_changes
+
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    for row in rows:
+        grouped.setdefault((row.get("entity"), row.get("entity_id")), []).append(row)
+    lines = []
+    for (kind, name), items in grouped.items():
+        first, last = items[0].get("before") or {}, items[-1].get("after") or {}
+        changes = parameter_changes(first.get("parameters") or {}, last.get("parameters") or {})
+        if first.get("status") != last.get("status") and first:
+            changes.append(f"статус {first.get('status')} → {last.get('status')}")
+        version = f" версия {first.get('revision')} → {last.get('revision')}" if first else ""
+        lines.append(f"{PROFILE_TITLES.get(kind, kind)} {name}{version}: " + ("; ".join(changes) or "изменён"))
+    return lines
 
 
 __all__ = ["CatalogFollower", "CatalogUpdate", "LiveCards", "LiveCatalog", "diff_catalogs",

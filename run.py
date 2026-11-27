@@ -157,22 +157,21 @@ def _live_catalog(path: Path):
 
 
 def _check_catalog(catalog: BindingCatalog, where: str) -> BindingCatalog:
-    """Снимок справочника — по правилам конфигурации: профили, ТФ, кластеры, ``triple_screen``."""
+    """Снимок справочника — по правилам конфигурации и его же профилям: управление, фильтры, ТФ, кластеры,
+    ``triple_screen`` (add-binding-catalog-profiles)."""
     from src.catalog.validation import validate_catalog
-    from src.config import TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
+    from src.config import TIMEFRAMES
 
-    validate_catalog(catalog, profiles=TRADE_MANAGEMENT_PROFILES, timeframes=tuple(TIMEFRAMES),
-                     triple_screen_multiplier=TRIPLE_SCREEN_PARAMS.multiplier, path=where)
+    validate_catalog(catalog, timeframes=tuple(TIMEFRAMES), path=where)
     return catalog
 
 
 def _stored_catalog(path: Path, *, readonly: bool) -> BindingCatalog:
     """Справочник из базы ядра (``StoredCatalogSource``) с проверкой; процессы контуров — только на чтение."""
     from src.catalog.store import StoredCatalogSource
-    from src.config import TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
+    from src.config import TIMEFRAMES
 
-    return StoredCatalogSource(path, profiles=TRADE_MANAGEMENT_PROFILES, timeframes=tuple(TIMEFRAMES),
-                               triple_screen_multiplier=TRIPLE_SCREEN_PARAMS.multiplier, readonly=readonly).load()
+    return StoredCatalogSource(path, timeframes=tuple(TIMEFRAMES), readonly=readonly).load()
 
 
 def _prepare_catalog(path: Path) -> dict:
@@ -182,18 +181,23 @@ def _prepare_catalog(path: Path) -> dict:
 
     outcome = CatalogStore(path).import_catalog(BINDING_CATALOG, source="robot.toml")
     if outcome.imported:
-        log.info("Справочник привязок импортирован из конфигурации в %s: инструментов %s, привязок %s, ревизия %s",
-                 path.name, outcome.instruments, outcome.bindings, outcome.revision)
+        log.info("Справочник привязок импортирован из конфигурации в %s: инструментов %s, привязок %s, профилей %s, "
+                 "ревизия %s", path.name, outcome.instruments, outcome.bindings, outcome.profiles, outcome.revision)
+    elif outcome.profiles:
+        # База К1–К3 (add-binding-catalog-profiles): профили управления и фильтры — отдельной ревизией.
+        log.info("Профили управления и фильтры импортированы из конфигурации в %s: профилей %s, ревизия %s",
+                 path.name, outcome.profiles, outcome.revision)
     store = CatalogStore(path)
     catalog = _use_catalog(_stored_catalog(path, readonly=False))
     differences = compare_catalogs(BINDING_CATALOG, catalog)
     # Справочник правился через API (add-binding-catalog-edit) — расхождение с robot.toml ожидаемо.
     edited = store.edited()
     if differences:
-        shown = ", ".join(item.get("binding") or item.get("instrument") for item in differences[:5])
+        shown = ", ".join(item.get("binding") or item.get("instrument") or item.get("profile")
+                          for item in differences[:5])
         (log.info if edited else log.warning)(
-            "[strategies.*] конфигурации расходятся со справочником (%s): %s%s; торгует справочник в %s, "
-            "правка привязок — через API", len(differences), shown, " …" if len(differences) > 5 else "", path.name)
+            "[strategies.*] и профили конфигурации расходятся со справочником (%s): %s%s; торгует справочник в %s, "
+            "правка привязок и профилей — через API", len(differences), shown, " …" if len(differences) > 5 else "", path.name)
     return {"revision": catalog.revision, "config_diverged": bool(differences), "config_differences": differences,
             "edited": edited}
 
@@ -769,12 +773,13 @@ def _indicators_view():
     """Индикаторы стратегий привязок на свечах базы ядра (add-indicators-api): та же конфигурация и глубина,
     что у живого анализа."""
     from src.bot.indicators_view import IndicatorsView
-    from src.config import ANALYSIS_DEPTH, TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
+    from src.config import ANALYSIS_DEPTH, TIMEFRAMES
 
-    live = _LIVE
-    return IndicatorsView(share_strategies=_catalog().share, future_strategies=_catalog().future,
-                          catalog=None if live is None else live.current, strategy_map=_strategy_map(), profiles=TRADE_MANAGEMENT_PROFILES,
-                          triple_screen=TRIPLE_SCREEN_PARAMS, ladder=tuple(TIMEFRAMES), depth=ANALYSIS_DEPTH)
+    live, started = _LIVE, _catalog()
+    return IndicatorsView(share_strategies=started.share, future_strategies=started.future,
+                          catalog=None if live is None else live.current, strategy_map=_strategy_map(),
+                          profiles=started.management_profiles(), triple_screen=started.triple_screens(),
+                          ladder=tuple(TIMEFRAMES), depth=ANALYSIS_DEPTH)
 
 
 def _contour_trading(state_dir, sandbox, live=None):
@@ -808,7 +813,7 @@ def _catalog_view(state_dir, core_state, trading: dict, divergence, core=None):
     from src.broker_contour import ACCOUNT
     from src.broker_contour.contours import LIVE_CONTOURS
     from src.catalog.store import CatalogStore
-    from src.config import TIMEFRAME, TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
+    from src.config import TIMEFRAME, TIMEFRAMES
 
     def members(contour: str) -> tuple:
         desired = core_state.desired(contour)
@@ -820,9 +825,7 @@ def _catalog_view(state_dir, core_state, trading: dict, divergence, core=None):
                        titles={spec.contour_id: spec.name for spec in LIVE_CONTOURS},
                        confirm={spec.contour_id: spec.name for spec in LIVE_CONTOURS if spec.kind == ACCOUNT})
     if _LIVE is not None:
-        CatalogCommands(store=store, live=_LIVE, view=view, profiles=TRADE_MANAGEMENT_PROFILES,
-                        timeframes=tuple(TIMEFRAMES), triple_screen_multiplier=TRIPLE_SCREEN_PARAMS.multiplier,
-                        default_timeframe=TIMEFRAME, members_in=members_in,
+        CatalogCommands(store=store, live=_LIVE, view=view, timeframes=tuple(TIMEFRAMES), default_timeframe=TIMEFRAME, members_in=members_in,
                         check_instrument=None if core is None else _instrument_checker(core),
                         notices=_restart_notices(getattr(core, "catalog", None) or _catalog()))
     return view

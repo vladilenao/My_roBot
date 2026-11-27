@@ -58,6 +58,7 @@ CATALOG = "/api/v1/catalog"
 CATALOG_INSTRUMENTS = CATALOG + "/instruments"
 CATALOG_BINDINGS = CATALOG + "/bindings"
 CATALOG_CHANGES = CATALOG + "/changes"
+CATALOG_PROFILES = CATALOG + "/profiles"   # профили управления и фильтры (add-binding-catalog-profiles)
 
 MODE_ON = "on"
 NO_ENTRIES = "no_entries"

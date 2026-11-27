@@ -41,7 +41,7 @@ def test_old_core_database_migrates_without_losing_rows(tmp_path):
     store.record_launch("emulation", "emulation", [{"ticker": "SBER"}], source="api", command="{}")
     store.add_history_run("history-20261126-100000", "20261126-100000", {"from": "a"}, bindings=[{"id": "x"}])
     with sqlite3.connect(path) as conn:          # база ядра версии 1: без справочника и catalog_json
-        for table in ("catalog_changes", "catalog_bindings", "catalog_instruments", "catalog_state"):
+        for table in ("catalog_profiles", "catalog_changes", "catalog_bindings", "catalog_instruments", "catalog_state"):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("ALTER TABLE history_runs DROP COLUMN catalog_json")
         conn.execute("UPDATE metadata SET value='1' WHERE key='schema_version'")
@@ -49,7 +49,7 @@ def test_old_core_database_migrates_without_losing_rows(tmp_path):
         read_snapshot(path)
 
     reopened = CoreStateStore(path)
-    assert reopened.schema_version == SCHEMA_VERSION == 3
+    assert reopened.schema_version == SCHEMA_VERSION == 4
     assert reopened.desired("emulation").generation == 1
     run = reopened.history_run("history-20261126-100000")
     assert run.bindings == [{"id": "x"}] and run.catalog is None
@@ -89,9 +89,10 @@ def test_import_of_defaults_gives_the_same_snapshot(tmp_path):
     assert {item.status for item in instruments} == {"active"} and {item.status for item in bindings} == {"active"}
     assert {item.revision for item in bindings} == {1}
     changes = CatalogStore(path).changes(limit=1000)
-    assert len(changes) == 1 + len(instruments) + count
+    profiles = len(BINDING_CATALOG.profile_list())
+    assert len(changes) == 1 + len(instruments) + count + profiles
     assert changes[0]["action"] == "import" and changes[0]["after"] == {
-        "source": "robot.toml", "instruments": len(instruments), "bindings": count}
+        "source": "robot.toml", "instruments": len(instruments), "bindings": count, "profiles": profiles}
     assert {item["source"] for item in changes} == {"config"} and {item["revision"] for item in changes} == {1}
 
 
@@ -114,7 +115,7 @@ def test_import_is_idempotent(tmp_path):
     again = store.import_catalog(BindingCatalog.from_mappings({"GAZP": [_a("gazp")]}), source="robot.toml")
     assert not again.imported and again.revision == 1 and (again.instruments, again.bindings) == (2, 3)
     assert store.snapshot().instruments == SMALL.instruments
-    assert _rows(path, "catalog_changes") == 1 + 2 + 3
+    assert _rows(path, "catalog_changes") == 1 + 2 + 3 + 7      # + профили конфигурации (add-binding-catalog-profiles)
 
 
 def test_import_without_bindings_left_is_not_repeated(tmp_path):

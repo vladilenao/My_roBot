@@ -15,6 +15,7 @@ from src.config_loader import (
     load_config,
 )
 from src.catalog import BindingCatalog, CatalogSource, TomlCatalogSource
+from src.catalog.model import CatalogProfile, config_profiles
 from src.clusters.settings import ClusterSettings
 from src.trade_management.intraday_settings import IntradaySettings
 from src.decision.filters.triple_screen import TripleScreenParams
@@ -298,9 +299,14 @@ TRIPLE_SCREEN_PARAMS: TripleScreenParams = TripleScreenParams.from_config(
 # актива: "NG" покрывает NGU6, NGZ7 и любые следующие контракты). Снимок строится при импорте:
 # недопустимые привязки, ТФ и иерархия triple_screen — fail-fast ConfigError. Модули получают
 # снимок от точки сборки (run.py) и не читают его отсюда.
+# Профили управления и фильтры конфигурации (add-binding-catalog-profiles): источник первого импорта в справочник
+# и сверки; торгуют профили справочника. Снимок без профилей (тесты, прогон до К4) отвечает ими же.
+CATALOG_PROFILES: tuple[CatalogProfile, ...] = config_profiles(
+    _CONFIG.get("trade_management_profiles", {}), TRIPLE_SCREEN_PARAMS)
 CATALOG_SOURCE: CatalogSource = TomlCatalogSource(
     _CONFIG, default_timeframe=TIMEFRAME, timeframes=tuple(TIMEFRAMES),
     triple_screen_multiplier=TRIPLE_SCREEN_PARAMS.multiplier, path=app_dir() / "robot.toml",
+    profiles=CATALOG_PROFILES,
 )
 with catalog_errors():
     BINDING_CATALOG: BindingCatalog = CATALOG_SOURCE.load()

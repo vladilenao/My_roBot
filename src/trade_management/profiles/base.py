@@ -104,7 +104,7 @@ def bounded_stop_geometry(plan: TradePlan, market: Mapping[str, object]) -> Trad
     if plan.algorithm_version != CURRENT_ALGORITHM and geometry.price == plan.stop_price and not geometry.adjusted:
         return plan
     parameters = dict(plan.profile.parameters)
-    if plan.algorithm_version == CURRENT_ALGORITHM and plan.profile.name in {"levels_rr", "atr_trend"}:
+    if plan.algorithm_version == CURRENT_ALGORITHM and plan.profile.kind in {"levels_rr", "atr_trend"}:
         parameters.setdefault("target_R", (1, 2))
     ratios = r_linked_ratios(parameters)
     step = _market_decimal(market, "price_step")

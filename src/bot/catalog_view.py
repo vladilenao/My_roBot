@@ -18,8 +18,11 @@ from urllib.parse import quote, unquote, urlencode
 
 from src.bot import control_views as views
 from src.broker_contour.bindings import emulation_traded
+from src.catalog.model import FILTER, MANAGEMENT
 from src.catalog.store import (ACTIVE, ARCHIVED, BINDING_STATUSES, DRAFT, INSTRUMENT_STATUSES, INSTRUMENT_TYPES,
-                               StoredBinding, StoredInstrument, instrument_ref)
+                               PROFILE_STATUSES, PROFILE_TITLES, StoredBinding, StoredInstrument, StoredProfile,
+                               instrument_ref, profile_archive_refusal, profile_ref)
+from src.catalog.validation import PROFILE_KINDS
 
 EMULATION = "emulation"
 REMOVED = "removed"
@@ -82,6 +85,10 @@ def binding_href(binding_id: str) -> str:
     return f"{views.CATALOG_BINDINGS}/{quote(binding_id, safe='')}"
 
 
+def profile_href(kind: str, name: str) -> str:
+    return f"{views.CATALOG_PROFILES}/{kind}/{quote(name, safe='')}"
+
+
 def _href(path: str, **query: str | None) -> str:
     pairs = [(key, value) for key, value in query.items() if value is not None]
     return path + (f"?{urlencode(pairs)}" if pairs else "")
@@ -141,6 +148,49 @@ def confirm_text(where: Mapping[str, dict], confirm: Mapping[str, str]) -> str |
 SETTINGS_BODY = {"management": "", "filter": "", "priority": 0, "clusters": ""}
 
 
+def profile_confirm_text(kind: str, name: str, trading: Mapping[str, list[str]], confirm: Mapping[str, str]
+                         ) -> str | None:
+    """Профиль ведёт привязки в составе контура вида «счёт» — текст подтверждения правки; иначе ``None``
+    (add-binding-catalog-profiles, design.md решение 8). ``trading`` — контур → привязки профиля в его составе."""
+    parts = []
+    for contour, title in confirm.items():
+        ids = trading.get(contour) or []
+        if ids:
+            shown = ", ".join(ids[:5]) + (" …" if len(ids) > 5 else "")
+            parts.append(f"«{title}»: {shown}")
+    if not parts:
+        return None
+    return (f"{PROFILE_TITLES[kind].capitalize()} {name} ведёт привязки {'; '.join(parts)}: новые параметры "
+            "подействуют на новые входы реального счёта, открытые сделки — по своему плану. Повторите с confirm: true.")
+
+
+def profile_trading(users: list[StoredBinding], where: Mapping[str, Mapping[str, dict]]) -> dict[str, list[str]]:
+    """Контур → привязки профиля, которые сейчас в его составе (``member = active``)."""
+    trading: dict[str, list[str]] = {}
+    for item in users:
+        for contour, info in where.get(item.binding_id, {}).items():
+            if info.get("member") == ACTIVE:
+                trading.setdefault(contour, []).append(item.binding_id)
+    return trading
+
+
+def profile_rules(item: StoredProfile, users: list[StoredBinding], trading: Mapping[str, list[str]], *,
+                  confirm: Mapping[str, str]) -> tuple[list[dict], list[dict]]:
+    """Команды профиля: ``(_actions, _disabled)``; ``users`` — неархивные привязки на профиле."""
+    href = profile_href(item.kind, item.name)
+    copy = _action("copy", "Скопировать как новый", "POST", href + "/copy", {"name": "", "parameters": {}})
+    if item.status == ARCHIVED:
+        return [_action("restore", "Вернуть из архива", "POST", href + "/restore", {}), copy], []
+    text = profile_confirm_text(item.kind, item.name, trading, confirm)
+    edit = _action("edit", "Изменить параметры", "PATCH", href,
+                   {"parameters": {}, **({"confirm": True} if text else {})}, text)
+    actions = [edit, copy]
+    if users:
+        return actions, [_disabled("archive", "В архив",
+                                   profile_archive_refusal(item.kind, item.name, [row.binding_id for row in users]))]
+    return actions + [_action("archive", "В архив", "POST", href + "/archive", {})], []
+
+
 def binding_rules(item: StoredBinding, where: Mapping[str, dict], *, instrument_active: bool,
                   titles: Mapping[str, str], confirm: Mapping[str, str]) -> tuple[list[dict], list[dict]]:
     """Команды привязки: ``(_actions, _disabled)``. Статус → набор команд; «можно ли» — по составу и сделкам."""
@@ -195,7 +245,9 @@ def summary_actions() -> list[dict]:
     return [_action("add-instrument", "Добавить инструмент", "POST", views.CATALOG_INSTRUMENTS,
                     {"type": "share", "key": ""}),
             _action("add-binding", "Добавить привязку", "POST", views.CATALOG_BINDINGS,
-                    {"instrument": {"type": "share", "key": ""}, "strategy": "", "management": "", "status": DRAFT})]
+                    {"instrument": {"type": "share", "key": ""}, "strategy": "", "management": "", "status": DRAFT}),
+            _action("add-profile", "Добавить профиль", "POST", views.CATALOG_PROFILES,
+                    {"kind": MANAGEMENT, "name": "", "type": "", "parameters": {}})]
 
 
 class CatalogView:
@@ -238,6 +290,10 @@ class CatalogView:
             return self.binding(query, parts[1], instruments, bindings), state.revision
         if parts == ["changes"]:
             return self.changes(query), state.revision
+        if parts == ["profiles"]:
+            return self.profiles(query, bindings), state.revision
+        if parts[0] == "profiles" and len(parts) == 3:
+            return self.profile(query, parts[1], parts[2], bindings), state.revision
         raise _missing("Эндпоинт не найден.")
 
     # --- ресурсы ---------------------------------------------------------------
@@ -250,11 +306,13 @@ class CatalogView:
             "instruments": {status: sum(item.status == status for item in instruments)
                             for status in INSTRUMENT_STATUSES},
             "bindings": _counts(bindings),
+            "profiles": _profile_counts(self._store.profiles()),
             "edited": self._store.edited(),
             "config": {"diverged": bool(divergence.get("config_diverged")),
                        "differences": list(divergence.get("config_differences") or [])},
             "_links": views.links(self=views.CATALOG, instruments=views.CATALOG_INSTRUMENTS,
-                                  bindings=views.CATALOG_BINDINGS, changes=views.CATALOG_CHANGES, home=views.HOME),
+                                  bindings=views.CATALOG_BINDINGS, profiles=views.CATALOG_PROFILES,
+                                  changes=views.CATALOG_CHANGES, home=views.HOME),
             "_actions": summary_actions() if self.commands is not None else [],
             "_disabled": [],
         }
@@ -280,21 +338,26 @@ class CatalogView:
                 "bindings": [self._binding_view(item, where[item.binding_id], _active(instruments)) for item in own]}
 
     def bindings(self, query, instruments, bindings) -> dict:
-        _known(query, ("type", "instrument", "status", "strategy"))
+        _known(query, ("type", "instrument", "status", "strategy", "management", "filter"))
         kind = _one(query, "type", INSTRUMENT_TYPES)
         instrument = _one(query, "instrument")
         status = _one(query, "status", BINDING_STATUSES)
         strategy = _one(query, "strategy")
+        management = _one(query, "management")
+        signal_filter = _one(query, "filter")
         chosen = [item for item in bindings
                   if (kind is None or item.instrument_type == kind)
                   and (instrument is None or item.instrument_key.upper() == instrument.upper())
                   and (status is None or item.status == status)
-                  and (strategy is None or item.strategy == strategy)]
+                  and (strategy is None or item.strategy == strategy)
+                  and (management is None or item.management == management)
+                  and (signal_filter is None or item.filter_profile == signal_filter)]
         where = self.where(chosen)
         active = _active(instruments)
         return {"items": [self._binding_view(item, where[item.binding_id], active) for item in chosen],
                 "_links": views.links(self=_href(views.CATALOG_BINDINGS, type=kind, instrument=instrument,
-                                                 status=status, strategy=strategy), catalog=views.CATALOG)}
+                                                 status=status, strategy=strategy, management=management,
+                                                 filter=signal_filter), catalog=views.CATALOG)}
 
     def binding(self, query, binding_id: str, instruments, bindings) -> dict:
         _known(query, ())
@@ -307,22 +370,76 @@ class CatalogView:
                 "changes": self._store.changes(entity="binding", entity_id=binding_id, limit=CARD_CHANGES)}
 
     def changes(self, query) -> dict:
-        _known(query, ("binding", "instrument", "limit", "before"))
+        _known(query, ("binding", "instrument", "profile", "limit", "before"))
         binding = _one(query, "binding")
         instrument = _one(query, "instrument")
-        if binding is not None and instrument is not None:
-            raise _bad("binding и instrument вместе не задаются.")
+        profile = _one(query, "profile")
+        if sum(item is not None for item in (binding, instrument, profile)) > 1:
+            raise _bad("binding, instrument и profile вместе не задаются.")
         limit = _integer(query, "limit", 1, CHANGES_LIMIT_MAX) or CHANGES_LIMIT_DEFAULT
         before = _integer(query, "before", 1)
         entity, entity_id = ("binding", binding) if binding is not None else \
             ("instrument", instrument) if instrument is not None else (None, None)
+        if profile is not None:
+            kind, _, name = profile.partition(":")
+            if kind not in PROFILE_KINDS or not name:
+                raise _bad("profile — вид и имя: management:levels_rr или filter:triple_screen.")
+            entity, entity_id = kind, name
         items = self._store.changes(entity=entity, entity_id=entity_id, before=before, limit=limit)
-        links = {"self": _href(views.CATALOG_CHANGES, binding=binding, instrument=instrument, limit=str(limit),
-                               before=None if before is None else str(before)), "catalog": views.CATALOG}
+        links = {"self": _href(views.CATALOG_CHANGES, binding=binding, instrument=instrument, profile=profile,
+                               limit=str(limit), before=None if before is None else str(before)),
+                 "catalog": views.CATALOG}
         if len(items) == limit:
-            links["earlier"] = _href(views.CATALOG_CHANGES, binding=binding, instrument=instrument, limit=str(limit),
-                                     before=str(items[-1]["id"]))
+            links["earlier"] = _href(views.CATALOG_CHANGES, binding=binding, instrument=instrument, profile=profile,
+                                     limit=str(limit), before=str(items[-1]["id"]))
         return {"items": items, "_links": views.links(**links)}
+
+    # --- профили (add-binding-catalog-profiles, design.md решение 12) -------------
+    def profiles(self, query, bindings) -> dict:
+        _known(query, ("kind", "type", "status"))
+        kind = _one(query, "kind", PROFILE_KINDS)
+        profile_type = _one(query, "type")
+        status = _one(query, "status", PROFILE_STATUSES)
+        chosen = [item for item in self._store.profiles()
+                  if (kind is None or item.kind == kind) and (profile_type is None or item.profile_type == profile_type)
+                  and (status is None or item.status == status)]
+        where = self.where([item for item in bindings if item.status != ARCHIVED]) if chosen else {}
+        return {"items": [self._profile_view(item, bindings, where) for item in chosen],
+                "_links": views.links(self=_href(views.CATALOG_PROFILES, kind=kind, type=profile_type, status=status),
+                                      catalog=views.CATALOG)}
+
+    def profile(self, query, kind: str, name: str, bindings) -> dict:
+        _known(query, ())
+        found = next((item for item in self._store.profiles() if (item.kind, item.name) == (kind, name)), None)
+        if found is None:
+            raise _missing(f"{PROFILE_TITLES.get(kind, 'профиль').capitalize()} {name!r} нет в справочнике.")
+        own = _profile_bindings(found, bindings)
+        where = self.where([item for item in own if item.status != ARCHIVED])
+        return {**self._profile_view(found, bindings, where),
+                "bindings": [{"id": item.binding_id, "status": item.status,
+                              "instrument": {"type": item.instrument_type, "key": item.instrument_key},
+                              "strategy": item.strategy, "timeframe": item.timeframe,
+                              "trades_in": [contour for contour, info in where.get(item.binding_id, {}).items()
+                                            if info["member"] == ACTIVE],
+                              "_links": views.links(self=binding_href(item.binding_id))} for item in own],
+                "changes": self._store.changes(entity=kind, entity_id=name, limit=CARD_CHANGES)}
+
+    def _profile_view(self, item: StoredProfile, bindings, where: Mapping[str, dict]) -> dict:
+        own = _profile_bindings(item, bindings)
+        users = [row for row in own if row.status != ARCHIVED]
+        trading = profile_trading(users, where)
+        actions, disabled = profile_rules(item, users, trading, confirm=self.confirm) \
+            if self.commands is not None else ([], [])
+        href = profile_href(item.kind, item.name)
+        return {"kind": item.kind, "name": item.name, "type": item.profile_type,
+                "parameters": {key: value for key, value in item.parameters.items() if key != "type"},
+                "status": item.status, "revision": item.revision, "catalog_revision": item.catalog_revision,
+                "created_at": item.created_at, "updated_at": item.updated_at, "counts": _counts(own),
+                "trades_in": sorted(trading),
+                "_links": views.links(self=href, bindings=_href(views.CATALOG_BINDINGS, **{
+                    "management" if item.kind == MANAGEMENT else "filter": item.name}),
+                    changes=_href(views.CATALOG_CHANGES, profile=profile_ref(item.kind, item.name))),
+                "_actions": actions, "_disabled": disabled}
 
     # --- части ответа ----------------------------------------------------------
     def _instrument_view(self, item: StoredInstrument, bindings) -> dict:
@@ -354,6 +471,8 @@ class CatalogView:
                 "open_trades": sum((info["open"] or 0) + (info["pending"] or 0) for info in where.values()),
                 "_links": views.links(self=binding_href(item.binding_id),
                                       instrument=instrument_href(item.instrument_type, item.instrument_key),
+                                      management=profile_href(MANAGEMENT, item.management),
+                                      filter=profile_href(FILTER, item.filter_profile),
                                       changes=_href(views.CATALOG_CHANGES, binding=item.binding_id)),
                 "_actions": actions, "_disabled": disabled}
 
@@ -389,6 +508,18 @@ def path_parts(path: str) -> list[str]:
     """Части пути после ``/api/v1/catalog``: ``["bindings", "share-sber-flat", "archive"]``."""
     tail = path[len(views.CATALOG):].strip("/")
     return [unquote(part) for part in tail.split("/")] if tail else []
+
+
+def _profile_bindings(item: StoredProfile, bindings) -> list[StoredBinding]:
+    """Привязки любого статуса, которые ссылаются на профиль."""
+    if item.kind == MANAGEMENT:
+        return [row for row in bindings if row.management == item.name]
+    return [row for row in bindings if row.filter_profile == item.name]
+
+
+def _profile_counts(profiles) -> dict[str, dict[str, int]]:
+    return {kind: {status: sum(item.kind == kind and item.status == status for item in profiles)
+                   for status in PROFILE_STATUSES} for kind in PROFILE_KINDS}
 
 
 def _counts(bindings) -> dict[str, int]:

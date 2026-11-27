@@ -19,8 +19,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from src.catalog.model import FUTURE, SHARE, BindingCatalog, CatalogInstrument, binding_payload
-from src.catalog.validation import CatalogError, validate_catalog
+from src.catalog.model import (FILTER, FUTURE, MANAGEMENT, SHARE, BindingCatalog, CatalogInstrument, CatalogProfile,
+                               binding_payload)
+from src.catalog.validation import PROFILE_KINDS, CatalogError, validate_catalog
 from src.strategies.contracts import Assignment
 
 # Статусы инструмента и привязки; черновик — только у привязки (К3).
@@ -76,7 +77,7 @@ CREATE TABLE IF NOT EXISTS catalog_changes (
     catalog_revision INTEGER NOT NULL,
     changed_at TEXT NOT NULL,
     action TEXT NOT NULL CHECK(action IN ('import', 'create', 'update', 'status')),
-    entity TEXT NOT NULL CHECK(entity IN ('catalog', 'instrument', 'binding')),
+    entity TEXT NOT NULL CHECK(entity IN ('catalog', 'instrument', 'binding', 'management', 'filter')),
     entity_id TEXT NOT NULL,
     before_json TEXT,
     after_json TEXT,
@@ -84,7 +85,24 @@ CREATE TABLE IF NOT EXISTS catalog_changes (
     message TEXT
 );
 CREATE INDEX IF NOT EXISTS catalog_changes_entity ON catalog_changes(entity, entity_id, change_id);
+CREATE TABLE IF NOT EXISTS catalog_profiles (
+    profile_kind TEXT NOT NULL CHECK(profile_kind IN ('management', 'filter')),
+    name TEXT NOT NULL,
+    profile_type TEXT NOT NULL,
+    parameters_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('active', 'archived')),
+    position INTEGER NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision >= 1),
+    catalog_revision INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (profile_kind, name)
+);
 """
+# Журнал К1–К3 не знает сущностей профилей: CHECK в SQLite не меняется на месте (add-binding-catalog-profiles).
+_CHANGES_COLUMNS = ("change_id, catalog_revision, changed_at, action, entity, entity_id, before_json, after_json, "
+                    "source, message")
+PROFILE_STATUSES = ("active", "archived")
 
 
 class CatalogMissing(CatalogError):
@@ -113,7 +131,25 @@ class CatalogRefused(CatalogError):
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Таблицы справочника в открытой базе ядра; повторный вызов ничего не меняет."""
+    """Таблицы справочника в открытой базе ядра; повторный вызов ничего не меняет.
+
+    Журнал базы К1–К3 перестраивается одной транзакцией: новые сущности ``management``/``filter``, строки как есть.
+    """
+    found = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='catalog_changes'").fetchone()
+    if found is not None and "'management'" not in found[0]:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DROP INDEX IF EXISTS catalog_changes_entity")
+            conn.execute("ALTER TABLE catalog_changes RENAME TO catalog_changes_k3")
+            create = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS catalog_changes"):]
+            conn.execute(create[:create.index(");") + 2])
+            conn.execute(f"INSERT INTO catalog_changes({_CHANGES_COLUMNS}) SELECT {_CHANGES_COLUMNS} "
+                         "FROM catalog_changes_k3")
+            conn.execute("DROP TABLE catalog_changes_k3")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
     conn.executescript(SCHEMA)
 
 
@@ -222,13 +258,62 @@ class StoredBinding:
 
 
 @dataclass(frozen=True)
+class StoredProfile:
+    """Профиль справочника в базе (add-binding-catalog-profiles): вид, имя, тип, параметры, статус, ревизия."""
+
+    kind: str
+    name: str
+    profile_type: str
+    parameters: dict
+    status: str
+    position: int
+    revision: int
+    catalog_revision: int
+    created_at: str
+    updated_at: str
+
+    @property
+    def ref(self) -> str:
+        return profile_ref(self.kind, self.name)
+
+    def profile(self) -> CatalogProfile:
+        return CatalogProfile(self.kind, self.name, self.profile_type, dict(self.parameters), self.revision)
+
+    def journal(self) -> dict:
+        return {"kind": self.kind, "name": self.name, "type": self.profile_type, "parameters": dict(self.parameters),
+                "status": self.status, "revision": self.revision}
+
+
+def profile_ref(kind: str, name: str) -> str:
+    """Ключ профиля в API и сверке: ``management:levels_rr``, ``filter:triple_screen``."""
+    return f"{kind}:{name}"
+
+
+def parameter_changes(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
+    """«target_R [1.0, 2.0] → [1.0, 3.0]» по параметрам профиля; убранный ключ — «→ по умолчанию»."""
+    lines = []
+    for key in [*before, *(key for key in after if key not in before)]:
+        if key == "type" or before.get(key) == after.get(key):
+            continue
+        old = before.get(key, "по умолчанию") if key in before else "по умолчанию"
+        new = after[key] if key in after else "по умолчанию"
+        lines.append(f"{key} {old} → {new}")
+    return lines
+
+
+PROFILE_TITLES = {MANAGEMENT: "профиль управления", FILTER: "фильтр"}
+
+
+@dataclass(frozen=True)
 class ImportOutcome:
-    """Итог импорта: ``imported`` — справочник записан сейчас; иначе он уже был."""
+    """Итог импорта: ``imported`` — справочник записан сейчас; иначе он уже был. ``profiles`` — профили, записанные
+    сейчас (add-binding-catalog-profiles): на новой базе — вместе со справочником, на базе К1–К3 — отдельной ревизией."""
 
     imported: bool
     revision: int
     instruments: int
     bindings: int
+    profiles: int = 0
 
 
 def _state(row) -> CatalogState | None:
@@ -246,6 +331,25 @@ def _binding(row) -> StoredBinding:
                          row["timeframe"], row["management"], row["filter_profile"], int(row["priority"]),
                          row["clusters"], row["status"], int(row["position"]), int(row["revision"]),
                          int(row["catalog_revision"]), row["created_at"], row["updated_at"])
+
+
+def _profile(row) -> StoredProfile:
+    return StoredProfile(row["profile_kind"], row["name"], row["profile_type"], json.loads(row["parameters_json"]),
+                         row["status"], int(row["position"]), int(row["revision"]), int(row["catalog_revision"]),
+                         row["created_at"], row["updated_at"])
+
+
+_PROFILES = "SELECT * FROM catalog_profiles ORDER BY profile_kind DESC, position, name"
+
+
+def _profile_rows(conn) -> list[StoredProfile] | None:
+    """Профили базы; таблицы нет (база К3 только на чтение) — ``None``."""
+    try:
+        return [_profile(row) for row in conn.execute(_PROFILES).fetchall()]
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return None
+        raise
 
 
 def _change(row) -> dict:
@@ -277,7 +381,10 @@ def _snapshot(conn, drafts: frozenset[str] = frozenset()) -> BindingCatalog:
         CatalogInstrument(item.key, item.instrument_type, item.timeframe,
                           tuple(bindings.get((item.instrument_type, item.key), ())))
         for item in map(_instrument, conn.execute(_INSTRUMENTS).fetchall()) if item.status == ACTIVE)
-    return BindingCatalog(instruments, state.revision)
+    # Профилей в базе нет (таблицы нет или импорт ещё впереди) — снимок отвечает профилями конфигурации.
+    rows = _profile_rows(conn)
+    profiles = tuple(item.profile() for item in rows if item.status == ACTIVE) if rows else None
+    return BindingCatalog(instruments, state.revision, profiles)
 
 
 @contextmanager
@@ -288,6 +395,42 @@ def _reading(conn):
         yield conn
     finally:
         conn.execute("COMMIT")
+
+
+def _put_profile(conn, row: StoredProfile) -> None:
+    conn.execute("""INSERT INTO catalog_profiles(profile_kind,name,profile_type,parameters_json,status,position,revision,
+        catalog_revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(profile_kind,name) DO UPDATE SET parameters_json=excluded.parameters_json,
+        status=excluded.status, revision=excluded.revision, catalog_revision=excluded.catalog_revision,
+        updated_at=excluded.updated_at""",
+                 (row.kind, row.name, row.profile_type, json.dumps(row.parameters, ensure_ascii=False), row.status,
+                  row.position, row.revision, row.catalog_revision, row.created_at, row.updated_at))
+
+
+def profile_users(conn, kind: str, name: str) -> list[tuple[str, str]]:
+    """Неархивные привязки, которые ссылаются на профиль: ``(id, статус)`` в порядке справочника."""
+    column = "management" if kind == MANAGEMENT else "filter_profile"
+    rows = conn.execute(f"SELECT b.binding_id, b.status FROM catalog_bindings b JOIN catalog_instruments i "
+                        f"ON i.instrument_type = b.instrument_type AND i.instrument_key = b.instrument_key "
+                        f"WHERE b.{column} = ? AND b.status != ? ORDER BY i.position, b.position, b.binding_id",
+                        (name, ARCHIVED)).fetchall()
+    return [(row[0], row[1]) for row in rows]
+
+
+def profile_bindings(conn, kind: str, name: str) -> list["StoredBinding"]:
+    """Неархивные привязки на профиле строками справочника — тем же соединением (транзакция записи)."""
+    found = []
+    for binding_id, _ in profile_users(conn, kind, name):
+        row = conn.execute("SELECT * FROM catalog_bindings WHERE binding_id=?", (binding_id,)).fetchone()
+        if row is not None:
+            found.append(_binding(row))
+    return found
+
+
+def profile_archive_refusal(kind: str, name: str, users: Sequence[str]) -> str:
+    shown = ", ".join(users[:5]) + (" …" if len(users) > 5 else "")
+    return (f"На {PROFILE_TITLES[kind]} {name} ссылаются привязки ({len(users)}): {shown}. Сначала переключите их "
+            "на другой профиль или архивируйте.")
 
 
 class CatalogStore:
@@ -321,9 +464,19 @@ class CatalogStore:
             try:
                 state = _state(conn.execute("SELECT * FROM catalog_state WHERE id=1").fetchone())
                 if state is not None:
-                    conn.rollback()
                     counts = self._counts(conn)
-                    return ImportOutcome(False, state.revision, counts[0], counts[1])
+                    if counts[2] or not catalog.profile_list():
+                        conn.rollback()
+                        return ImportOutcome(False, state.revision, counts[0], counts[1])
+                    # База К1–К3: профилей нет — импорт профилей отдельной ревизией (add-binding-catalog-profiles).
+                    revision, now = state.revision + 1, _now()
+                    profiles = self._import_profiles(conn, catalog, revision, now)
+                    conn.execute("UPDATE catalog_state SET revision=?, updated_at=? WHERE id=1", (revision, now))
+                    self._log(conn, revision, IMPORT, CATALOG_ENTITY, CATALOG_ENTITY, None,
+                              {"source": source, "profiles": profiles}, SOURCE_CONFIG, now,
+                              f"Импорт профилей из конфигурации {source}")
+                    conn.commit()
+                    return ImportOutcome(False, revision, counts[0], counts[1], profiles)
                 revision, now, bindings = 1, _now(), 0
                 for position, item in enumerate(catalog.instruments):
                     stored = StoredInstrument(item.instrument_type, item.key, item.timeframe, ACTIVE, position,
@@ -343,16 +496,28 @@ class CatalogStore:
                         self._log(conn, revision, CREATE, "binding", row.binding_id, None, row.payload(),
                                   SOURCE_CONFIG, now)
                         bindings += 1
+                profiles = self._import_profiles(conn, catalog, revision, now)
                 conn.execute("""INSERT INTO catalog_state(id,revision,imported_at,import_source,updated_at)
                     VALUES(1,?,?,?,?)""", (revision, now, source, now))
                 self._log(conn, revision, IMPORT, CATALOG_ENTITY, CATALOG_ENTITY, None,
-                          {"source": source, "instruments": len(catalog.instruments), "bindings": bindings},
-                          SOURCE_CONFIG, now, f"Импорт из конфигурации {source}")
+                          {"source": source, "instruments": len(catalog.instruments), "bindings": bindings,
+                           "profiles": profiles}, SOURCE_CONFIG, now, f"Импорт из конфигурации {source}")
                 conn.commit()
             except BaseException:
                 conn.rollback()
                 raise
-        return ImportOutcome(True, revision, len(catalog.instruments), bindings)
+        return ImportOutcome(True, revision, len(catalog.instruments), bindings, profiles)
+
+    def _import_profiles(self, conn, catalog: BindingCatalog, revision: int, now: str) -> int:
+        """Профили снимка конфигурации — ``active``, ревизия профиля ``1``, журнал ``create`` с источником ``config``."""
+        positions: dict[str, int] = {}
+        for item in catalog.profile_list():
+            position = positions[item.kind] = positions.get(item.kind, -1) + 1
+            row = StoredProfile(item.kind, item.name, item.profile_type, dict(item.parameters), ACTIVE, position, 1,
+                                revision, now, now)
+            _put_profile(conn, row)
+            self._log(conn, revision, CREATE, item.kind, item.name, None, row.journal(), SOURCE_CONFIG, now)
+        return sum(positions.get(kind, -1) + 1 for kind in PROFILE_KINDS)
 
     @staticmethod
     def _put_binding(conn, row: StoredBinding) -> None:
@@ -372,10 +537,11 @@ class CatalogStore:
                       None if after is None else json.dumps(after, ensure_ascii=False), source, message))
 
     @staticmethod
-    def _counts(conn) -> tuple[int, int]:
+    def _counts(conn) -> tuple[int, int, int]:
         instruments = conn.execute("SELECT COUNT(*) FROM catalog_instruments").fetchone()[0]
         bindings = conn.execute("SELECT COUNT(*) FROM catalog_bindings").fetchone()[0]
-        return int(instruments), int(bindings)
+        profiles = conn.execute("SELECT COUNT(*) FROM catalog_profiles").fetchone()[0]
+        return int(instruments), int(bindings), int(profiles)
 
     # --- правка через API (add-binding-catalog-edit, design.md решения 1–5) ----------------
     @contextmanager
@@ -485,6 +651,7 @@ class CatalogStore:
                                 priority, clusters, status, (last if last is not None else -1) + 1, 1, tx.revision,
                                 tx.now, tx.now)
             validate(row.assignment())
+            tx.check_profiles(row)
             tx.put_binding(row)
             tx.log(CREATE, "binding", binding_id, None, row.journal(), message or "Привязка создана")
         return CatalogWrite(row, tx.revision, True)
@@ -505,6 +672,7 @@ class CatalogStore:
                 updated = replace(updated, revision=row.revision + 1, catalog_revision=tx.revision,
                                   updated_at=tx.now)
                 validate(updated.assignment())
+                tx.check_profiles(updated)
                 if guard is not None:
                     guard(tx.conn, row, "edit")
                 tx.put_binding(updated)
@@ -532,6 +700,7 @@ class CatalogStore:
                         raise CatalogRefused(CATALOG_CONFLICT, f"Инструмент {instrument.ref} в архиве.")
                     if validate is not None:
                         validate(row.assignment())
+                    tx.check_profiles(row)
                 elif guard is not None:
                     guard(tx.conn, row, "archive" if status == ARCHIVED else "deactivate")
                 return_row = replace(row, status=status, revision=row.revision + 1, catalog_revision=tx.revision,
@@ -540,6 +709,75 @@ class CatalogStore:
                 tx.log(STATUS, "binding", binding_id, row.journal(), return_row.journal(),
                        STATUS_MESSAGES[status])
         return CatalogWrite(return_row, tx.revision, tx.logged)
+
+    # --- профили (add-binding-catalog-profiles, design.md решения 6–8) -----------------------
+    def create_profile(self, kind: str, name: str, profile_type: str, parameters: Mapping[str, Any], *,
+                       validate: ProfileValidate, expected: int | None = None, message: str | None = None
+                       ) -> CatalogWrite:
+        """Новый профиль ``active`` последним в своём виде; имя занято (и в архиве) — ``CATALOG_EXISTS``."""
+        with self._write(expected) as tx:
+            if tx.conn.execute("SELECT 1 FROM catalog_profiles WHERE profile_kind=? AND name=?",
+                               (kind, name)).fetchone() is not None:
+                raise CatalogRefused(CATALOG_EXISTS, f"Имя {name!r} занято: {PROFILE_TITLES[kind]} с ним уже есть "
+                                                     "в справочнике (имя не переиспользуется, даже в архиве).")
+            last = tx.conn.execute("SELECT MAX(position) FROM catalog_profiles WHERE profile_kind=?",
+                                   (kind,)).fetchone()[0]
+            row = StoredProfile(kind, name, profile_type, dict(parameters), ACTIVE,
+                                (last if last is not None else -1) + 1, 1, tx.revision, tx.now, tx.now)
+            row = replace(row, parameters=validate(row, []))
+            _put_profile(tx.conn, row)
+            tx.log(CREATE, kind, name, None, row.journal(), message or f"Создан {PROFILE_TITLES[kind]} {name}")
+        return CatalogWrite(row, tx.revision, True)
+
+    def update_profile(self, kind: str, name: str, parameters: Mapping[str, Any], *, validate: ProfileValidate,
+                       guard: Guard | None = None, expected: int | None = None) -> CatalogWrite:
+        """Новые параметры профиля ``active`` — ревизией профиля; тип неизменен. ``validate(профиль, привязки)``
+        проверяет профиль и каждую неархивную привязку, которая на него ссылается."""
+        with self._write(expected) as tx:
+            row = tx.profile(kind, name)
+            if row.status == ARCHIVED:
+                raise CatalogRefused(CATALOG_CONFLICT, f"{PROFILE_TITLES[kind].capitalize()} {name} в архиве: правка "
+                                                       "невозможна — верните его или скопируйте как новый.")
+            updated = replace(row, parameters=dict(parameters))
+            users = tx.users(kind, name)
+            updated = replace(updated, parameters=validate(updated, users))
+            if updated.parameters != row.parameters:
+                updated = replace(updated, revision=row.revision + 1, catalog_revision=tx.revision,
+                                  updated_at=tx.now)
+                if guard is not None:
+                    guard(tx.conn, row, "edit")
+                _put_profile(tx.conn, updated)
+                tx.log(UPDATE, kind, name, row.journal(), updated.journal(),
+                       f"Ревизия {row.revision} → {updated.revision}: "
+                       + "; ".join(parameter_changes(row.parameters, updated.parameters)))
+                row = updated
+        return CatalogWrite(row, tx.revision, tx.logged)
+
+    def set_profile_status(self, kind: str, name: str, status: str, *, expected: int | None = None
+                           ) -> CatalogWrite:
+        """Архив — без неархивных привязок на профиле (проверка в транзакции); возврат — из архива в ``active``."""
+        if status not in PROFILE_STATUSES:
+            raise CatalogRefused(CATALOG_INVALID, f"Статус профиля {status!r}: active или archived.")
+        with self._write(expected) as tx:
+            row = tx.profile(kind, name)
+            if status == ARCHIVED and row.status != ARCHIVED:
+                users = [row.binding_id for row in tx.users(kind, name)]
+                if users:
+                    raise CatalogRefused(CATALOG_CONFLICT, profile_archive_refusal(kind, name, users))
+            if row.status != status:
+                updated = replace(row, status=status, revision=row.revision + 1, catalog_revision=tx.revision,
+                                  updated_at=tx.now)
+                _put_profile(tx.conn, updated)
+                title = PROFILE_TITLES[kind].capitalize()
+                tx.log(STATUS, kind, name, row.journal(), updated.journal(),
+                       f"{title} в архиве" if status == ARCHIVED else f"{title} возвращён из архива")
+                row = updated
+        return CatalogWrite(row, tx.revision, tx.logged)
+
+    def profiles(self) -> list[StoredProfile]:
+        """Все профили любого статуса в порядке справочника (управление, затем фильтры)."""
+        with self._connect() as conn:
+            return _profile_rows(conn) or []
 
     def drafts(self, ids: Sequence[str]) -> tuple[list[StoredBinding], list[tuple[str, str]]]:
         """Черновики для прогона истории: найденные ``draft`` и отказы ``(id, причина)``."""
@@ -608,7 +846,9 @@ class CatalogWrite:
 SETTINGS = ("management", "filter_profile", "priority", "clusters")
 # Проверка привязки и проверка состава контуров внутри транзакции записи (design.md решения 2–3).
 Validate = Callable[[Assignment], None]
-Guard = Callable[[Any, "StoredBinding", str], None]
+Guard = Callable[[Any, Any, str], None]
+# Проверка профиля (add-binding-catalog-profiles): профиль и неархивные привязки на нём → нормализованные параметры.
+ProfileValidate = Callable[["StoredProfile", list], dict]
 
 
 def _auto_id(conn, instrument_type: str, key: str, strategy: str, timeframe: str) -> str:
@@ -648,6 +888,32 @@ class CatalogWriter:
         if row is None:
             raise CatalogRefused(NOT_FOUND, f"Привязки {binding_id!r} нет в справочнике.")
         return _binding(row)
+
+    def profile(self, kind: str, name: str) -> StoredProfile:
+        row = self.conn.execute("SELECT * FROM catalog_profiles WHERE profile_kind=? AND name=?",
+                                (kind, name)).fetchone()
+        if row is None:
+            raise CatalogRefused(NOT_FOUND, f"{PROFILE_TITLES.get(kind, kind).capitalize()} {name!r} нет в "
+                                            "справочнике.")
+        return _profile(row)
+
+    def users(self, kind: str, name: str) -> list[StoredBinding]:
+        """Неархивные привязки на профиле — строками справочника (для проверки правки)."""
+        return profile_bindings(self.conn, kind, name)
+
+    def check_profiles(self, row: "StoredBinding") -> None:
+        """Профили привязки есть в справочнике и ``active`` — в той же транзакции; профилей в базе нет — без
+        проверки (база до импорта профилей)."""
+        if self.conn.execute("SELECT 1 FROM catalog_profiles LIMIT 1").fetchone() is None:
+            return
+        for kind, name in ((MANAGEMENT, row.management), (FILTER, row.filter_profile)):
+            found = self.conn.execute("SELECT status FROM catalog_profiles WHERE profile_kind=? AND name=?",
+                                      (kind, name)).fetchone()
+            title = PROFILE_TITLES[kind].capitalize()
+            if found is None:
+                raise CatalogRefused(CATALOG_INVALID, f"{title} {name!r} нет в справочнике.")
+            if found["status"] != ACTIVE:
+                raise CatalogRefused(CATALOG_INVALID, f"{title} {name} в архиве: выберите активный или верните его.")
 
     def put_instrument(self, item: StoredInstrument) -> None:
         self.conn.execute("""INSERT INTO catalog_instruments(instrument_type,instrument_key,timeframe,status,position,
@@ -726,22 +992,25 @@ def read_revision(path: Path | str) -> int | None:
 
 
 def read_changes(path: Path | str, after: int, upto: int) -> list[dict]:
-    """Записи журнала о привязках с ревизиями справочника ``(after, upto]`` — старые первыми, только чтение."""
+    """Записи журнала о привязках и профилях с ревизиями справочника ``(after, upto]`` — старые первыми, только
+    чтение."""
     with _readonly(Path(path)) as conn:
-        rows = conn.execute("""SELECT * FROM catalog_changes WHERE entity='binding' AND catalog_revision > ?
-            AND catalog_revision <= ? ORDER BY change_id""", (after, upto)).fetchall()
+        rows = conn.execute("""SELECT * FROM catalog_changes WHERE entity IN ('binding', 'management', 'filter')
+            AND catalog_revision > ? AND catalog_revision <= ? ORDER BY change_id""", (after, upto)).fetchall()
     return [_change(row) for row in rows]
 
 
 class StoredCatalogSource:
-    """``CatalogSource`` из ``core.sqlite3`` (design.md решение 4): снимок с проверкой против конфигурации.
+    """``CatalogSource`` из ``core.sqlite3`` (design.md решение 4): снимок с проверкой по его же профилям.
 
     ``readonly`` — процесс контура или прогона: база только на чтение. Ошибка проверки — ``CatalogError``
-    с текстом про ``core.sqlite3`` и привязку.
+    с текстом про ``core.sqlite3`` и привязку. ``profiles``/``triple_screen_multiplier`` — подменить профили
+    снимка в проверке (тесты).
     """
 
-    def __init__(self, path: Path | str, *, profiles: Mapping[str, Mapping[str, Any]] | None,
-                 timeframes: Sequence[str], triple_screen_multiplier: int, readonly: bool = False) -> None:
+    def __init__(self, path: Path | str, *, timeframes: Sequence[str],
+                 profiles: Mapping[str, Mapping[str, Any]] | None = None,
+                 triple_screen_multiplier: int | None = None, readonly: bool = False) -> None:
         self.path = Path(path)
         self._profiles = profiles
         self._timeframes = tuple(timeframes)
@@ -779,4 +1048,13 @@ def compare_catalogs(config: BindingCatalog, stored: BindingCatalog) -> list[dic
             CHANGED if ours_b[binding_id] != theirs_b[binding_id] else None
         if change is not None:
             differences.append({"binding": binding_id, "change": change})
+    # Профили (add-binding-catalog-profiles): по типу и параметрам, без ревизии; снимок без профилей не сравнивается.
+    if stored.profiles is not None:
+        ours_p = {item.ref: (item.profile_type, dict(item.parameters)) for item in config.profile_list()}
+        theirs_p = {item.ref: (item.profile_type, dict(item.parameters)) for item in stored.profiles}
+        for ref in [*ours_p, *(item for item in theirs_p if item not in ours_p)]:
+            change = ADDED if ref not in theirs_p else REMOVED if ref not in ours_p else \
+                CHANGED if ours_p[ref] != theirs_p[ref] else None
+            if change is not None:
+                differences.append({"profile": ref, "change": change})
     return differences

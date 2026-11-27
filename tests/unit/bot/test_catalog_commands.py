@@ -25,7 +25,7 @@ from tests.unit.bot.test_launch_control import CONTROL_KEY, _call, _problem
 from tests.unit.bot.test_sandbox_api import FakeSupervisor
 from tests.unit.clusters.test_report import _check
 
-PROFILES = {"levels_rr": {"type": "levels_rr"}, "atr_trail": {"type": "atr_trail"},
+PROFILES = {"levels_rr": {"type": "levels_rr"}, "atr_trend": {"type": "atr_trend"},
             "pattern_targets": {"type": "pattern_targets"}}
 STRATEGIES = frozenset({"macd_rsi_stoch", "flat_triangle", "levels", "harmonic_abcd"})
 FILTERS = frozenset({"raw", "basic_levels", "triple_screen"})
@@ -129,12 +129,12 @@ def test_create_rejections(env):
 
 
 def test_update_settings_new_revision_and_base_is_immutable(env):
-    status, payload, headers = _run(env, "PATCH", SBER_FLAT, {"filter": "raw", "management": "atr_trail"}, 1)
+    status, payload, headers = _run(env, "PATCH", SBER_FLAT, {"filter": "raw", "management": "atr_trend"}, 1)
     assert status == 200 and headers["ETag"] == '"2"'
-    assert (payload["filter"], payload["management"], payload["revision"]) == ("raw", "atr_trail", 2)
+    assert (payload["filter"], payload["management"], payload["revision"]) == ("raw", "atr_trend", 2)
     change = payload["changes"][0]
     assert change["action"] == "update" and change["before"]["revision"] == 1 and change["after"]["revision"] == 2
-    assert read_snapshot(env.path).binding("share-sber-flat").management == "atr_trail"
+    assert read_snapshot(env.path).binding("share-sber-flat").management == "atr_trend"
     # Ничего не меняющая правка — без новой ревизии.
     status, payload, headers = _run(env, "PATCH", SBER_FLAT, {"filter": "raw"})
     assert headers["ETag"] == '"2"' and payload["revision"] == 2
@@ -256,7 +256,8 @@ def test_instruments(env):
 
 def test_summary_actions_and_edited(env):
     summary, _ = env.view.get(views.CATALOG, {})
-    assert summary["edited"] is False and _names(summary["_actions"]) == ["add-instrument", "add-binding"]
+    assert summary["edited"] is False and _names(summary["_actions"]) == ["add-instrument", "add-binding",
+                                                                         "add-profile"]
     _run(env, "PATCH", SBER_FLAT, {"priority": 2})
     summary, revision = env.view.get(views.CATALOG, {})
     assert summary["edited"] is True and revision == 2

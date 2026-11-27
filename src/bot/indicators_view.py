@@ -85,6 +85,9 @@ class IndicatorsView:
             catalog = self._provider()
             share, future, revision = catalog.share, catalog.future, catalog.revision
         if self._seen is None or (revision is not None and self._seen[0] != revision):
+            if self._provider is not None:
+                # Профили и фильтры текущей ревизии (add-binding-catalog-profiles): глубины — по ним.
+                self._profiles, self._triple_screen = catalog.management_profiles(), catalog.triple_screens()
             assignments = {item.id.lower(): item for strategies in (share, future)
                            for items in strategies.values() for item in items}
             self._seen = (revision, assignments, binding_catalog(share, future))

@@ -32,12 +32,14 @@ PROFILE_CLASSES: dict[str, type] = {
 
 
 def build_profile_snapshot(
-    name: str, parameters: Mapping[str, object] | None
+    name: str, parameters: Mapping[str, object] | None, version: int | str = 1
 ) -> ProfileSnapshot:
-    """Build the frozen profile snapshot registered in the durable plan."""
-    if name not in PROFILE_CLASSES:
+    """Снимок профиля в план сделки: имя профиля справочника, его ревизия и параметры (тип — ``type`` параметров,
+    иначе имя; add-binding-catalog-profiles)."""
+    kind = str((parameters or {}).get("type") or name)
+    if kind not in PROFILE_CLASSES:
         raise ValueError(f"unknown profile {name!r}")
-    return ProfileSnapshot(name, "1", dict(parameters or {}))
+    return ProfileSnapshot(name, str(version), dict(parameters or {}))
 
 
 def build_management_market(

@@ -119,7 +119,12 @@ class BrokerControl:
         from src.catalog.live import replace_assignments
 
         self._index = update.catalog.index()
-        swapped = replace_assignments((self._share, self._future), update.catalog, everything=False)
+        # Профили и фильтры ревизии — до привязок (add-binding-catalog-profiles): требования считаются по ним.
+        reprofile = getattr(self._roster, "reprofile", None)
+        if reprofile is not None:
+            reprofile(update.catalog)
+        swapped = replace_assignments((self._share, self._future), update.catalog, everything=False,
+                                      touched=update.profiled)
         if swapped and self._roster is not None:
             # Требования изменённых привязок — заново; ТФ основы не меняется, обзор не нужен.
             forget = getattr(self._roster, "forget", None)

@@ -29,7 +29,8 @@ from src.catalog.store import ensure_schema as ensure_catalog_schema
 CORE_DATABASE_FILE = "core.sqlite3"
 # 2 — справочник инструментов и привязок (add-binding-catalog-store): таблицы catalog_* и history_runs.catalog_json.
 # 3 — исключения состава эмуляции (add-binding-catalog-emulation): таблица contour_exclusions.
-SCHEMA_VERSION = 3
+# 4 — профили управления и фильтры (add-binding-catalog-profiles): catalog_profiles, сущности журнала профилей.
+SCHEMA_VERSION = 4
 NO_ENTRIES = "no_entries"
 CLOSE_ALL = "close_all"
 STOP_MODES = (NO_ENTRIES, CLOSE_ALL)

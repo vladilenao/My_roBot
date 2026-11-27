@@ -19,7 +19,6 @@ from src.config import (
     HEARTBEAT_EVERY_TICKS,
     TICK_POLL_SECS,
     TICK_TIMEOUT_SECS,
-    TRIPLE_SCREEN_PARAMS,
     CLEARING_TIMES,
     INITIAL_DEPOSIT,
     DATABASE_FILE,
@@ -29,7 +28,6 @@ from src.config import (
     AUDIT_FILE,
     AUDIT_MAX_BYTES,
     AUDIT_BACKUP_COUNT,
-    TRADE_MANAGEMENT_PROFILES,
     CONTRACT_EXPIRY_BLOCK_DAYS,
     CONTRACT_EXPIRY_CLOSE_BEFORE_END_MIN,
     TRADING_DIRECTIONS,
@@ -55,7 +53,7 @@ from src.history.report import (
 )
 from src.scheduler.clock import HistoricalClock, as_aware
 from src.data.htf_provider import HtfFrameProvider
-from src.decision.filters import PROFILES
+from src.decision.filters import install as install_filters
 from src.decision.filters.triple_screen import TripleScreenFilter
 from src.events.bus import EventBus
 from src.events.event import Event
@@ -123,7 +121,7 @@ def _journal_pair_uid(data_cache, identity):
 
 def _family_warmup(family, catalog: BindingCatalog):
     return warmup_requirements(family, catalog.future, _strategy_map(),
-                              TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS, tuple(TIMEFRAMES))
+                              catalog.management_profiles(), catalog.triple_screens(), tuple(TIMEFRAMES))
 
 
 def family_warmup(catalog: BindingCatalog):
@@ -273,6 +271,7 @@ def _run_bot(instruments, bus, runtime, data_cache, timeline, session=None, live
         action_executor=runtime.action_executor,
         run=session,
         poll=poll,
+        catalog=catalog,
     )
     if control is not None:
         control.start(runtime.trade_manager, _Roster(bot, runtime, data_cache, forget))
@@ -328,6 +327,18 @@ class _Roster:
         """Требования привязок новой ревизии считаются заново (add-binding-catalog-edit)."""
         self._bot.forget_bindings(ids)
 
+    def reprofile(self, catalog) -> None:
+        """Профили и фильтры новой ревизии справочника (add-binding-catalog-profiles, design.md решение 9):
+        менеджер сделок — для новых входов и доборов, бот — для требований прогрева, реестр фильтров — заново.
+        Открытые сделки ведёт снимок профиля в плане."""
+        from src.decision.filters import install
+
+        self._bot.set_profiles(catalog)
+        manager = getattr(self._runtime, "trade_manager", None)
+        if manager is not None and hasattr(manager, "set_profiles"):
+            manager.set_profiles(catalog.management_profiles(), catalog.profile_versions())
+        install(catalog.filter_profiles())
+
     def assignment_ids(self) -> set[str]:
         """``id`` привязок в словарях бота (add-binding-catalog-emulation)."""
         bot = self._bot
@@ -352,7 +363,7 @@ class _Roster:
             target.pop(key, None)
         self.forget({binding_id})
 
-    def rebind(self, catalog, *, everything: bool, keep=()) -> list[tuple[object, bool]]:
+    def rebind(self, catalog, *, everything: bool, keep=(), touched=()) -> list[tuple[object, bool]]:
         """Новая ревизия справочника в словарях бота (add-binding-catalog-edit, design.md решение 8).
 
         Кэши требований изменённых привязок сбрасываются. Возвращает инструменты состава, чьи привязки
@@ -364,13 +375,14 @@ class _Roster:
         before = {instrument_key(item): {a.timeframe for a in bot._strategies_for(item)} for item in bot._instruments}
         assigned = {instrument_key(item): list(bot._strategies_for(item)) for item in bot._instruments}
         changed = replace_assignments((bot._share_strategies, bot._future_strategies), catalog,
-                                      everything=everything, keep=keep)
+                                      everything=everything, keep=keep, touched=touched)
         self.forget(changed)
         affected = []
         for item in bot._instruments:
             key = instrument_key(item)
             now = list(bot._strategies_for(item))
-            if now != assigned[key]:
+            # Привязка с изменённым профилем (``touched``) — тоже изменение: требования и прогрев заново.
+            if now != assigned[key] or any(binding.id in changed for binding in now):
                 affected.append((item, bool({a.timeframe for a in now} - before[key])))
         return affected
 
@@ -612,7 +624,8 @@ def _build_runtime(
         capital_provider=None if broker_trading is None else broker_trading.capital,
         budget_observer=lambda details: bus.publish(Event.broker_event(EventType.RISK_LIMIT_HIT, risk_scope="portfolio", **details)),
         execution_observer=publish_execution,
-        profiles_config=TRADE_MANAGEMENT_PROFILES,
+        profiles_config=catalog.management_profiles(),
+        profile_versions=catalog.profile_versions(),
         risk_limits=risk_limits,
         max_qty=RISK_LIMITS.get("max_qty"),
         commission=RISK_LIMITS.get("commission", costs.get("commission")),
@@ -1121,8 +1134,10 @@ class TradingContour:
             self.bus = EventBus()
             self.bus.subscribe_all(self.channels)
         htf_provider = HtfFrameProvider(cache=services.data_cache, timeline=services.timeline)
-        PROFILES["triple_screen"] = TripleScreenFilter(provider=htf_provider, params=TRIPLE_SCREEN_PARAMS,
-                                                       depth=ANALYSIS_DEPTH)
+        # Фильтры справочника (add-binding-catalog-profiles): имя → экземпляр типа с параметрами профиля.
+        install_filters(settings.catalog.filter_profiles(),
+                        triple_screen=lambda params: TripleScreenFilter(provider=htf_provider, params=params,
+                                                                         depth=ANALYSIS_DEPTH))
         cluster_gate = services.cluster_gate(settings.state_dir)
         self.runtime = _build_runtime(
             settings.instruments, services.data_cache, self.bus, settings.state_dir, clock=settings.clock,

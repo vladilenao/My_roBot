@@ -260,7 +260,7 @@ class DrainRoster:
         self.dropped.append(binding_id)
         self.ids.discard(binding_id)
 
-    def rebind(self, catalog, *, everything, keep=()):
+    def rebind(self, catalog, *, everything, keep=(), touched=()):
         self.rebinds.append(sorted(item[2].id for item in keep))
         return []
 

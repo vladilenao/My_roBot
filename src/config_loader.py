@@ -17,14 +17,14 @@ import re
 import sys
 import tomllib
 from datetime import datetime, timezone
-from decimal import Decimal
 from math import isfinite
 from pathlib import Path
 from contextlib import contextmanager
 from typing import Any, Iterator, Mapping, Sequence
 
 from src.data.ingestion_settings import SettingError, setting_names, validate_combination, validate_setting
-from src.catalog.validation import CatalogError, validate_ids_and_management, validate_tables
+from src.catalog.validation import (MANAGEMENT_KEYS, STOP_GEOMETRY_KEYS, CatalogError, check_management_profile,
+                                    validate_ids_and_management, validate_tables)
 from src.catalog.validation import validate_triple_screen_hierarchy as _validate_triple_screen_hierarchy
 from src.clusters.settings import ClusterSettings
 from src.trade_management.intraday_settings import IntradaySettings
@@ -199,15 +199,9 @@ _NOTIFIER_EVENT_KEYS = {"console": "notifier_console_events", "telegram": "notif
 # Ключи пишутся в плоские имена notifier_telegram_<ключ>.
 _NOTIFIER_TELEGRAM_EXTRA_KEYS = {"request_timeout", "max_transport_attempts"}
 
-_STOP_GEOMETRY_KEYS = frozenset(
-    {"min_stop_atr", "min_stop_ticks", "stop_beyond_bar", "max_stop_atr"}
-)
-_PROFILE_KEYS = {
-    "levels_rr": {"type", "buffer_ticks", "target_R", "shares", "max_adds", "add_fraction", "min_be_r"} | _STOP_GEOMETRY_KEYS,
-    "atr_trend": {"type", "atr_period", "initial_k", "trail_k", "target_R", "shares", "max_adds", "add_fraction", "advance_R"} | _STOP_GEOMETRY_KEYS,
-    "ma_cloud": {"type", "ma_fast_period", "ma_slow_period", "buffer_ticks", "max_adds", "add_fraction"} | _STOP_GEOMETRY_KEYS,
-    "pattern_targets": {"type", "buffer_ticks", "fractions_to_D", "shares", "max_adds", "add_fraction", "min_be_r"} | _STOP_GEOMETRY_KEYS,
-}
+# Ключи профилей управления — справочник (add-binding-catalog-profiles): одни правила с командами API.
+_STOP_GEOMETRY_KEYS = STOP_GEOMETRY_KEYS
+_PROFILE_KEYS = MANAGEMENT_KEYS
 _LEGACY_RISK_KEYS = frozenset({"trade_pct", "instrument_pct", "groups"})
 _RISK_DEFAULTS = {
     "portfolio_pct": 2.0,
@@ -275,89 +269,12 @@ def _finite_number(value: Any, key: str, path: Path, *, positive: bool = False, 
         raise ConfigError(f"{path}: {key} должен быть >= 0")
 
 
-def _validate_shares(value: Any, key: str, path: Path, count: int | None = None) -> None:
-    if not isinstance(value, list) or not value or (count is not None and len(value) != count):
-        raise ConfigError(f"{path}: {key} должен быть непустым списком корректной длины")
-    for share in value:
-        _finite_number(share, key, path, positive=True)
-        if share > 1:
-            raise ConfigError(f"{path}: {key} должен содержать доли в (0, 1]")
-    if sum((Decimal(str(item)) for item in value), Decimal(0)) > 1:
-        raise ConfigError(f"{path}: {key} не должен давать сумму больше 1")
-
-
 def _validate_profile_parameters(name: str, value: dict[str, Any], path: Path) -> None:
-    allowed = _PROFILE_KEYS.get(name)
-    if allowed is None:
+    """Профиль конфигурации: имя равно типу; правила — ``src.catalog.validation.check_management_profile``."""
+    if name not in MANAGEMENT_KEYS:
         raise ConfigError(f"{path}: неизвестный профиль управления {name!r}")
-    unknown = set(value) - allowed
-    if unknown:
-        raise ConfigError(f"{path}: [trade_management.profiles.{name}] незнакомые ключи {sorted(unknown)}")
-    if value.get("type") != name:
-        raise ConfigError(f"{path}: [trade_management.profiles.{name}] ключ 'type' должен быть {name!r}")
-    for key in ("buffer_ticks", "max_adds", "atr_period", "ma_fast_period", "ma_slow_period"):
-        if key in value and (isinstance(value[key], bool) or not isinstance(value[key], int) or value[key] < (1 if key.endswith("period") else 0)):
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] {key} должен быть корректным целым числом")
-    for key in ("initial_k", "trail_k", "tp1_R", "add_fraction", "advance_R", "tp1_share"):
-        if key in value:
-            _finite_number(value[key], f"[trade_management.profiles.{name}] {key}", path, positive=True)
-            if key.endswith("share") or key == "add_fraction":
-                if value[key] > 1:
-                    raise ConfigError(f"{path}: [trade_management.profiles.{name}] {key} должен быть в (0, 1]")
-    if name in {"levels_rr", "pattern_targets"}:
-        value.setdefault("min_be_r", 1.5)
-        _finite_number(value["min_be_r"], f"[trade_management.profiles.{name}] min_be_r", path, non_negative=True)
-    if name in {"levels_rr", "atr_trend"}:
-        targets = value.get("target_R")
-        if not isinstance(targets, list) or not targets:
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] target_R должен быть непустым списком")
-        for target in targets:
-            _finite_number(target, f"[trade_management.profiles.{name}] target_R", path, positive=True)
-        if any(right <= left for left, right in zip(targets, targets[1:])):
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] target_R должен возрастать")
-        _validate_shares(value.get("shares"), f"[trade_management.profiles.{name}] shares", path, len(targets))
-        if name == "atr_trend" and sum((Decimal(str(x)) for x in value["shares"]), Decimal(0)) >= 1:
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] shares должна оставлять остаток под трейлинг (сумма < 1)")
-    if name == "pattern_targets":
-        fractions = value.get("fractions_to_D")
-        if not isinstance(fractions, list) or len(fractions) != 2:
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] fractions_to_D должен содержать две доли")
-        for fraction in fractions:
-            _finite_number(fraction, f"[trade_management.profiles.{name}] fractions_to_D", path, positive=True)
-            if fraction > 1:
-                raise ConfigError(f"{path}: [trade_management.profiles.{name}] fractions_to_D должен быть в (0, 1]")
-        if fractions[0] >= fractions[1]:
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] fractions_to_D должен возрастать")
-        _validate_shares(value.get("shares"), f"[trade_management.profiles.{name}] shares", path, 2)
-    if name == "atr_trend" and "atr_period" not in value:
-        raise ConfigError(f"{path}: [trade_management.profiles.{name}] atr_period задаёт необходимый прогрев")
-    if name == "ma_cloud":
-        fast, slow = value.get("ma_fast_period"), value.get("ma_slow_period")
-        if fast is None or slow is None or fast >= slow:
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] требует ma_fast_period < ma_slow_period для прогрева")
-    _validate_stop_geometry(name, value, path)
-
-
-def _validate_stop_geometry(name: str, value: dict[str, Any], path: Path) -> None:
-    """Общие границы стоп-геометрии: неотрицательные числа, целые тики, согласованный потолок.
-
-    Потолок уже пола быть не может: иначе правило применяло бы две несовместимые
-    границы и итоговое расстояние зависело бы от порядка их применения.
-    """
-    where = f"[trade_management.profiles.{name}]"
-    for key in ("min_stop_atr", "stop_beyond_bar", "max_stop_atr"):
-        if key in value:
-            _finite_number(value[key], f"{where} {key}", path, non_negative=True)
-    if "min_stop_ticks" in value:
-        ticks = value["min_stop_ticks"]
-        if isinstance(ticks, bool) or not isinstance(ticks, int) or ticks < 0:
-            raise ConfigError(f"{path}: {where} min_stop_ticks должен быть целым числом >= 0")
-    min_stop_atr, max_stop_atr = value.get("min_stop_atr"), value.get("max_stop_atr")
-    if max_stop_atr is not None and min_stop_atr is not None and max_stop_atr < min_stop_atr:
-        raise ConfigError(
-            f"{path}: {where} max_stop_atr ({max_stop_atr}) не может быть меньше "
-            f"min_stop_atr ({min_stop_atr})"
-        )
+    with catalog_errors():
+        check_management_profile(name, name, value, path)
 
 
 def _validate_trade_management_profiles(value: dict, path: Path) -> dict[str, dict]:

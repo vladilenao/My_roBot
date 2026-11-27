@@ -82,14 +82,14 @@ def test_follower_new_revision_throttle_and_journal(store):
     now = [0.0]
     follower = _follower(store, lambda: now[0])
     assert follower.poll() is None
-    _edit(store, "future-ng-macd", management="atr_trail")
+    _edit(store, "future-ng-macd", management="atr_trend")
     now[0] = 3.0
     assert follower.poll() is None                     # не чаще раза в 5 с
     now[0] = 6.0
     update = follower.poll()
     assert update is not None and follower.revision == 2
     assert update.changed == {"future-ng-macd"} and not update.added and not update.removed
-    assert journal_lines(update, "future-ng-macd") == (1, 2, ["управление levels_rr → atr_trail"])
+    assert journal_lines(update, "future-ng-macd") == (1, 2, ["управление levels_rr → atr_trend"])
     now[0] = 12.0
     assert follower.poll() is None
 
@@ -106,7 +106,7 @@ def test_follower_skips_bad_snapshot_once(store, caplog):
     follower = CatalogFollower(store.path, catalog=read_snapshot(store.path), load=load, contour_id="account",
                                every_secs=0, clock=lambda: now[0])
     broken[0] = True
-    _edit(store, "future-ng-macd", management="gone")
+    _edit(store, "future-ng-macd", management="atr_trend")
     with caplog.at_level(logging.ERROR):
         assert follower.poll() is None
         assert follower.poll() is None
@@ -186,7 +186,7 @@ class RebindRoster:
     def keys(self):
         return {"NGZ6"}
 
-    def rebind(self, catalog, *, everything, keep=()):
+    def rebind(self, catalog, *, everything, keep=(), touched=()):
         self.calls.append(("rebind", catalog.revision, everything))
         return self.affected
 
@@ -253,10 +253,10 @@ def test_broker_control_swaps_member_bindings_and_notifies(store, tmp_path):
     control.apply()
     control.write()
     assert changed == [] and statuses[-1]["catalog_revision"] == 2
-    _edit(store, "future-ng-macd", management="atr_trail")
+    _edit(store, "future-ng-macd", management="atr_trend")
     control.apply()
     control.write()
-    assert future["NG"][0].management == "atr_trail" and changed == [(3, ["future-ng-macd"])]
+    assert future["NG"][0].management == "atr_trend" and changed == [(3, ["future-ng-macd"])]
     # Новая активная привязка доступна для состава без перезапуска.
     store.create_binding(instrument_type="future", key="NG", strategy="levels", timeframe="5m", management="levels_rr",
                          filter_profile="raw", priority=0, clusters="off", status="active", binding_id="future-ng-new",
@@ -271,9 +271,9 @@ def test_broker_control_swaps_member_bindings_and_notifies(store, tmp_path):
 def test_catalog_change_message():
     event = {"contour": "account", "kind": "catalog_changed", "account": "…1234", "binding": "future-si-levels",
              "revision_before": 3, "revision_after": 4, "catalog_revision": 9,
-             "changes": ["управление levels_rr → atr_trail", "фильтр raw → basic_levels"]}
+             "changes": ["управление levels_rr → atr_trend", "фильтр raw → basic_levels"]}
     assert catalog_change_text(event) == ("Справочник: привязка future-si-levels — ревизия 3 → 4: управление "
-                                          "levels_rr → atr_trail; фильтр raw → basic_levels")
+                                          "levels_rr → atr_trend; фильтр raw → basic_levels")
     text = render_broker_account(event)
     assert "Правка привязки" in text and "открытые сделки идут по своему плану" in text
 

@@ -204,7 +204,7 @@ def validate_global_ids(*sources: Mapping[str, Sequence[Assignment]]) -> None:
 
 def validate_triple_screen_hierarchy(
     bindings: Mapping[str, Sequence[Any]],
-    multiplier: int,
+    multiplier: int | Mapping[str, int],
     ladder: Sequence[str],
     path: Path | str,
 ) -> None:
@@ -212,14 +212,17 @@ def validate_triple_screen_hierarchy(
 
     Для каждой привязки ``filter = "triple_screen"`` вычисляется ``tf_hierarchy``;
     при выходе шага множителя за пределы лестницы ``TIMEFRAMES`` — ``CatalogError``
-    с указанием привязки.
+    с указанием привязки. ``multiplier`` — число (фильтр ``triple_screen`` конфигурации) или
+    имя фильтра типа ``triple_screen`` → множитель (фильтры справочника, add-binding-catalog-profiles).
     """
+    multipliers = multiplier if isinstance(multiplier, Mapping) else {"triple_screen": multiplier}
     for ticker, items in bindings.items():
         for item in items:
-            if getattr(item, "filter_profile", None) != "triple_screen":
+            step = multipliers.get(getattr(item, "filter_profile", None))
+            if step is None:
                 continue
             try:
-                tf_hierarchy(item.timeframe, multiplier, ladder)
+                tf_hierarchy(item.timeframe, step, ladder)
             except ValueError as exc:
                 raise CatalogError(
                     f"{path}: привязка {ticker!r} (стратегия {item.strategy}, "
@@ -229,7 +232,7 @@ def validate_triple_screen_hierarchy(
 
 
 def _check_binding_fields(binding, *, profiles: Mapping[str, Mapping[str, Any]] | None, timeframes: Sequence[str],
-                          path: Path | str) -> None:
+                          path: Path | str, filters: Mapping[str, Any] | None = None) -> None:
     """Правила привязки, общие для загрузки снимка и команд API: ТФ, кластеры, профиль управления."""
     if binding.timeframe not in timeframes:
         raise CatalogError(f"{path}: привязка {binding.id!r}: недопустимый таймфрейм {binding.timeframe!r}; "
@@ -246,16 +249,24 @@ def _check_binding_fields(binding, *, profiles: Mapping[str, Mapping[str, Any]] 
                 and binding.strategy not in PATTERN_STRATEGIES:
             raise CatalogError(f"{path}: привязка {binding.id!r}: pattern_targets несовместим со стратегией "
                                f"{binding.strategy!r}")
+    if filters is not None and binding.filter_profile not in filters:
+        raise CatalogError(f"{path}: привязка {binding.id!r}: неизвестный фильтр {binding.filter_profile!r}; "
+                           f"доступны: {', '.join(sorted(filters))}")
 
 
-def validate_catalog(catalog, *, profiles: Mapping[str, Mapping[str, Any]] | None, timeframes: Sequence[str],
-                     triple_screen_multiplier: int, path: Path | str) -> None:
+def validate_catalog(catalog, *, timeframes: Sequence[str], path: Path | str,
+                     profiles: Mapping[str, Mapping[str, Any]] | None = None,
+                     triple_screen_multiplier: int | Mapping[str, int] | None = None) -> None:
     """Проверка снимка справочника из базы (add-binding-catalog-store, design.md решение 4).
 
-    Те же правила, что у конфигурации: ``id`` уникален, ``management`` — из известных профилей,
-    ``pattern_targets`` — только с паттернами, ТФ — из словаря, режим кластеров, иерархия ``triple_screen``.
-    Профили управления пока живут в ``robot.toml`` (К4): привязка не должна пережить пропажу своего профиля.
+    Те же правила, что у конфигурации: ``id`` уникален, ``management`` — из профилей, ``pattern_targets`` —
+    только с паттернами, ТФ — из словаря, режим кластеров, иерархия ``triple_screen``. Профили и фильтры —
+    активные профили самого снимка (add-binding-catalog-profiles): привязка не переживает архив своего профиля.
+    ``profiles``/``triple_screen_multiplier`` — подменить профили снимка (тесты).
     """
+    profiles = catalog.management_profiles() if profiles is None else profiles
+    filters = catalog.filter_profiles() if triple_screen_multiplier is None else None
+    multiplier = catalog.multipliers() if triple_screen_multiplier is None else triple_screen_multiplier
     seen: set[str] = set()
     for item in catalog.instruments:
         if item.timeframe is not None:
@@ -264,9 +275,9 @@ def validate_catalog(catalog, *, profiles: Mapping[str, Mapping[str, Any]] | Non
             if binding.id in seen:
                 raise CatalogError(f"{path}: повторяющийся id привязки {binding.id!r}")
             seen.add(binding.id)
-            _check_binding_fields(binding, profiles=profiles, timeframes=timeframes, path=path)
+            _check_binding_fields(binding, profiles=profiles, timeframes=timeframes, path=path, filters=filters)
     validate_triple_screen_hierarchy({item.key: item.bindings for item in catalog.instruments},
-                                     triple_screen_multiplier, timeframes, path)
+                                     multiplier, timeframes, path)
 
 
 # --- правка справочника через API (add-binding-catalog-edit, design.md решение 3) -----
@@ -318,10 +329,11 @@ def filter_names() -> frozenset[str]:
 
 
 def validate_binding(binding, *, profiles: Mapping[str, Mapping[str, Any]] | None, timeframes: Sequence[str],
-                     triple_screen_multiplier: int, strategies: frozenset[str] | None = None,
-                     filters: frozenset[str] | None = None, path: Path | str = "справочник") -> None:
+                     triple_screen_multiplier: int | Mapping[str, int], strategies: frozenset[str] | None = None,
+                     filters=None, path: Path | str = "справочник") -> None:
     """Привязка целиком после команды API: те же правила, что у импорта и загрузки снимка, плюс известные
-    стратегия и фильтр (их бот проверил бы только на старте контура)."""
+    стратегия и фильтр (их бот проверил бы только на старте контура). ``filters`` — имена фильтров справочника;
+    ``None`` — реестр фильтров."""
     check_binding_id(binding.id)
     strategies = strategy_names() if strategies is None else strategies
     filters = filter_names() if filters is None else filters
@@ -335,3 +347,174 @@ def validate_binding(binding, *, profiles: Mapping[str, Mapping[str, Any]] | Non
         raise CatalogError(f"{path}: привязка {binding.id!r}: приоритет — целое число")
     _check_binding_fields(binding, profiles=profiles, timeframes=timeframes, path=path)
     validate_triple_screen_hierarchy({binding.id: [binding]}, triple_screen_multiplier, timeframes, path)
+
+
+# --- профили управления и фильтры (add-binding-catalog-profiles, design.md решения 1, 5) ----------
+# Перенесено из ``config_loader`` (бывшие ``_validate_profile_parameters``, ``_validate_shares``,
+# ``_validate_stop_geometry``): одни правила для конфигурации, импорта и команд API.
+MANAGEMENT, FILTER = "management", "filter"
+PROFILE_KINDS = (MANAGEMENT, FILTER)
+STOP_GEOMETRY_KEYS = frozenset({"min_stop_atr", "min_stop_ticks", "stop_beyond_bar", "max_stop_atr"})
+MANAGEMENT_KEYS = {
+    "levels_rr": {"type", "buffer_ticks", "target_R", "shares", "max_adds", "add_fraction", "min_be_r"}
+    | STOP_GEOMETRY_KEYS,
+    "atr_trend": {"type", "atr_period", "initial_k", "trail_k", "target_R", "shares", "max_adds", "add_fraction",
+                  "advance_R"} | STOP_GEOMETRY_KEYS,
+    "ma_cloud": {"type", "ma_fast_period", "ma_slow_period", "buffer_ticks", "max_adds", "add_fraction"}
+    | STOP_GEOMETRY_KEYS,
+    "pattern_targets": {"type", "buffer_ticks", "fractions_to_D", "shares", "max_adds", "add_fraction", "min_be_r"}
+    | STOP_GEOMETRY_KEYS,
+}
+MANAGEMENT_TYPES = tuple(MANAGEMENT_KEYS)
+FILTER_TYPES = ("raw", "basic_levels", "triple_screen")
+PROFILE_TYPES = {MANAGEMENT: MANAGEMENT_TYPES, FILTER: FILTER_TYPES}
+PROFILE_NAME = BINDING_ID
+
+
+def _finite(value: Any, key: str, path: Path | str, *, positive: bool = False, non_negative: bool = False) -> None:
+    from math import isfinite
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+        raise CatalogError(f"{path}: {key} должен быть конечным числом")
+    if positive and value <= 0:
+        raise CatalogError(f"{path}: {key} должен быть > 0")
+    if non_negative and value < 0:
+        raise CatalogError(f"{path}: {key} должен быть >= 0")
+
+
+def _shares(value: Any, key: str, path: Path | str, count: int | None = None) -> None:
+    from decimal import Decimal
+
+    if not isinstance(value, list) or not value or (count is not None and len(value) != count):
+        raise CatalogError(f"{path}: {key} должен быть непустым списком корректной длины")
+    for share in value:
+        _finite(share, key, path, positive=True)
+        if share > 1:
+            raise CatalogError(f"{path}: {key} должен содержать доли в (0, 1]")
+    if sum((Decimal(str(item)) for item in value), Decimal(0)) > 1:
+        raise CatalogError(f"{path}: {key} не должен давать сумму больше 1")
+
+
+def check_profile_name(name: Any, kind: str = MANAGEMENT) -> str:
+    """Имя профиля: как ``id`` привязки — строчные латинские буквы, цифры, ``-``, ``_``, ``.``; 2–64 знака."""
+    title = "профиля управления" if kind == MANAGEMENT else "фильтра"
+    if not isinstance(name, str) or not PROFILE_NAME.fullmatch(name):
+        raise CatalogError(f"Имя {title} {name!r}: строчные латинские буквы, цифры, «-», «_», «.»; 2–64 знака, "
+                           "первый — буква или цифра")
+    return name
+
+
+def check_management_profile(name: str, profile_type: str, value: dict[str, Any], path: Path | str) -> dict:
+    """Параметры профиля управления типа ``profile_type``; нормализует (``min_be_r`` по умолчанию) и возвращает.
+
+    В конфигурации имя профиля равно типу; в справочнике имя свободное (``levels_rr_wide`` типа ``levels_rr``).
+    """
+    from decimal import Decimal
+
+    allowed = MANAGEMENT_KEYS.get(profile_type)
+    if allowed is None:
+        raise CatalogError(f"{path}: неизвестный профиль управления {profile_type!r}")
+    where = f"[trade_management.profiles.{name}]"
+    unknown = set(value) - allowed
+    if unknown:
+        raise CatalogError(f"{path}: {where} незнакомые ключи {sorted(unknown)}")
+    if value.get("type") != profile_type:
+        raise CatalogError(f"{path}: {where} ключ 'type' должен быть {profile_type!r}")
+    for key in ("buffer_ticks", "max_adds", "atr_period", "ma_fast_period", "ma_slow_period"):
+        if key in value and (isinstance(value[key], bool) or not isinstance(value[key], int)
+                             or value[key] < (1 if key.endswith("period") else 0)):
+            raise CatalogError(f"{path}: {where} {key} должен быть корректным целым числом")
+    for key in ("initial_k", "trail_k", "tp1_R", "add_fraction", "advance_R", "tp1_share"):
+        if key in value:
+            _finite(value[key], f"{where} {key}", path, positive=True)
+            if (key.endswith("share") or key == "add_fraction") and value[key] > 1:
+                raise CatalogError(f"{path}: {where} {key} должен быть в (0, 1]")
+    if profile_type in {"levels_rr", "pattern_targets"}:
+        value.setdefault("min_be_r", 1.5)
+        _finite(value["min_be_r"], f"{where} min_be_r", path, non_negative=True)
+    if profile_type in {"levels_rr", "atr_trend"}:
+        targets = value.get("target_R")
+        if not isinstance(targets, list) or not targets:
+            raise CatalogError(f"{path}: {where} target_R должен быть непустым списком")
+        for target in targets:
+            _finite(target, f"{where} target_R", path, positive=True)
+        if any(right <= left for left, right in zip(targets, targets[1:])):
+            raise CatalogError(f"{path}: {where} target_R должен возрастать")
+        _shares(value.get("shares"), f"{where} shares", path, len(targets))
+        if profile_type == "atr_trend" and sum((Decimal(str(x)) for x in value["shares"]), Decimal(0)) >= 1:
+            raise CatalogError(f"{path}: {where} shares должна оставлять остаток под трейлинг (сумма < 1)")
+    if profile_type == "pattern_targets":
+        fractions = value.get("fractions_to_D")
+        if not isinstance(fractions, list) or len(fractions) != 2:
+            raise CatalogError(f"{path}: {where} fractions_to_D должен содержать две доли")
+        for fraction in fractions:
+            _finite(fraction, f"{where} fractions_to_D", path, positive=True)
+            if fraction > 1:
+                raise CatalogError(f"{path}: {where} fractions_to_D должен быть в (0, 1]")
+        if fractions[0] >= fractions[1]:
+            raise CatalogError(f"{path}: {where} fractions_to_D должен возрастать")
+        _shares(value.get("shares"), f"{where} shares", path, 2)
+    if profile_type == "atr_trend" and "atr_period" not in value:
+        raise CatalogError(f"{path}: {where} atr_period задаёт необходимый прогрев")
+    if profile_type == "ma_cloud":
+        fast, slow = value.get("ma_fast_period"), value.get("ma_slow_period")
+        if fast is None or slow is None or fast >= slow:
+            raise CatalogError(f"{path}: {where} требует ma_fast_period < ma_slow_period для прогрева")
+    _stop_geometry(where, value, path)
+    return value
+
+
+def _stop_geometry(where: str, value: dict[str, Any], path: Path | str) -> None:
+    """Общие границы стоп-геометрии: неотрицательные числа, целые тики, согласованный потолок."""
+    for key in ("min_stop_atr", "stop_beyond_bar", "max_stop_atr"):
+        if key in value:
+            _finite(value[key], f"{where} {key}", path, non_negative=True)
+    if "min_stop_ticks" in value:
+        ticks = value["min_stop_ticks"]
+        if isinstance(ticks, bool) or not isinstance(ticks, int) or ticks < 0:
+            raise CatalogError(f"{path}: {where} min_stop_ticks должен быть целым числом >= 0")
+    min_stop_atr, max_stop_atr = value.get("min_stop_atr"), value.get("max_stop_atr")
+    if max_stop_atr is not None and min_stop_atr is not None and max_stop_atr < min_stop_atr:
+        raise CatalogError(f"{path}: {where} max_stop_atr ({max_stop_atr}) не может быть меньше "
+                           f"min_stop_atr ({min_stop_atr})")
+
+
+def check_filter_profile(name: str, profile_type: str, value: Mapping[str, Any], path: Path | str = "справочник"
+                         ) -> dict:
+    """Параметры фильтра: ``raw``/``basic_levels`` — без параметров; ``triple_screen`` — ``TripleScreenParams``
+    (все поля, включая дефолты)."""
+    from dataclasses import asdict
+
+    from src.decision.filters.triple_screen import TripleScreenParams
+
+    if profile_type not in FILTER_TYPES:
+        raise CatalogError(f"{path}: фильтр {name!r}: неизвестный тип {profile_type!r}; доступны: "
+                           f"{', '.join(FILTER_TYPES)}")
+    if profile_type != "triple_screen":
+        if value:
+            raise CatalogError(f"{path}: фильтр {name!r} типа {profile_type} без параметров, получены "
+                               f"{sorted(value)}")
+        return {}
+    non_int = sorted(key for key, item in value.items() if isinstance(item, bool) or not isinstance(item, int))
+    if non_int:
+        raise CatalogError(f"{path}: фильтр {name!r}: ключи {non_int} должны быть целыми числами")
+    try:
+        return asdict(TripleScreenParams.from_config(dict(value)))
+    except ValueError as exc:
+        raise CatalogError(f"{path}: фильтр {name!r}: {exc}") from None
+
+
+def check_profile(kind: str, name: str, profile_type: str, parameters: Mapping[str, Any],
+                  path: Path | str = "справочник") -> dict:
+    """Профиль справочника целиком: вид, имя, тип, параметры; возвращает нормализованные параметры."""
+    if kind not in PROFILE_KINDS:
+        raise CatalogError(f"вид профиля {kind!r}: допустимые — {', '.join(PROFILE_KINDS)}")
+    check_profile_name(name, kind)
+    if not isinstance(parameters, Mapping):
+        raise CatalogError("parameters — объект")
+    if kind == MANAGEMENT:
+        if profile_type not in MANAGEMENT_TYPES:
+            raise CatalogError(f"{path}: профиль {name!r}: неизвестный тип управления {profile_type!r}; доступны: "
+                               f"{', '.join(MANAGEMENT_TYPES)}")
+        return check_management_profile(name, profile_type, {**dict(parameters), "type": profile_type}, path)
+    return check_filter_profile(name, profile_type, parameters, path)

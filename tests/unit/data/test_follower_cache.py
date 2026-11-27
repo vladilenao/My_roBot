@@ -13,6 +13,7 @@ import pytest
 
 from src.assembly import contour
 from src.catalog import BindingCatalog
+from tests.unit.catalog.support import with_management
 from src.data.cache import MarketDataCache
 from src.data.follower import FeedReader, FollowerMarketDataCache
 from src.data.market_store import MarketDataStore
@@ -343,9 +344,9 @@ SCRIPT = [FLAT, (102, 102, 101, 102), (102, 103, 102, 103), (103, 104, 101, 103)
           (105, 110, 104, 109), (110, 121, 109, 120), (120, 121, 119, 120), (120, 121, 119, 120)]
 ENTRY_FILLED = 5                                    # шагов контура до открытой сделки
 BINDING = {"SBER": [Assignment("sber-1m", "macd_rsi_stoch", "levels_rr", "raw", timeframe="1m")]}
-CATALOG = BindingCatalog.from_mappings(BINDING)
 PROFILES = {"levels_rr": {"buffer_ticks": 1, "target_R": [2.0], "shares": [1.0], "max_adds": 0,
                           "min_stop_atr": 0, "min_stop_ticks": 1, "stop_beyond_bar": 0, "max_stop_atr": None}}
+CATALOG = BindingCatalog.from_mappings(BINDING, profiles=with_management(PROFILES))
 NOISE = {EventType.MARKET_DATA_STATUS, EventType.TICK_STARTED, EventType.TICK_FINISHED, EventType.HEARTBEAT,
          EventType.STARTUP_ANALYSIS}
 FILLS = [("OPEN", "102.0", "2026-10-13T09:03:00+00:00"), ("TARGET:tp-1", "120", "2026-10-13T09:05:00+00:00")]
@@ -434,8 +435,6 @@ def _patch_contour(monkeypatch):
     monkeypatch.setitem(registry._registry, "macd_rsi_stoch", lambda config=None: BuyOn102())
     monkeypatch.setattr(contour, "trading_enabled", lambda: True)
     monkeypatch.setattr(contour, "RISK_LIMITS", {"max_qty": 1, "commission": 1, "slippage": 0})
-    monkeypatch.setattr(contour, "TRADE_MANAGEMENT_PROFILES", PROFILES)
-    monkeypatch.setattr("src.bot.live_analysis.TRADE_MANAGEMENT_PROFILES", PROFILES)
     monkeypatch.setattr(contour, "MarketContextCache", Levels)
     monkeypatch.setattr(contour, "print_contract_metadata", lambda *a: None)
     # Сценарий прогревает ровно WARMUP минут: глубина расчёта не длиннее прогрева.

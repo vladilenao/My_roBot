@@ -14,10 +14,13 @@ from typing import Any, Callable, Mapping
 
 from src.bot import control_views as views
 from src.bot.catalog_view import (ACTIVE, ARCHIVE, CATALOG_DRIVEN, DEACTIVATE, CatalogViewError, binding_href,
-                                  confirm_text, in_use_reason, instrument_href, membership, path_parts)
+                                  confirm_text, in_use_reason, instrument_href, membership, path_parts, profile_href,
+                                  profile_confirm_text)
+from src.catalog.model import MANAGEMENT, BindingCatalog, CatalogProfile
 from src.catalog.store import (ARCHIVED, CATALOG_CONFLICT, CATALOG_EXISTS, CATALOG_INVALID, CONFIRM_REQUIRED, DRAFT,
-                               NOT_FOUND, CatalogConflict, CatalogMissing, CatalogRefused)
-from src.catalog.validation import CatalogError, check_binding_id, check_instrument, checked_timeframe, validate_binding
+                               NOT_FOUND, CatalogConflict, CatalogMissing, CatalogRefused, profile_bindings)
+from src.catalog.validation import (PROFILE_KINDS, CatalogError, check_binding_id, check_instrument, check_profile,
+                                    check_profile_name, checked_timeframe, validate_binding)
 from src.strategies.contracts import DEFAULT_FILTER_PROFILE
 
 CREATE_FIELDS = {"id", "instrument", "strategy", "timeframe", "management", "filter", "priority", "clusters", "status"}
@@ -95,9 +98,9 @@ class CatalogCommands:
     ``InstrumentRejected``/``CoreNotReady``; ``notices(assignment)`` — что заработает после перезапуска робота.
     """
 
-    def __init__(self, *, store, live, view, profiles: Mapping[str, Mapping[str, Any]] | None,
-                 timeframes: tuple[str, ...], triple_screen_multiplier: int, default_timeframe: str,
+    def __init__(self, *, store, live, view, timeframes: tuple[str, ...], default_timeframe: str,
                  members_in: Callable[[Any], dict[str, tuple]],
+                 profiles: Mapping[str, Mapping[str, Any]] | None = None, triple_screen_multiplier: int | None = None,
                  check_instrument: Callable[[str, str], dict] | None = None,
                  notices: Callable[[Any], list[str]] = lambda assignment: [],
                  strategies: frozenset[str] | None = None, filters: frozenset[str] | None = None) -> None:
@@ -142,6 +145,16 @@ class CatalogCommands:
                 return lambda body, expected: self.set_timeframe(kind, key, body, expected)
             if method == "POST" and verb in ("archive", "restore"):
                 return lambda body, expected: self.instrument_status(kind, key, verb, body, expected)
+        if method == "POST" and parts == ["profiles"]:
+            return self.create_profile
+        if parts[:1] == ["profiles"] and len(parts) in (3, 4):
+            kind, name, verb = parts[1], parts[2], (parts[3] if len(parts) == 4 else None)
+            if method == "PATCH" and verb is None:
+                return lambda body, expected: self.update_profile(kind, name, body, expected)
+            if method == "POST" and verb == "copy":
+                return lambda body, expected: self.copy_profile(kind, name, body, expected)
+            if method == "POST" and verb in ("archive", "restore"):
+                return lambda body, expected: self.profile_status(kind, name, verb, body, expected)
         if method == "POST" and parts == ["bindings"]:
             return self.create_binding
         if parts[:1] == ["bindings"] and len(parts) in (2, 3):
@@ -171,10 +184,15 @@ class CatalogCommands:
         headers = {**views.etag(revision), **({"Location": href} if status == HTTPStatus.CREATED else {})}
         return int(status), {**payload, "notices": list(notices or ())}, headers
 
-    def _validate(self, assignment) -> None:
-        validate_binding(assignment, profiles=self._profiles, timeframes=self._timeframes,
-                         triple_screen_multiplier=self._multiplier, strategies=self._strategies,
-                         filters=self._filters)
+    def _validate(self, assignment, catalog: BindingCatalog | None = None) -> None:
+        """Привязка целиком по профилям текущего снимка (add-binding-catalog-profiles); ``profiles``/``filters``/
+        ``triple_screen_multiplier`` конструктора — подмена (тесты)."""
+        catalog = catalog if catalog is not None else self._live.current()
+        validate_binding(assignment, timeframes=self._timeframes, strategies=self._strategies,
+                         profiles=catalog.management_profiles() if self._profiles is None else self._profiles,
+                         triple_screen_multiplier=catalog.multipliers() if self._multiplier is None
+                         else self._multiplier,
+                         filters=frozenset(catalog.filter_profiles()) if self._filters is None else self._filters)
 
     def _notices_for(self, row) -> list[str]:
         return list(self._notices(row.assignment())) if row.status == ACTIVE else []
@@ -325,6 +343,128 @@ class CatalogCommands:
                 return
             where = {contour: {"member": member} for contour, member in self._membership(conn, row).items()}
             text = confirm_text(where, self._view.confirm)
+            if text is not None:
+                raise CatalogRefused(CONFIRM_REQUIRED, text)
+
+        return guard
+
+    # --- профили (add-binding-catalog-profiles, design.md решения 6–8) ------------------------
+    def _profile_reply(self, status: int, kind: str, name: str, write):
+        self._live.refresh()
+        href = profile_href(kind, name)
+        payload, revision = self._view.get(href, {})
+        headers = {**views.etag(revision), **({"Location": href} if status == HTTPStatus.CREATED else {})}
+        return int(status), {**payload, "notices": []}, headers
+
+    def _profile_validate(self, kind: str):
+        """Проверка профиля и неархивных привязок на нём с новым профилем: снимок текущей ревизии, где профиль
+        заменён новым (``validation.py``)."""
+        def validate(row, users) -> dict:
+            parameters = check_profile(kind, row.name, row.profile_type, row.parameters)
+            if users:
+                catalog = self._live.current()
+                profiles = tuple(item for item in catalog.profile_list() if (item.kind, item.name) != (kind, row.name))
+                replaced = BindingCatalog(catalog.instruments, catalog.revision,
+                                          (*profiles, CatalogProfile(kind, row.name, row.profile_type, parameters)))
+                for user in users:
+                    self._validate(user.assignment(), replaced)
+            return parameters
+
+        return validate
+
+    @staticmethod
+    def _kind(kind) -> str:
+        if kind not in PROFILE_KINDS:
+            raise CatalogRefused(NOT_FOUND, f"Вид профиля {kind!r}: management или filter.")
+        return kind
+
+    @staticmethod
+    def _parameters(body: dict, *, merge: dict | None = None) -> dict:
+        """``parameters`` тела: объект; при слиянии ключ — новое значение, ``null`` — убрать (действует дефолт)."""
+        value = body.get("parameters")
+        if value is None:
+            return dict(merge or {})
+        if not isinstance(value, dict):
+            raise _bad("parameters — объект.")
+        if "type" in value:
+            raise CatalogRefused(CATALOG_INVALID, "Тип профиля неизменен: создайте новый профиль нужного типа.")
+        result = dict(merge or {})
+        for key, item in value.items():
+            if item is None:
+                result.pop(key, None)
+            else:
+                result[key] = item
+        return result
+
+    def create_profile(self, body, expected):
+        body = _object(body, {"kind", "name", "type", "parameters"}, required=("kind", "name", "type"))
+        kind = body["kind"]
+        if kind not in PROFILE_KINDS:
+            raise _bad("kind — management или filter.")
+        name = check_profile_name(body["name"], kind)
+        profile_type = _string(body, "type", optional=False)
+        parameters = self._parameters(body)
+        write = self._store.create_profile(kind, name, profile_type, parameters, validate=self._profile_validate(kind),
+                                           expected=expected)
+        return self._profile_reply(HTTPStatus.CREATED, kind, name, write)
+
+    def copy_profile(self, kind: str, name: str, body, expected):
+        body = _object(body, {"name", "parameters"}, required=("name",))
+        kind = self._kind(kind)
+        source = self._profile_row(kind, name)
+        new_name = check_profile_name(body["name"], kind)
+        parameters = self._parameters(body, merge={key: item for key, item in source.parameters.items()
+                                                   if key != "type"})
+        write = self._store.create_profile(kind, new_name, source.profile_type, parameters,
+                                           validate=self._profile_validate(kind), expected=expected,
+                                           message=f"Копия профиля {name}")
+        return self._profile_reply(HTTPStatus.CREATED, kind, new_name, write)
+
+    def update_profile(self, kind: str, name: str, body, expected):
+        body = _object(body, {"parameters", "confirm", "type", "name", "kind"}, required=())
+        kind = self._kind(kind)
+        base = sorted(set(body) & {"type", "name", "kind"})
+        if base:
+            raise CatalogRefused(CATALOG_INVALID, f"Основа профиля неизменна ({', '.join(base)}): скопируйте его "
+                                                  "как новый — POST …/profiles/{kind}/{name}/copy.")
+        if "parameters" not in body:
+            raise _bad("Нечего менять: передайте parameters.")
+        confirm = body.get("confirm", False)
+        if not isinstance(confirm, bool):
+            raise _bad("confirm — true или false.")
+        source = self._profile_row(kind, name)
+        parameters = self._parameters(body, merge=dict(source.parameters))
+        write = self._store.update_profile(kind, name, parameters, validate=self._profile_validate(kind),
+                                           guard=self._profile_guard(kind, name, confirm), expected=expected)
+        return self._profile_reply(HTTPStatus.OK, kind, name, write)
+
+    def profile_status(self, kind: str, name: str, verb: str, body, expected):
+        _object(body, set())
+        kind = self._kind(kind)
+        write = self._store.set_profile_status(kind, name, ARCHIVED if verb == "archive" else ACTIVE,
+                                               expected=expected)
+        return self._profile_reply(HTTPStatus.OK, kind, name, write)
+
+    def _profile_row(self, kind: str, name: str):
+        found = next((item for item in self._store.profiles() if (item.kind, item.name) == (kind, name)), None)
+        if found is None:
+            title = "Профиля управления" if kind == MANAGEMENT else "Фильтра"
+            raise CatalogRefused(NOT_FOUND, f"{title} {name!r} нет в справочнике.")
+        return found
+
+    def _profile_guard(self, kind: str, name: str, confirm: bool):
+        def guard(conn, row, action: str) -> None:
+            """В транзакции записи: профиль ведёт привязки в составе контура вида «счёт» — нужна ``confirm``."""
+            if confirm:
+                return
+            members = self._members_in(conn)
+            trading: dict[str, list[str]] = {}
+            for binding in profile_bindings(conn, kind, name):
+                binding_id = binding.binding_id
+                for contour in self._view.confirm:
+                    if membership(binding, members.get(contour, ()), contour) == ACTIVE:
+                        trading.setdefault(contour, []).append(binding_id)
+            text = profile_confirm_text(kind, name, trading, self._view.confirm)
             if text is not None:
                 raise CatalogRefused(CONFIRM_REQUIRED, text)
 
