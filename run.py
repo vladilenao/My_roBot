@@ -627,7 +627,8 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
         return 2
     live = _live_catalog(state_dir / CORE_DATABASE_FILE)
     control = LaunchControl(core_state=core_state, contour_dir=contour_dir(state_dir, MODE_EMULATION),
-                            log_file=LOGGING_FILE, catalog=_binding_cards())
+                            log_file=LOGGING_FILE, catalog=_binding_cards(),
+                            all_catalog=_binding_cards(everything=True))
     control.accept_commands()
     history = HistoryRuns(core_state, state_dir, max_runs=CONTOURS_MAX_HISTORY_RUNS, version=__version__,
                           heartbeat_timeout=CONTOURS_HEARTBEAT_TIMEOUT_SECS, share_strategies=_catalog().share,
@@ -953,6 +954,63 @@ def _binding_resolver(core):
     return resolve
 
 
+def _catalog_resolver(core):
+    """Инструменты справочника для состава эмуляции (add-binding-catalog-emulation, design.md решение 2): по правилам
+    запуска «все с привязками» — акция по тикеру, фьючерс — ближайший контракт семейства с запасом до экспирации;
+    один клиент на пакет, полоса интерактивных запросов, карточки контрактов ядра."""
+
+    def resolve(refs):
+        from src.assembly.contracts import _load_contracts_metadata
+        from src.assembly.core import _member, _normalized
+        from src.assembly.emulation_catalog import CatalogIndex, Resolved
+        from src.bot.launch import ALL
+        from src.instruments.futures import family_key
+
+        catalog = _catalog()
+        index = CatalogIndex(catalog)
+        share = {key: catalog.share[key] for kind, key in refs if kind == "share" and catalog.share.get(key)}
+        future = {key: catalog.future[key] for kind, key in refs if kind == "future" and catalog.future.get(key)}
+        budget = core.request_budget
+        with core.client_provider.client_context() as raw_client:
+            client = raw_client if budget is None else budget.wrap_client(raw_client, lane="interactive")
+            resolution = resolve_emulation([ALL], client, share_strategies=share, future_strategies=future,
+                                           block_days=CONTRACT_EXPIRY_BLOCK_DAYS)
+        instruments = [_normalized(item) for item in resolution.instruments]
+        contracts = _load_contracts_metadata(instruments, client_provider=core.client_provider,
+                                             request_budget=budget) if instruments else {}
+        chosen = [item.payload() for item in resolution.chosen]
+        results = {}
+        for instrument in instruments:
+            member = _member(instrument, contracts, chosen)
+            ref = index.of_instrument(member.instrument)
+            target = next((item for item in refs if ref is not None and item[0] == ref[0]
+                           and item[1].upper() == ref[1].upper()), None)
+            if target is not None:
+                results[target] = Resolved(instrument, member)
+        for rejection in resolution.rejections:
+            token = rejection.token.upper()
+            for kind, key in refs:
+                same = key.upper() == token
+                if kind == "future" and not same:
+                    try:
+                        same = family_key(key) == family_key(token)
+                    except ValueError:
+                        same = False
+                if same and (kind, key) not in results:
+                    results[(kind, key)] = rejection.reason
+        return results
+
+    return resolve
+
+
+def _emulation_composer(core, core_state):
+    """Сверщик состава эмуляции со справочником робота (add-binding-catalog-emulation)."""
+    from src.assembly.emulation_catalog import EmulationComposer
+
+    return EmulationComposer(core_state=core_state, catalog=_catalog, resolve=_catalog_resolver(core),
+                             block_days=CONTRACT_EXPIRY_BLOCK_DAYS)
+
+
 def _sandbox_control(supervisor, core_state, resolve_binding=None):
     from src.bot.sandbox_control import SandboxControl
 
@@ -983,21 +1041,27 @@ def _contour_busy(state_dir) -> int | None:
 
 
 def _serve_emulation(state_dir, core, core_state, control, client_provider) -> int:
-    """Ядро готово: судьба контура эмуляции (подхват, автоподъём) или ожидание команды, затем надзор."""
+    """Ядро готово: судьба контура эмуляции (подхват, автоподъём) или ожидание команды, затем надзор.
+
+    Состав эмуляции ведёт сверщик справочника (add-binding-catalog-emulation): запуск — активные привязки без
+    исключений, на ходу — сверка в надзоре, команды состава — исключения и возврат."""
     budget = None if core.early is None else core.early.request_budget
+    composer = _emulation_composer(core, core_state)
+    control.composer = composer
     recovery = _recover_contour(state_dir, core_state, control)
     if recovery.action in (contour_recovery.ADOPT, contour_recovery.AUTOSTART):
         instruments = recovery.instruments()
     else:
         recovery = None
         instruments = [normalize_instrument(item)
-                       for item in _await_command(control, core.export_server, client_provider, budget, None)]
+                       for item in _await_command(control, core.export_server, client_provider, budget, None,
+                                                  composer=composer)]
     core.ensure_market_data()
 
     def next_launch():
         """После выхода контура — следующая команда API (повторный запуск)."""
         chosen = _await_command(control, core.export_server, client_provider,
-                                None if core.early is None else core.early.request_budget, None)
+                                None if core.early is None else core.early.request_budget, None, composer=composer)
         snapshot = control.snapshot()
         return [normalize_instrument(item) for item in chosen], SOURCE_API, snapshot.get("command") or ""
 
@@ -1010,7 +1074,8 @@ def _serve_emulation(state_dir, core, core_state, control, client_provider) -> i
     try:
         return core.run_contour(instruments, kind=MODE_EMULATION, control=control, core_state=core_state,
                                 source=SOURCE_API, command=control.snapshot().get("command") or "",
-                                next_launch=next_launch, resolve=resolve_tokens, recovery=recovery)
+                                next_launch=next_launch, resolve=resolve_tokens, recovery=recovery,
+                                composer=composer)
     except JournalMigrationError as exc:
         print(str(exc))
         return 2
@@ -1435,6 +1500,35 @@ def _resolve_request(request, client_provider, budget, market_now, history):
                                  market_now=market_now)
 
 
+def _catalog_launch(request, client_provider, budget, market_now, composer):
+    """Запуск эмуляции по справочнику: «все с привязками» без исключений; отказы — неразрешённые инструменты."""
+    from src.assembly.emulation_catalog import CatalogIndex, filtered_strategies
+    from src.bot.launch import ALL, Resolution
+
+    catalog = _catalog()
+    share, future = filtered_strategies(catalog, composer.exclusions())
+    if not share and not future:
+        return Resolution(instruments=[], rejections=[Rejection(
+            "*", "В справочнике нет активных привязок вне исключений эмуляции.")])
+    context = client_provider.client_context() if client_provider is not None else client_context()
+    with context as raw_client:
+        client = raw_client if budget is None else budget.wrap_client(raw_client, lane="interactive")
+        resolution = resolve_emulation([ALL], client, share_strategies=share, future_strategies=future,
+                                       block_days=CONTRACT_EXPIRY_BLOCK_DAYS, market_now=market_now)
+    if not resolution.chosen:
+        return resolution
+    index = CatalogIndex(catalog)
+    refused = {}
+    for rejection in resolution.rejections:
+        ref = index.of_name(rejection.token)
+        if ref is not None:
+            refused[ref] = rejection.reason
+    composer.note_unresolved(refused)
+    for item in resolution.rejections:
+        log.warning("Инструмент справочника %s не определён: %s", item.token, item.reason)
+    return Resolution(instruments=resolution.instruments, chosen=resolution.chosen, rejections=[])
+
+
 def _print_resolution(resolution) -> None:
     for item in resolution.chosen:
         print(f"  ✓ {describe_choice(item)}")
@@ -1452,15 +1546,21 @@ def _announce(launch, chosen, control, source, pending=None, instruments=None) -
     return True
 
 
-def _await_command(control, export_server, client_provider, budget, market_now):
-    """Главный поток ждёт команду API на месте выбора инструментов в консоли."""
+def _await_command(control, export_server, client_provider, budget, market_now, composer=None):
+    """Главный поток ждёт команду API на месте выбора инструментов в консоли.
+
+    Со сверщиком (add-binding-catalog-emulation) состав запуска — активные привязки справочника без исключений;
+    неразрешённые инструменты запуск не роняют, если разрешился хотя бы один."""
     control.accept_commands()
     host, port = export_server.address
     _say(f"Робот ждёт команду запуска: PUT http://{host}:{port}/api/v1/emulation/target")
     while True:
         pending = control.next_command()
         try:
-            resolution = _resolve_request(pending.request, client_provider, budget, market_now, history=False)
+            if composer is not None:
+                resolution = _catalog_launch(pending.request, client_provider, budget, market_now, composer)
+            else:
+                resolution = _resolve_request(pending.request, client_provider, budget, market_now, history=False)
         except Exception as exc:  # сбой разрешения не должен оставлять API без ответа
             log.warning("Команда запуска не разрешена: %s", type(exc).__name__)
             control.reject(pending, [Rejection("*", f"Внутренняя ошибка разрешения инструментов ({type(exc).__name__}).")])

@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.17.0
+  version: 2.18.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -63,6 +63,14 @@ info:
       `notices`; `_actions` справочника — разрешённые команды, `_disabled` —
       запрещённые с причиной. `current.catalog_revision` контуров — какую
       ревизию справочника применил процесс; `drafts` у прогона истории.
+    * `/api/v1/emulation` (2.18.0, add-binding-catalog-emulation) — эмуляция
+      торгует всеми активными привязками справочника: ядро само ведёт
+      состав, выбирает и переводит контракт фьючерса. `bindings` и
+      `exclusions` в ресурсе эмуляции, `catalog` у участника; запуск —
+      `{"mode": "on"}` (список `instruments` — `400`); команды состава —
+      исключение и возврат инструментов справочника. В справочнике
+      эмуляция не держит привязку: `deactivate` разрешён и при её открытых
+      сделках (их доведёт эмуляция), `archive` — без незакрытых сделок.
     Общие части (целевое и текущее состояние, процесс, участник
     состава, ошибки) — общие схемы. Будущий контур «Счёт» встанет рядом на
     них же.
@@ -341,16 +349,16 @@ paths:
       description: |
         Одна команда на все режимы торговли: она задаёт целевое состояние эмуляции.
 
-        **Торговать** `{"mode": "on", "instruments": [...]}`. Работает, когда
-        эмуляция ждёт команду, остановлена или упала, и ядро готово.
-        `instruments` — тикеры акций (`SBER`) и короткие имена контрактов
-        (`NG-12.26`), те же имена, что в составе и в удалении. Код семейства
-        (`NG`) и биржевой тикер (`NGZ6`) не принимаются: отказ подскажет
-        короткое имя ближайшего допустимого контракта. Без поля или `all` — все инструменты с привязками, у
-        семейств — ближайший контракт за порогом `contract_expiry_block_days`.
-        Отказ строгий: хотя бы один инструмент отклонён — запуска нет (`422`). Если
-        проверка у брокера не уложилась в 60 секунд — `202`, итог в
-        `launch.rejections`.
+        **Торговать** `{"mode": "on"}` (2.18.0). Работает, когда эмуляция ждёт
+        команду, остановлена или упала, и ядро готово. Состав задаёт справочник:
+        все инструменты с активными привязками без исключений; у семейств —
+        ближайший контракт за порогом `contract_expiry_block_days`. Поле
+        `instruments` устарело: принимается только `["all"]`, другой список —
+        `400 INVALID_REQUEST`. Инструмент, который брокер не подтвердил, запуск
+        не роняет — его привязки в `bindings` с `state = unresolved`; `422` —
+        если не определился ни один или активных привязок вне исключений нет.
+        Если проверка у брокера не уложилась в 60 секунд — `202`, итог в
+        `GET /api/v1/emulation`.
 
         **Без новых входов** `{"mode": "no_entries"}` — неисполненные входы
         снимаются, позиции доживают; после последней процесс завершается.
@@ -360,7 +368,7 @@ paths:
 
         Повтор той же остановки — `200`, ревизия прежняя. `on`, когда
         эмуляция уже запускается или торгует, — `409 ALREADY_RUNNING`:
-        состав меняется через `/api/v1/emulation/instruments`.
+        состав задаёт справочник, исключения — `/api/v1/emulation/instruments`.
       operationId: putEmulationTarget
       security:
         - ControlToken: []
@@ -372,11 +380,8 @@ paths:
           application/json:
             schema: {$ref: '#/components/schemas/EmulationTargetRequest'}
             examples:
-              start:
-                summary: Запустить газ и Сбер
-                value: {mode: 'on', instruments: [NG-12.26, SBER]}
               startAll:
-                summary: Запустить всё с привязками
+                summary: Запустить по справочнику
                 value: {mode: 'on'}
               stop:
                 summary: Остановить, сделки доживают
@@ -439,14 +444,17 @@ paths:
         '403': {$ref: '#/components/responses/ForbiddenHost'}
     post:
       tags: [Эмуляция]
-      summary: Добавить инструменты на ходу
+      summary: Вернуть исключённые инструменты
       description: |
-        Тикеры акций и короткие имена контрактов — те же имена, которыми
-        инструменты потом видны в составе и убираются. Код семейства не
-        принимается (`422` с подсказкой ближайшего контракта). Отказ строгий:
-        хотя бы один инструмент отклонён — состав не меняется (`422`). Новый инструмент прогревается
-        (`warming`), проходит стартовый обзор и торгует. Добавление
-        убираемого инструмента возвращает его в торговлю. Повтор — `200`.
+        2.18.0. Состав эмуляции задаёт справочник; команда снимает исключение
+        инструмента справочника и добавляет его участника (ядро выбирает
+        ближайший контракт). Имя — имя участника (`NG-12.26`), тикер акции,
+        код семейства (`NG`) или контракт семейства. Неисключённый инструмент
+        без участника (не определился у брокера) — повтор попытки; уже
+        торгуемый — `200`. Инструмент без активных привязок в справочнике или
+        не определившийся у брокера — `422`. Отказ строгий: состав и
+        исключения не меняются. Новый инструмент прогревается (`warming`),
+        проходит стартовый обзор и торгует.
       operationId: addEmulationInstruments
       security:
         - ControlToken: []
@@ -457,7 +465,7 @@ paths:
         content:
           application/json:
             schema: {$ref: '#/components/schemas/InstrumentsAddRequest'}
-            example: {instruments: [NG-12.26, SBER]}
+            example: {instruments: [NG]}
       responses:
         '202':
           description: Изменение записано новой ревизией.
@@ -485,18 +493,24 @@ paths:
   /api/v1/emulation/instruments/remove:
     post:
       tags: [Эмуляция]
-      summary: Убрать инструменты из состава
+      summary: Исключить инструменты из эмуляции
       description: |
-        Пакетная команда (паттерн batch delete): тело — список инструментов и
-        режим. `DELETE` с телом не используется: у тела `DELETE` в HTTP нет
-        определённого смысла, часть клиентов его отбрасывает.
+        2.18.0. Пакетная команда (паттерн batch delete): тело — список имён и
+        режим. `DELETE` с телом не используется.
+
+        Имя — имя участника (`NG-12.26`, `SBER`) или ключ справочника (`NG`).
+        Активный участник снимается с режимом, а его инструмент справочника
+        (акция — тикер, фьючерс — семейство) исключается: сверка его не
+        вернёт, в том числе после перехода контракта и перезапуска робота.
+        Уже снятый участник (например, контракт, снятый переходом) — только
+        смена режима, без исключения.
 
         * `no_entries` (по умолчанию) — новых входов нет, неисполненные входы
           снимаются, позиции доживают;
         * `close_all` — позиции закрываются на открытии следующего бара.
 
-        Без сделок инструмент выходит из состава. Отказ строгий: если хотя
-        бы одного инструмента нет в составе — ничего не меняется (`422`).
+        Без сделок инструмент выходит из состава. Отказ строгий: имя не
+        найдено ни в составе, ни в справочнике — ничего не меняется (`422`).
         Повтор — `200`; `no_entries` поверх `close_all` — `409 MODE_CONFLICT`.
       operationId: removeEmulationInstruments
       security:
@@ -4726,7 +4740,59 @@ components:
           type: array
           description: 'Привязки конфигурации, по которым торгует инструмент (2.5.0): акция — по тикеру, фьючерс — по семейству. Нет привязок — пустой список.'
           items: {$ref: '#/components/schemas/MemberBinding'}
+        catalog:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [type, key]
+          description: 'Инструмент справочника участника (2.18.0): акция — тикер, фьючерс — семейство; `null` — у инструмента нет привязок в справочнике.'
+          properties:
+            type: {type: string, enum: [share, future]}
+            key: {type: string}
         _links: {$ref: '#/components/schemas/Links'}
+        _actions:
+          allOf: [{$ref: '#/components/schemas/Actions'}]
+          description: 'Активный участник — `remove`, `remove-close-all` (исключить инструмент); снятый с исключением — `restore` и при `no_entries` `remove-close-all`; снятый без исключения (переход контракта, нет активных привязок) при `no_entries` — только `remove-close-all` (2.18.0).'
+    EmulationBinding:
+      type: object
+      additionalProperties: false
+      required: [id, instrument, strategy, timeframe, filter, management, status, member, state]
+      description: 'Привязка эмуляции (2.18.0): эмуляция торгует всеми активными привязками справочника; здесь же привязки, чьи сделки она доводит.'
+      properties:
+        id: {type: string}
+        instrument:
+          type: object
+          additionalProperties: false
+          required: [type, key]
+          properties:
+            type: {type: string, enum: [share, future]}
+            key: {type: string}
+        strategy: {type: string}
+        timeframe: {type: string}
+        filter: {$ref: '#/components/schemas/BindingFilter'}
+        management: {$ref: '#/components/schemas/BindingManagement'}
+        status: {type: string, nullable: true, enum: [draft, active, archived, null], description: Статус в справочнике.}
+        member: {type: string, nullable: true, description: 'Имя участника её инструмента (контракт или тикер); `null` — участника нет.'}
+        state:
+          type: string
+          enum: [warming, trading, draining, closing, pending, unresolved, excluded]
+          description: '`warming`, `trading`, `draining`, `closing` — состояние участника; `pending` — участника ещё нет или процесс его не показал; `unresolved` — инструмент не определился у брокера (`reason`); `excluded` — инструмент исключён; у привязки, ушедшей из активных, — `draining` (сделки доводятся, входов нет).'
+        reason: {type: string, description: Почему инструмент не определился (только у `unresolved`).}
+        _links:
+          type: object
+          additionalProperties: false
+          properties:
+            indicators: {$ref: '#/components/schemas/Link'}
+    EmulationExclusion:
+      type: object
+      additionalProperties: false
+      required: [type, key, mode, since, _actions]
+      description: 'Инструмент справочника, исключённый из эмуляции (2.18.0); исключение переживает переход контракта и перезапуск.'
+      properties:
+        type: {type: string, enum: [share, future]}
+        key: {type: string, description: 'Тикер акции или код семейства.'}
+        mode: {type: string, enum: [no_entries, close_all]}
+        since: {type: string, format: date-time, nullable: true}
         _actions: {$ref: '#/components/schemas/Actions'}
     MemberBinding:
       type: object
@@ -4762,6 +4828,14 @@ components:
         items:
           type: array
           items: {$ref: '#/components/schemas/Member'}
+        bindings:
+          type: array
+          description: Привязки эмуляции (2.18.0), как в `Emulation.bindings`.
+          items: {$ref: '#/components/schemas/EmulationBinding'}
+        exclusions:
+          type: array
+          description: Исключённые инструменты (2.18.0).
+          items: {$ref: '#/components/schemas/EmulationExclusion'}
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
     TradingContour:
@@ -5454,12 +5528,30 @@ components:
     Emulation:
       allOf:
         - {$ref: '#/components/schemas/TradingContour'}
+        - type: object
+          properties:
+            bindings:
+              type: array
+              description: 'Привязки эмуляции (2.18.0): все активные привязки справочника и доводимые; состояние каждой.'
+              items: {$ref: '#/components/schemas/EmulationBinding'}
+            exclusions:
+              type: array
+              description: 'Исключённые инструменты справочника (2.18.0).'
+              items: {$ref: '#/components/schemas/EmulationExclusion'}
       description: |
-        Контур эмуляции. Своих полей сверх общей схемы пока нет.
+        Контур эмуляции.
 
         `_links` (2.4.0) содержит `positions`, `trades`, `performance` и
         `account` — позиции, сделки, итоги и виртуальный счёт по журналу
         контура при любом состоянии.
+
+        Состав (2.18.0) задаёт справочник: эмуляция торгует всеми активными
+        привязками, ядро само добавляет и снимает инструменты, выбирает
+        ближайший контракт фьючерса и переводит его за
+        `contract_expiry_block_days` до экспирации. `instruments` — участники
+        (контракты и акции), `bindings` — привязки с состоянием, `exclusions` —
+        исключённые командой инструменты. `add-instruments` в `_actions` —
+        только пока есть исключения («Вернуть исключённые»).
     StartRequest:
       type: object
       additionalProperties: false
@@ -5469,8 +5561,9 @@ components:
         instruments:
           type: array
           minItems: 1
-          items: {type: string, minLength: 1}
-          description: Тикеры акций и короткие имена контрактов; без поля — `all`.
+          maxItems: 1
+          items: {type: string, enum: [all]}
+          description: 'Устарело (2.18.0): состав эмуляции задаёт справочник. Принимается только `["all"]`; другой список — `400 INVALID_REQUEST`.'
     StopRequest:
       type: object
       additionalProperties: false
@@ -5490,7 +5583,7 @@ components:
           type: array
           minItems: 1
           items: {type: string, minLength: 1}
-          description: Тикеры акций и короткие имена контрактов.
+          description: 'Вернуть исключённые (2.18.0): имя участника, тикер акции, код семейства или контракт семейства. Инструмент без активных привязок в справочнике — `422`.'
     InstrumentsRemoveRequest:
       type: object
       additionalProperties: false
@@ -5500,7 +5593,7 @@ components:
           type: array
           minItems: 1
           items: {type: string, minLength: 1}
-          description: Тикеры акций и короткие имена контрактов из состава.
+          description: 'Исключить (2.18.0): имя участника или ключ справочника (тикер, код семейства). Активный участник снимается с `mode`, его инструмент исключается; снятый участник — только смена режима.'
         mode: {type: string, enum: [no_entries, close_all], default: no_entries}
 
     # --------------------------------------------------------------- история

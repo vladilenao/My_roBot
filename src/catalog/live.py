@@ -144,6 +144,11 @@ class LiveCards(Mapping):
     def reason(self, binding_id: str) -> str | None:
         return self._live.reason(binding_id)
 
+    def status(self, binding_id: str) -> str | None:
+        """Статус привязки в справочнике (add-binding-catalog-emulation): доводимые сделки черновика."""
+        row = self._live.rows().get(binding_id)
+        return None if row is None else row.status
+
 
 # --- сторона контура ---------------------------------------------------------------
 @dataclass(frozen=True)
@@ -230,10 +235,12 @@ class CatalogFollower:
         return CatalogUpdate(before, catalog, changed, added, removed, changes)
 
 
-def replace_assignments(strategies: tuple[dict, dict], catalog: BindingCatalog, *, everything: bool) -> set[str]:
+def replace_assignments(strategies: tuple[dict, dict], catalog: BindingCatalog, *, everything: bool,
+                        keep=()) -> set[str]:
     """Новая ревизия в словарях стратегий бота (на месте: бот держит те же объекты).
 
-    ``everything`` — эмуляция: словари = все активные привязки снимка. Иначе — контур на брокере: в словарях
+    ``everything`` — эмуляция: словари = все активные привязки снимка и ``keep`` — ``(вид, ключ, привязка)``,
+    чьи сделки эмуляция доводит (add-binding-catalog-emulation). Иначе — контур на брокере: в словарях
     только привязки состава, каждая заменяется объектом новой ревизии того же ``id``; привязки, которой нет
     в новой ревизии, остаётся прежней. Возвращает ``id``, чьи привязки изменились, появились или ушли.
     """
@@ -242,7 +249,12 @@ def replace_assignments(strategies: tuple[dict, dict], catalog: BindingCatalog, 
     if everything:
         for target, source in ((share, catalog.share), (future, catalog.future)):
             target.clear()
-            target.update(source)
+            target.update({key: list(items) for key, items in source.items()})
+        for kind, key, assignment in keep:
+            target = share if kind == "share" else future
+            items = target.setdefault(key, [])
+            if all(item.id != assignment.id for item in items):
+                items.append(assignment)
     else:
         index = catalog.index()
         for target in (share, future):

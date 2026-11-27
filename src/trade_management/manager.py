@@ -1737,6 +1737,16 @@ class TradeManager:
                 positions += 1
         return positions, entries
 
+    def open_assignments(self) -> set[str]:
+        """``id`` привязок с открытой позицией или неисполненным входом (add-binding-catalog-emulation)."""
+        found = set()
+        for recovered in self.restore():
+            state = recovered.state
+            if state.phase is TradePhase.ENTRY_PENDING or (state.phase in _MANAGEABLE and state.quantity > 0):
+                if recovered.plan.assignment_id:
+                    found.add(str(recovered.plan.assignment_id))
+        return found
+
     def _entry_block(self, key: str, assignment_id: str | None = None) -> str | None:
         """Причина отказа новому входу или добору: остановка контура, снятие инструмента или привязки,
         заморозка сверкой, нет связи с ядром."""

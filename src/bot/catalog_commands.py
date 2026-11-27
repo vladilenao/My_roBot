@@ -13,8 +13,8 @@ from http import HTTPStatus
 from typing import Any, Callable, Mapping
 
 from src.bot import control_views as views
-from src.bot.catalog_view import (ACTIVE, CatalogViewError, binding_href, confirm_text, in_use_reason,
-                                  instrument_href, membership, path_parts)
+from src.bot.catalog_view import (ACTIVE, ARCHIVE, CATALOG_DRIVEN, DEACTIVATE, CatalogViewError, binding_href,
+                                  confirm_text, in_use_reason, instrument_href, membership, path_parts)
 from src.catalog.store import (ARCHIVED, CATALOG_CONFLICT, CATALOG_EXISTS, CATALOG_INVALID, CONFIRM_REQUIRED, DRAFT,
                                NOT_FOUND, CatalogConflict, CatalogMissing, CatalogRefused)
 from src.catalog.validation import CatalogError, check_binding_id, check_instrument, checked_timeframe, validate_binding
@@ -285,24 +285,24 @@ class CatalogCommands:
         if status not in (DRAFT, ACTIVE):
             raise _bad("status — draft или active; в архив — POST …/bindings/{id}/archive.")
         if status == DRAFT:
-            self._refuse_in_use(binding_id)
+            self._refuse_in_use(binding_id, DEACTIVATE)
         write = self._store.set_binding_status(binding_id, status, validate=self._validate,
                                                guard=self._status_guard, expected=expected)
         return self._binding_reply(HTTPStatus.OK, write, self._notices_for(write.item) if write.changed else [])
 
     def archive_binding(self, binding_id: str, body, expected):
         _object(body, set())
-        self._refuse_in_use(binding_id)
+        self._refuse_in_use(binding_id, ARCHIVE)
         write = self._store.set_binding_status(binding_id, ARCHIVED, guard=self._status_guard, expected=expected)
         return self._binding_reply(HTTPStatus.OK, write)
 
     # --- состав и сделки -------------------------------------------------------------
-    def _refuse_in_use(self, binding_id: str) -> None:
+    def _refuse_in_use(self, binding_id: str, action: str) -> None:
         """До транзакции: незакрытые сделки по журналам контуров (другие файлы); состав — ещё и в транзакции."""
         row = self._row(binding_id)
         if row.status == ARCHIVED:
             return
-        reason = in_use_reason(self._view.where([row])[binding_id], self._view.titles)
+        reason = in_use_reason(self._view.where([row])[binding_id], self._view.titles, action)
         if reason is not None:
             raise CatalogRefused(CATALOG_CONFLICT, reason)
 
@@ -312,7 +312,8 @@ class CatalogCommands:
     def _status_guard(self, conn, row, action: str) -> None:
         """В транзакции записи: привязка не в составе ни одного контура."""
         members = [self._view.titles.get(contour, contour)
-                   for contour, member in self._membership(conn, row).items() if member == ACTIVE]
+                   for contour, member in self._membership(conn, row).items()
+                   if member == ACTIVE and contour not in CATALOG_DRIVEN]
         if members:
             raise CatalogRefused(CATALOG_CONFLICT, f"Привязка в составе контура: {', '.join(members)}. "
                                                    "Сначала уберите её из состава.")

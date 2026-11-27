@@ -696,6 +696,22 @@ def _readonly(path: Path):
         yield conn
 
 
+def read_bindings(path: Path | str, ids) -> dict[str, StoredBinding]:
+    """Сторона контура (add-binding-catalog-emulation): привязки любого статуса по ``id`` только на чтение —
+    доведение сделок привязки, ушедшей из активных, после перезапуска процесса. Нет базы или таблицы — ``{}``."""
+    ids = [str(item) for item in ids]
+    path = Path(path)
+    if not ids or not path.exists():
+        return {}
+    marks = ",".join("?" * len(ids))
+    with _readonly(path) as conn:
+        try:
+            rows = conn.execute(f"SELECT * FROM catalog_bindings WHERE binding_id IN ({marks})", ids).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+    return {row["binding_id"]: _binding(row) for row in rows}
+
+
 def read_revision(path: Path | str) -> int | None:
     """Сторона контура (add-binding-catalog-edit): ревизия справочника только на чтение; нет — ``None``."""
     path = Path(path)

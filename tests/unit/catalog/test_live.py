@@ -186,7 +186,7 @@ class RebindRoster:
     def keys(self):
         return {"NGZ6"}
 
-    def rebind(self, catalog, *, everything):
+    def rebind(self, catalog, *, everything, keep=()):
         self.calls.append(("rebind", catalog.revision, everything))
         return self.affected
 

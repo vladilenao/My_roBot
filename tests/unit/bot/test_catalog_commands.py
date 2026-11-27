@@ -173,18 +173,26 @@ def test_confirm_required_for_account_member(env):
 
 def test_archive_rules(env):
     # NG — в составе эмуляции по инструменту; BR — в песочнице и открыта в журнале эмуляции.
+    # Эмуляция состав не держит (add-binding-catalog-emulation): снять и архивировать NG можно.
+    # NG ждёт входа в эмуляции: черновик можно (вход снимет эмуляция), архив — нет.
     card, _ = env.view.get(views.CATALOG_BINDINGS + "/future-ng-macd", {})
-    assert _names(card["_actions"]) == ["edit", "copy"]
-    assert [(item["name"], item["reason"]) for item in card["_disabled"]] == [
-        ("deactivate", "Привязка в составе контура: Эмуляция. Сначала уберите её из состава."),
-        ("archive", "Привязка в составе контура: Эмуляция. Сначала уберите её из состава.")]
-    error = _refused(env, "POST", views.CATALOG_BINDINGS + "/future-ng-macd/archive", {})
-    assert (error.status, error.code) == (409, "CATALOG_CONFLICT") and "Эмуляция" in error.detail
+    assert card["trades_in"] == ["emulation"]
+    assert _names(card["_actions"]) == ["edit", "copy", "deactivate"]
+    assert [item["name"] for item in card["_disabled"]] == ["archive"]
     env.core.record_bindings("sandbox", "sandbox", remove=["future-br-macd"])
+    # Сделку эмуляции черновик не держит — её доведёт эмуляция; архив держит.
+    card, _ = env.view.get(views.CATALOG_BINDINGS + "/future-br-macd", {})
+    assert _names(card["_actions"]) == ["edit", "copy", "deactivate"]
+    assert [(item["name"], item["reason"]) for item in card["_disabled"]] == [
+        ("archive", "У привязки незакрытые сделки: Эмуляция — 1.")]
     error = _refused(env, "POST", views.CATALOG_BINDINGS + "/future-br-macd/archive", {})
     assert error.detail == "У привязки незакрытые сделки: Эмуляция — 1."
+    status, payload, _ = _run(env, "POST", views.CATALOG_BINDINGS + "/future-br-macd/status", {"status": "draft"})
+    assert status == 200 and payload["status"] == "draft"
+    status, payload, _ = _run(env, "POST", views.CATALOG_BINDINGS + "/future-ng-macd/status", {"status": "draft"})
+    assert status == 200 and payload["status"] == "draft"
     # share-sber-flat снята с песочницы, сделок нет — архив проходит.
-    status, payload, _ = _run(env, "POST", SBER_FLAT + "/archive", None, expected=1)
+    status, payload, _ = _run(env, "POST", SBER_FLAT + "/archive", None, expected=3)
     assert status == 200 and payload["status"] == "archived"
     assert _names(payload["_actions"]) == ["copy"] and payload["_disabled"] == []
     assert _refused(env, "PATCH", SBER_FLAT, {"priority": 1}).code == "CATALOG_CONFLICT"
@@ -198,8 +206,8 @@ def test_archive_refused_inside_transaction(env, monkeypatch):
     """Состав проверяется ещё раз в транзакции записи: привязку добавили после проверки журналов."""
     original = env.commands._refuse_in_use
 
-    def late_member(binding_id):
-        original(binding_id)
+    def late_member(binding_id, action):
+        original(binding_id, action)
         env.core.record_bindings("sandbox", "sandbox", add=[Member(binding_id, {"id": binding_id})])
 
     monkeypatch.setattr(env.commands, "_refuse_in_use", late_member)

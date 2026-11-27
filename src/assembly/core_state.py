@@ -28,7 +28,8 @@ from src.catalog.store import ensure_schema as ensure_catalog_schema
 
 CORE_DATABASE_FILE = "core.sqlite3"
 # 2 — справочник инструментов и привязок (add-binding-catalog-store): таблицы catalog_* и history_runs.catalog_json.
-SCHEMA_VERSION = 2
+# 3 — исключения состава эмуляции (add-binding-catalog-emulation): таблица contour_exclusions.
+SCHEMA_VERSION = 3
 NO_ENTRIES = "no_entries"
 CLOSE_ALL = "close_all"
 STOP_MODES = (NO_ENTRIES, CLOSE_ALL)
@@ -202,6 +203,24 @@ class Member:
 
 
 @dataclass(frozen=True)
+class Exclusion:
+    """Инструмент справочника, исключённый из состава контура (add-binding-catalog-emulation, design.md решение 5).
+
+    ``instrument_type`` и ``instrument_key`` — как в справочнике (акция — тикер, фьючерс — семейство);
+    ``remove_mode`` — режим, с которым снят его участник.
+    """
+
+    instrument_type: str
+    instrument_key: str
+    remove_mode: str = NO_ENTRIES
+    created_at: str | None = None
+
+    @property
+    def ref(self) -> tuple[str, str]:
+        return self.instrument_type, self.instrument_key
+
+
+@dataclass(frozen=True)
 class MembershipOutcome:
     """Итог команды состава: ``accepted`` — новое поколение, ``ignored`` — без изменений, ``conflict`` — отказ."""
 
@@ -265,6 +284,16 @@ def _members(conn, contour_id) -> tuple:
     except sqlite3.OperationalError:
         return ()  # база ядра версии до add-contour-membership
     return tuple(_member(row) for row in rows)
+
+
+def _exclusions(conn, contour_id) -> tuple:
+    try:
+        rows = conn.execute("SELECT * FROM contour_exclusions WHERE contour_id=? ORDER BY rowid",
+                            (contour_id,)).fetchall()
+    except sqlite3.OperationalError:
+        return ()  # база ядра до add-binding-catalog-emulation
+    return tuple(Exclusion(row["instrument_type"], row["instrument_key"], row["remove_mode"], row["created_at"])
+                 for row in rows)
 
 
 def _desired(conn, row) -> Desired | None:
@@ -368,6 +397,14 @@ class CoreStateStore:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (contour_id, instrument_key)
                 );
+                CREATE TABLE IF NOT EXISTS contour_exclusions (
+                    contour_id TEXT NOT NULL,
+                    instrument_type TEXT NOT NULL,
+                    instrument_key TEXT NOT NULL,
+                    remove_mode TEXT NOT NULL CHECK(remove_mode IN ('no_entries', 'close_all')),
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (contour_id, instrument_type, instrument_key)
+                );
                 CREATE TABLE IF NOT EXISTS heartbeat (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
                     core_pid INTEGER NOT NULL,
@@ -424,6 +461,11 @@ class CoreStateStore:
     def desired(self, contour_id: str) -> Desired | None:
         with self._connect() as conn:
             return _desired(conn, conn.execute("SELECT * FROM contours WHERE contour_id=?", (contour_id,)).fetchone())
+
+    def exclusions(self, contour_id: str) -> tuple:
+        """Исключённые инструменты справочника контура (add-binding-catalog-emulation) в порядке исключения."""
+        with self._connect() as conn:
+            return _exclusions(conn, contour_id)
 
     # ── Пульс ядра (add-contour-recovery) ──
 
@@ -583,26 +625,31 @@ class CoreStateStore:
         return generation
 
     def record_membership(self, contour_id: str, *, add=(), remove=(), mode: str = NO_ENTRIES,
-                          payload: dict | None = None, expected: int | None = None) -> MembershipOutcome:
+                          payload: dict | None = None, expected: int | None = None, exclude=(), include=(),
+                          action: str | None = None) -> MembershipOutcome:
         """Изменение состава одной транзакцией с одним поколением.
 
         ``add`` — участники ``Member``: новые или возвращаемые из снятия;
         ``remove`` — ключи участников. Ничего не меняется — ``ignored``;
         ``no_entries`` поверх ``close_all`` — ``conflict`` для всей команды.
+        ``exclude`` — ``(вид, ключ)`` инструментов справочника, исключаемых с режимом ``mode``; ``include`` —
+        снимаемые исключения (add-binding-catalog-emulation). ``action`` — имя строки журнала команд.
         """
         if mode not in STOP_MODES:
             raise ValueError(f"Неизвестный режим снятия: {mode!r}")
         add, remove = list(add), list(remove)
+        exclude, include = [tuple(item) for item in exclude], [tuple(item) for item in include]
         payload = payload if payload is not None else {"add": [m.key for m in add], "remove": remove, "mode": mode}
+        action = action or ("remove" if remove else "add")
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 now = _now()
-                self._expect(conn, contour_id, "remove" if remove else "add", payload, expected, now)
+                self._expect(conn, contour_id, action, payload, expected, now)
                 current = _desired(conn, conn.execute("SELECT * FROM contours WHERE contour_id=?",
                                                       (contour_id,)).fetchone())
-                outcome = self._membership(conn, contour_id, current, add, remove, mode, now)
-                self._log(conn, contour_id, "remove" if remove else "add", payload, outcome.generation or None,
+                outcome = self._membership(conn, contour_id, current, add, remove, mode, now, exclude, include)
+                self._log(conn, contour_id, action, payload, outcome.generation or None,
                           outcome.outcome, outcome.reason or None, now)
                 conn.commit()
             except BaseException:
@@ -610,7 +657,30 @@ class CoreStateStore:
                 raise
         return outcome
 
-    def _membership(self, conn, contour_id, current, add, remove, mode, now) -> MembershipOutcome:
+    @staticmethod
+    def _exclusion_changes(conn, contour_id, exclude, include, mode, now) -> int:
+        """Исключения в транзакции состава: новые и со сменой режима записываются, снятые удаляются."""
+        if not exclude and not include:
+            return 0
+        current = {item.ref: item for item in _exclusions(conn, contour_id)}
+        changed = 0
+        for ref in exclude:
+            old = current.get(ref)
+            if old is not None and old.remove_mode == mode:
+                continue
+            conn.execute("""INSERT INTO contour_exclusions(contour_id,instrument_type,instrument_key,remove_mode,
+                created_at) VALUES(?,?,?,?,?) ON CONFLICT(contour_id,instrument_type,instrument_key)
+                DO UPDATE SET remove_mode=excluded.remove_mode""", (contour_id, ref[0], ref[1], mode, now))
+            changed += 1
+        for ref in include:
+            if ref in current:
+                conn.execute("DELETE FROM contour_exclusions WHERE contour_id=? AND instrument_type=? "
+                             "AND instrument_key=?", (contour_id, ref[0], ref[1]))
+                changed += 1
+        return changed
+
+    def _membership(self, conn, contour_id, current, add, remove, mode, now, exclude=(), include=()
+                    ) -> MembershipOutcome:
         if current is None or not current.running:
             return MembershipOutcome(CONFLICT, 0 if current is None else current.generation,
                                      "контур не работает" if current is None else "контур останавливается")
@@ -636,7 +706,8 @@ class CoreStateStore:
             elif old.remove_mode == CLOSE_ALL and mode == NO_ENTRIES:
                 return MembershipOutcome(CONFLICT, current.generation,
                                          f"{old.name} уже закрывается, режим без входов не вернуть")
-        if not changes:
+        excluded = self._exclusion_changes(conn, contour_id, exclude, include, mode, now)
+        if not changes and not excluded:
             return MembershipOutcome(IGNORED, current.generation)
         generation = current.generation + 1
         for member in changes:

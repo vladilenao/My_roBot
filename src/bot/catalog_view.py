@@ -102,17 +102,27 @@ def _disabled(name: str, title: str, reason: str) -> dict:
     return {"name": name, "title": title, "reason": reason}
 
 
-def in_use_reason(where: Mapping[str, dict], titles: Mapping[str, str]) -> str | None:
-    """Почему привязку нельзя снять в черновик или в архив: состав, незакрытые сделки, нечитаемый журнал."""
-    members = [titles.get(contour, contour) for contour, info in where.items() if info.get("member") == ACTIVE]
+DEACTIVATE, ARCHIVE = "deactivate", "archive"
+# Контуры, чей состав задаёт справочник (add-binding-catalog-emulation, design.md решение 7): участие в составе
+# переходы статусов не держит, а снятую в черновик привязку контур доводит сам.
+CATALOG_DRIVEN = (EMULATION,)
+
+
+def in_use_reason(where: Mapping[str, dict], titles: Mapping[str, str], action: str = ARCHIVE) -> str | None:
+    """Почему привязку нельзя снять в черновик (``deactivate``) или в архив (``archive``): состав контура на брокере,
+    незакрытые сделки, нечитаемый журнал. Эмуляция состав не держит; её сделки и журнал не держат черновик."""
+    ignored = CATALOG_DRIVEN if action == DEACTIVATE else ()
+    members = [titles.get(contour, contour) for contour, info in where.items()
+               if info.get("member") == ACTIVE and contour not in CATALOG_DRIVEN]
     if members:
         return f"Привязка в составе контура: {', '.join(members)}. Сначала уберите её из состава."
     broken = [titles.get(contour, contour) for contour, info in where.items()
-              if info.get("journal") == JOURNAL_UNAVAILABLE]
+              if info.get("journal") == JOURNAL_UNAVAILABLE and contour not in ignored]
     if broken:
         return f"Журнал контура не читается ({', '.join(broken)}): нельзя проверить, что сделок нет."
     trades = [f"{titles.get(contour, contour)} — {(info.get('open') or 0) + (info.get('pending') or 0)}"
-              for contour, info in where.items() if (info.get("open") or 0) + (info.get("pending") or 0)]
+              for contour, info in where.items()
+              if (info.get("open") or 0) + (info.get("pending") or 0) and contour not in ignored]
     if trades:
         return f"У привязки незакрытые сделки: {', '.join(trades)}."
     return None
@@ -151,10 +161,10 @@ def binding_rules(item: StoredBinding, where: Mapping[str, dict], *, instrument_
         else:
             disabled.append(_disabled("activate", "Сделать активной", "Инструмент в архиве: сначала верните его."))
     if item.status != ARCHIVED:
-        reason = in_use_reason(where, titles)
-        changes = ([("deactivate", "Снять в черновик", "/status", {"status": DRAFT})] if item.status == ACTIVE
-                   else []) + [("archive", "В архив", "/archive", {})]
+        changes = ([(DEACTIVATE, "Снять в черновик", "/status", {"status": DRAFT})] if item.status == ACTIVE
+                   else []) + [(ARCHIVE, "В архив", "/archive", {})]
         for name, title, tail, body in changes:
+            reason = in_use_reason(where, titles, name)
             if reason is None:
                 actions.append(_action(name, title, "POST", href + tail, body))
             else:

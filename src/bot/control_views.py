@@ -144,13 +144,18 @@ def emulation_actions(*, alive: bool, mode: str | None, can_start: bool) -> tupl
     return ("start",) if can_start else ()
 
 
-def member_actions(*, changeable: bool, active: bool, remove_mode: str | None) -> tuple[str, ...]:
-    """Команды одного участника; ``changeable`` — эмуляция принимает команды состава."""
+def member_actions(*, changeable: bool, active: bool, remove_mode: str | None, excluded: bool = True
+                   ) -> tuple[str, ...]:
+    """Команды одного участника; ``changeable`` — эмуляция принимает команды состава.
+
+    ``excluded`` — инструмент снятого участника исключён (add-binding-catalog-emulation): только тогда его можно
+    вернуть; снятый переходом или справочником участник при ``no_entries`` можно лишь закрыть."""
     if not changeable:
         return ()
     if active:
         return ("remove", "remove-close-all")
-    return ("remove-close-all", "restore") if remove_mode == NO_ENTRIES else ("restore",)
+    close = ("remove-close-all",) if remove_mode == NO_ENTRIES else ()
+    return close + (("restore",) if excluded else ())
 
 
 def run_actions(state: str) -> tuple[str, ...]:
@@ -167,14 +172,25 @@ def _action(name: str, title: str, method: str, href: str, body: dict | None = N
     return action
 
 
-def emulation_action_list(names) -> list[dict]:
+def emulation_action_list(names, excluded=None) -> list[dict]:
+    """Действия эмуляции; ``excluded`` — ключи исключённых инструментов (add-binding-catalog-emulation): тело
+    ``add-instruments`` — их возврат. Без ``excluded`` — прежнее пустое тело формы."""
     table = {
         "start": ("Запустить эмуляцию", "PUT", EMULATION_TARGET, {"mode": MODE_ON}),
         "stop": ("Остановить, сделки доживают", "PUT", EMULATION_TARGET, {"mode": NO_ENTRIES}),
         "stop-close-all": ("Остановить и закрыть всё", "PUT", EMULATION_TARGET, {"mode": CLOSE_ALL}),
-        "add-instruments": ("Добавить инструменты", "POST", EMULATION_INSTRUMENTS, {"instruments": []}),
+        "add-instruments": ("Добавить инструменты", "POST", EMULATION_INSTRUMENTS, {"instruments": []})
+        if excluded is None else ("Вернуть исключённые", "POST", EMULATION_INSTRUMENTS,
+                                  {"instruments": list(excluded)}),
     }
     return [_action(name, *table[name]) for name in names]
+
+
+def exclusion_action_list(key: str, changeable: bool) -> list[dict]:
+    """Действие исключённого инструмента справочника: вернуть его в эмуляцию."""
+    if not changeable:
+        return []
+    return [_action("restore", "Вернуть в эмуляцию", "POST", EMULATION_INSTRUMENTS, {"instruments": [key]})]
 
 
 def member_action_list(name: str, names) -> list[dict]:

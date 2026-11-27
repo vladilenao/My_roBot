@@ -176,7 +176,7 @@ class FakeCore:
         return self
 
     def run_contour(self, instruments, *, kind, control=None, source="", command="", core_state=None,
-                    next_launch=None, resolve=None, recovery=None):
+                    next_launch=None, resolve=None, recovery=None, composer=None):
         if FakeCore.run_error is not None:
             raise FakeCore.run_error
         assert kind == "emulation" and [item.ticker for item in instruments] == ["SBER"]

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Callable
 
 from src.assembly.contracts import contracts_from_payload, instrument_from_payload
-from src.assembly.core_state import CLOSE_ALL, read_desired
+from src.assembly.core_state import CLOSE_ALL, NO_ENTRIES, read_desired
 from src.assembly.pulse import LINK_LOST, LINK_OK
 from src.instruments.model import instrument_key
 from src.logging_setup import get_logger
@@ -99,6 +99,9 @@ class ContourControl:
         self._catalog = catalog
         # Инструменты, получившие привязку с новым ТФ: прогрев и обзор заново, ключ → состояние.
         self._rewarm: dict[str, dict] = {}
+        # Привязки вне активных справочника, чьи сделки контур доводит (add-binding-catalog-emulation, решение 6):
+        # ``id`` → (вид, ключ справочника, привязка).
+        self._draining: dict[str, tuple] = {}
 
     @property
     def core_link(self) -> str:
@@ -132,6 +135,7 @@ class ContourControl:
         if desired is not None:
             self._apply(desired)
             self._apply_members(desired)
+        self._adopt_draining()
         self._remainder = self._count()
         self._write_status()
 
@@ -157,6 +161,7 @@ class ContourControl:
         """Конец завершения тика: убранные без сделок выходят из состава; пустой остаток завершает остановку."""
         self._last_tick_at = _now()
         self._retire_drained()
+        self._retire_draining()
         self._remainder = self._count()
         if self._mode is not None and self._state != STOPPED and self._remainder == (0, 0):
             self._state = STOPPED
@@ -202,7 +207,11 @@ class ContourControl:
         if self._catalog is None or self._roster is None:
             return
         update = self._catalog.poll()
-        changed = () if update is None else self._roster.rebind(update.catalog, everything=True)
+        if update is not None:
+            self._note_draining(update)
+        changed = () if update is None else self._roster.rebind(update.catalog, everything=True,
+                                                                keep=tuple(self._draining.values()))
+        self._hold_draining()
         for instrument, new_timeframe in changed:
             key = instrument_key(instrument)
             if new_timeframe:
@@ -213,6 +222,77 @@ class ContourControl:
                 self._roster.warm(instrument)
         if self._rewarm:
             self._progress_rewarm()
+
+    # ── Доведение сделок привязки, ушедшей из активных (add-binding-catalog-emulation, design.md решение 6) ──
+
+    def _open_assignments(self) -> set[str]:
+        found = getattr(self._manager, "open_assignments", None)
+        return set(found()) if callable(found) else set()
+
+    def _note_draining(self, update) -> None:
+        """Новая ревизия: ушедшие из активных привязки с незакрытыми сделками доводятся; вернувшиеся — торгуют."""
+        index = update.catalog.index()
+        for binding_id in [key for key in self._draining if key in index]:
+            self._draining.pop(binding_id)
+            if self._manager is not None:
+                self._manager.stop_assignment(binding_id, None)
+            log.info("Контур %s: привязка %s снова активна — входы разрешены", self._contour_id, binding_id)
+        gone = [key for key in update.before.index() if key not in index and key not in self._draining]
+        if not gone:
+            return
+        open_ids = self._open_assignments()
+        before = update.before.index()
+        for binding_id in gone:
+            if binding_id in open_ids:
+                self._draining[binding_id] = before[binding_id]
+                log.info("Контур %s: привязка %s ушла из активных справочника — входов нет, сделки доводятся",
+                         self._contour_id, binding_id)
+
+    def _hold_draining(self) -> None:
+        if self._manager is None:
+            return
+        for binding_id in self._draining:
+            # Повтор каждый тик идемпотентен: вход мог исполниться до снятия.
+            self._manager.stop_assignment(binding_id, NO_ENTRIES)
+
+    def _adopt_draining(self) -> None:
+        """Старт процесса: привязки открытых сделок вне словарей бота читаются из справочника любого статуса."""
+        if self._roster is None or self._manager is None or not hasattr(self._roster, "assignment_ids"):
+            return
+        missing = sorted(self._open_assignments() - self._roster.assignment_ids())
+        if not missing:
+            return
+        from src.catalog.store import read_bindings
+
+        try:
+            rows = read_bindings(self._core_db, missing)
+        except sqlite3.Error as exc:
+            log.warning("Контур %s: привязки открытых сделок не прочитаны (%s)", self._contour_id, type(exc).__name__)
+            return
+        for binding_id in missing:
+            row = rows.get(binding_id)
+            if row is None:
+                log.warning("Контур %s: привязки %s открытой сделки нет в справочнике — сделку ведёт план",
+                            self._contour_id, binding_id)
+                continue
+            entry = (row.instrument_type, row.instrument_key, row.assignment())
+            self._draining[binding_id] = entry
+            self._roster.keep(*entry)
+            log.info("Контур %s: привязка %s (%s) доводит сделки — входов нет", self._contour_id, binding_id,
+                     row.status)
+        self._hold_draining()
+
+    def _retire_draining(self) -> None:
+        if not self._draining or self._manager is None:
+            return
+        for binding_id, (kind, key, _) in list(self._draining.items()):
+            if self._manager.contour_remainder(assignment_id=binding_id) != (0, 0):
+                continue
+            self._draining.pop(binding_id)
+            if self._roster is not None and hasattr(self._roster, "drop"):
+                self._roster.drop(kind, key, binding_id)
+            self._manager.stop_assignment(binding_id, None)
+            log.info("Контур %s: привязка %s довела сделки и ушла из торговли", self._contour_id, binding_id)
 
     def _progress_rewarm(self) -> None:
         now = self._clock()
@@ -342,6 +422,7 @@ class ContourControl:
             "catalog_revision": self.catalog_revision,
             "members": [{"key": key, "name": entry["member"].name, "state": entry["state"]}
                         for key, entry in self._members.items()],
+            "draining_bindings": sorted(self._draining),
         }
         with self._status_lock:
             self._snapshot = snapshot

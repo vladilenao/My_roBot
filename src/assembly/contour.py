@@ -328,7 +328,31 @@ class _Roster:
         """Требования привязок новой ревизии считаются заново (add-binding-catalog-edit)."""
         self._bot.forget_bindings(ids)
 
-    def rebind(self, catalog, *, everything: bool) -> list[tuple[object, bool]]:
+    def assignment_ids(self) -> set[str]:
+        """``id`` привязок в словарях бота (add-binding-catalog-emulation)."""
+        bot = self._bot
+        return {item.id for items in (*bot._share_strategies.values(), *bot._future_strategies.values())
+                for item in items}
+
+    def keep(self, kind: str, key: str, assignment) -> None:
+        """Привязка вне активных снимка остаётся в словарях бота, пока эмуляция доводит её сделки."""
+        target = self._bot._share_strategies if kind == "share" else self._bot._future_strategies
+        items = target.setdefault(key, [])
+        if all(item.id != assignment.id for item in items):
+            items.append(assignment)
+            self.forget({assignment.id})
+
+    def drop(self, kind: str, key: str, binding_id: str) -> None:
+        """Доведённая привязка уходит из словарей бота."""
+        target = self._bot._share_strategies if kind == "share" else self._bot._future_strategies
+        items = [item for item in target.get(key, []) if item.id != binding_id]
+        if items:
+            target[key] = items
+        else:
+            target.pop(key, None)
+        self.forget({binding_id})
+
+    def rebind(self, catalog, *, everything: bool, keep=()) -> list[tuple[object, bool]]:
         """Новая ревизия справочника в словарях бота (add-binding-catalog-edit, design.md решение 8).
 
         Кэши требований изменённых привязок сбрасываются. Возвращает инструменты состава, чьи привязки
@@ -340,7 +364,7 @@ class _Roster:
         before = {instrument_key(item): {a.timeframe for a in bot._strategies_for(item)} for item in bot._instruments}
         assigned = {instrument_key(item): list(bot._strategies_for(item)) for item in bot._instruments}
         changed = replace_assignments((bot._share_strategies, bot._future_strategies), catalog,
-                                      everything=everything)
+                                      everything=everything, keep=keep)
         self.forget(changed)
         affected = []
         for item in bot._instruments:

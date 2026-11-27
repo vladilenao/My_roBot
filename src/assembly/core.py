@@ -364,6 +364,14 @@ def _start_live_ingestion(data_cache, demand, client_provider, early=None, *, ti
     return poller, worker
 
 
+def _sync_composition(composer) -> None:
+    """Сверка состава эмуляции в надзоре: сбой не роняет надзор, повтор — на следующем круге по правилам сверщика."""
+    try:
+        composer.sync()
+    except Exception as exc:  # noqa: BLE001 — сверка не должна останавливать надзор процесса
+        log.warning("Сверка состава эмуляции не выполнена: %s", type(exc).__name__)
+
+
 def _normalized(item):
     from src.instruments import normalize_instrument
     return item if isinstance(item, Instrument) else normalize_instrument(item)
@@ -540,7 +548,7 @@ class LiveCore:
 
     def run_contour(self, instruments, *, kind: str, control=None, source: str = "", command: str = "",
                     core_state=None, next_launch=None, resolve=None, process_factory=None,
-                    poll_secs: float = 1.0, recovery=None) -> int:
+                    poll_secs: float = 1.0, recovery=None, composer=None) -> int:
         """Цикл ядра: прогрев один раз, затем запуск процесса контура и надзор (add-contour-process, add-control-api).
 
         После выхода процесса ``next_launch`` ждёт следующую команду запуска и
@@ -552,6 +560,9 @@ class LiveCore:
         ``recovery`` — план старта ядра (add-contour-recovery): первый процесс
         подхватывается живым (``adopt``) или поднимается по желаемому без
         нового поколения (``autostart``).
+
+        ``composer`` — сверка состава эмуляции со справочником (add-binding-catalog-emulation): между командами
+        состава надзор сверяет состав, а команды состава становятся исключениями и возвратом инструментов.
         """
         import time
 
@@ -570,6 +581,14 @@ class LiveCore:
         self.start_clusters()
         if waiter is not None:
             waiter()
+        if composer is not None:
+            def added(items):
+                # Как у прежней команды add: сопровождение и паттерны нового инструмента — сразу.
+                poller.add_instruments(items)
+                if self._pattern_trigger is not None:
+                    self._pattern_trigger.add_pairs(_pattern_pairs(items, self.catalog))
+
+            composer.on_added = added
         process = None
         try:
             while True:
@@ -585,10 +604,13 @@ class LiveCore:
                         core_state=core_state, process_factory=process_factory,
                         desired=core_state.desired(kind) if recorded and core_state is not None else None)
                 recovery = None
+                if composer is not None:
+                    composer.reset()
                 self._supervise(process, kind=kind, control=control, poll_secs=poll_secs,
                                 membership=lambda command: self._membership_command(
                                     command, kind=kind, control=control, core_state=core_state, poller=poller,
-                                    resolve=resolve))
+                                    resolve=resolve, composer=composer),
+                                idle=None if composer is None else lambda: _sync_composition(composer))
                 launch = None if next_launch is None else next_launch()
                 if launch is None:
                     while True:
@@ -699,14 +721,22 @@ class LiveCore:
             control.mark_process(pid)
         return process
 
-    def _membership_command(self, command, *, kind, control, core_state, poller, resolve) -> None:
-        """Команда состава в главном потоке: разрешение, карточки, желаемое, потребности ядра."""
+    def _membership_command(self, command, *, kind, control, core_state, poller, resolve, composer=None) -> None:
+        """Команда состава в главном потоке: разрешение, карточки, желаемое, потребности ядра.
+
+        Со сверщиком справочника (add-binding-catalog-emulation) ``add`` — возврат исключённых инструментов,
+        ``remove`` — исключение."""
         from src.assembly.core_state import RevisionChanged
 
         if core_state is None:
             control.answer_membership(command, 409, {"code": "NOT_RUNNING", "message": "Нет базы ядра."})
             return
         try:
+            if composer is not None:
+                outcome = (composer.include(command.add, command.expected) if command.add
+                           else composer.exclude(command.remove, command.mode, command.expected))
+                control.answer_membership(command, outcome.status, outcome.payload)
+                return
             self._change_members(command, kind=kind, control=control, core_state=core_state, poller=poller,
                                  resolve=resolve)
         except RevisionChanged as exc:
@@ -765,11 +795,11 @@ class LiveCore:
             "code": "INSTRUMENTS_REJECTED", "message": "Состав не изменён.",
             "rejections": [{"token": token, "reason": reason} for token, reason in rejections]})
 
-    def _supervise(self, process, *, kind, control, poll_secs, membership=None) -> None:
+    def _supervise(self, process, *, kind, control, poll_secs, membership=None, idle=None) -> None:
         """Пока процесс жив: первое подтверждение курсора ленты переводит контур в ``running``.
 
         Вместо паузы главный поток ждёт команду состава и разбирает её здесь
-        (add-contour-membership).
+        (add-contour-membership); между командами — ``idle`` (сверка состава со справочником).
         """
         import time
         from datetime import datetime, timezone
@@ -783,6 +813,8 @@ class LiveCore:
                 saved = self.market_store.consumer_checkpoint(consumer)
                 if saved is not None and _after(saved["acknowledged_at"], started):
                     control.mark_contour_running()
+            if idle is not None and process.running:
+                idle()
             command = control.next_membership(poll_secs) if control is not None else None
             if command is None:
                 if control is None:

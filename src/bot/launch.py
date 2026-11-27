@@ -393,7 +393,9 @@ def describe_choice(chosen: Chosen) -> str:
 
 
 def equivalent_command(request: LaunchRequest, chosen: list[Chosen]) -> str:
-    """Тело ``PUT /api/v1/emulation/target``, повторяющее запуск эмуляции; контракты — коротким именем."""
+    """Тело ``PUT /api/v1/emulation/target``, повторяющее запуск эмуляции.
+
+    Состав эмуляции задаёт справочник (add-binding-catalog-emulation): повтор запуска — ``{"mode": "on"}``."""
     import json
 
-    return json.dumps({"mode": "on", "instruments": [item.name for item in chosen]}, ensure_ascii=False)
+    return json.dumps({"mode": "on"}, ensure_ascii=False)
