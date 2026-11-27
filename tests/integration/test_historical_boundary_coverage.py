@@ -12,6 +12,7 @@ from src.assembly.history_runs import prepare_import
 from src.assembly import contour
 from src.api.emulator_client import EmulatorClientProvider
 from src.catalog import BindingCatalog
+from tests.unit.catalog.support import STARTER
 from src.bot import TradingBot
 from src.strategies.contracts import Assignment, Decision, SignalType
 from src.history.contract_lifecycle import ConstantContractLifecycle
@@ -91,7 +92,7 @@ def historical_run(path, monkeypatch, future_price, *, calendar=False, drop_tail
     monkeypatch.setattr(run, "setup_logging", lambda **kw: None)
     monkeypatch.setattr(contour, "_token_client_context", lambda: pytest.fail("боевой API"))
     assignments = {"NG": [Assignment("entry", "macd_rsi_stoch", "atr_trend", "raw", timeframe="1m")]}
-    monkeypatch.setattr(run, "BINDING_CATALOG", BindingCatalog.from_mappings({}, assignments))
+    monkeypatch.setattr(run, "_CATALOG", BindingCatalog.from_mappings({}, assignments, profiles=STARTER.profiles))
     monkeypatch.setattr(run, "_strategy_map", lambda: {"macd_rsi_stoch": object()})
     monkeypatch.setattr(contour, "_strategy_map", lambda: {"macd_rsi_stoch": object()})
     monkeypatch.setattr(run, "_warmup_bars", lambda: 2)

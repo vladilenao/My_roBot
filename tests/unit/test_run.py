@@ -67,7 +67,9 @@ class TestSmokeCommands:
 
         assert loaded["bundled_file"].name == "default.toml"
         assert loaded["config_file"].name == "missing-robot.toml"
-        assert capsys.readouterr().out == "Конфигурация по умолчанию загружена.\n"
+        assert capsys.readouterr().out == ("Конфигурация по умолчанию загружена.\n"
+                                           "Стартовый набор справочника загружен: инструментов 23, привязок 88, "
+                                           "профилей 7.\n")
 
     def test_unrecognized_arguments_are_not_smoke_commands(self):
         assert not run._run_smoke_command(["--no-prompt"])

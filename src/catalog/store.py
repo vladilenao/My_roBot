@@ -130,6 +130,34 @@ class CatalogRefused(CatalogError):
         self.code, self.detail = code, detail
 
 
+IMPORT_REJECTED = "IMPORT_REJECTED"
+
+
+class LoadRefused(CatalogRefused):
+    """Применение загрузки отклонено (add-binding-catalog-export): отказы записей или нет подтверждения; ``plan`` —
+    тот же план, что у проверки; ничего не записано."""
+
+    def __init__(self, code: str, plan, revision: int) -> None:
+        if code == IMPORT_REJECTED:
+            first = plan.rejected[0]
+            more = f" и ещё {len(plan.rejected) - 1}" if len(plan.rejected) > 1 else ""
+            detail = (f"Загрузка не применена: отказов {len(plan.rejected)} — {first.ref}: {first.reason}{more}. "
+                      "Справочник не изменён.")
+        else:
+            detail = "Загрузка меняет привязки реального счёта: повторите с confirm: true."
+        super().__init__(code, detail)
+        self.plan, self.revision = plan, revision
+
+
+@dataclass(frozen=True)
+class LoadResult:
+    """Итог загрузки: план, ревизия справочника после (при проверке — текущая), записан ли план."""
+
+    plan: Any
+    revision: int
+    applied: bool
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Таблицы справочника в открытой базе ядра; повторный вызов ничего не меняет.
 
@@ -381,9 +409,8 @@ def _snapshot(conn, drafts: frozenset[str] = frozenset()) -> BindingCatalog:
         CatalogInstrument(item.key, item.instrument_type, item.timeframe,
                           tuple(bindings.get((item.instrument_type, item.key), ())))
         for item in map(_instrument, conn.execute(_INSTRUMENTS).fetchall()) if item.status == ACTIVE)
-    # Профилей в базе нет (таблицы нет или импорт ещё впереди) — снимок отвечает профилями конфигурации.
-    rows = _profile_rows(conn)
-    profiles = tuple(item.profile() for item in rows if item.status == ACTIVE) if rows else None
+    # Профилей в базе нет (таблицы нет или импорт ещё впереди) — снимок без профилей: проверка его отклонит.
+    profiles = tuple(item.profile() for item in (_profile_rows(conn) or ()) if item.status == ACTIVE)
     return BindingCatalog(instruments, state.revision, profiles)
 
 
@@ -465,7 +492,7 @@ class CatalogStore:
                 state = _state(conn.execute("SELECT * FROM catalog_state WHERE id=1").fetchone())
                 if state is not None:
                     counts = self._counts(conn)
-                    if counts[2] or not catalog.profile_list():
+                    if counts[2] or not catalog.profiles:
                         conn.rollback()
                         return ImportOutcome(False, state.revision, counts[0], counts[1])
                     # База К1–К3: профилей нет — импорт профилей отдельной ревизией (add-binding-catalog-profiles).
@@ -511,7 +538,7 @@ class CatalogStore:
     def _import_profiles(self, conn, catalog: BindingCatalog, revision: int, now: str) -> int:
         """Профили снимка конфигурации — ``active``, ревизия профиля ``1``, журнал ``create`` с источником ``config``."""
         positions: dict[str, int] = {}
-        for item in catalog.profile_list():
+        for item in catalog.profiles:
             position = positions[item.kind] = positions.get(item.kind, -1) + 1
             row = StoredProfile(item.kind, item.name, item.profile_type, dict(item.parameters), ACTIVE, position, 1,
                                 revision, now, now)
@@ -774,6 +801,104 @@ class CatalogStore:
                 row = updated
         return CatalogWrite(row, tx.revision, tx.logged)
 
+    # --- загрузка файла (add-binding-catalog-export, design.md решения 2–3) -------------------
+    def load_document(self, document, *, rules, expected: int | None = None, apply: bool = False,
+                      confirm: bool = False) -> "LoadResult":
+        """План загрузки «как в файле» в транзакции записи; ``apply`` — записать его, если отказов нет и
+        подтверждение дано. Проверка (``apply=False``) ничего не пишет. Отказы при применении — ``LoadRefused``."""
+        from src.catalog.load import plan_load
+
+        refusal = None
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                state = _state(conn.execute("SELECT * FROM catalog_state WHERE id=1").fetchone())
+                if state is None:
+                    raise CatalogMissing("Справочника ещё нет: его импортирует ядро при старте робота.")
+                if expected is not None and expected != state.revision:
+                    raise CatalogConflict(expected, state.revision)
+                revision, now = state.revision + 1, _now()
+                plan = plan_load(conn, document, rules=rules, now=now, revision=revision)
+                if apply and plan.rejected:
+                    refusal = LoadRefused(IMPORT_REJECTED, plan, state.revision)
+                elif apply and plan.confirm and not confirm and plan.changes:
+                    refusal = LoadRefused(CONFIRM_REQUIRED, plan, state.revision)
+                if refusal is not None or not apply or not plan.changes:
+                    conn.rollback()
+                    result = LoadResult(plan, state.revision, False)
+                else:
+                    self._write_plan(conn, plan, document, revision, now)
+                    conn.execute("UPDATE catalog_state SET revision=?, updated_at=? WHERE id=1", (revision, now))
+                    conn.commit()
+                    result = LoadResult(plan, revision, True)
+            except BaseException:
+                conn.rollback()
+                raise
+        if refusal is not None:
+            raise refusal
+        return result
+
+    def _write_plan(self, conn, plan, document, revision: int, now: str) -> None:
+        """Строки плана, порядок новых записей, журнал: запись на сущность и ``import`` справочника."""
+        from src.catalog.load import BINDING, INSTRUMENT
+
+        def log(change) -> None:
+            self._log(conn, revision, change.log, change.entity, change.ref, change.before, change.after, SOURCE_API,
+                      now, f"{change.message} (загрузка из файла)")
+
+        # Профили: новые — последними в своём виде, в порядке файла.
+        for kind in PROFILE_KINDS:
+            last = conn.execute("SELECT MAX(position) FROM catalog_profiles WHERE profile_kind=?",
+                                (kind,)).fetchone()[0]
+            position = -1 if last is None else int(last)
+            for change in plan.changes:
+                if change.entity != kind:
+                    continue
+                row = change.row
+                if row.position < 0:
+                    position += 1
+                    row = replace(row, position=position)
+                _put_profile(conn, row)
+                log(change)
+        # Инструменты: акции, затем фьючерсы; новые — в конце своего типа, порядок существующих прежний.
+        existing = [_instrument(row) for row in conn.execute(_INSTRUMENTS).fetchall()]
+        new = [change for change in plan.changes if change.entity == INSTRUMENT and change.row.position < 0]
+        ordered = [(item.instrument_type, item.key) for kind in INSTRUMENT_TYPES for item in
+                   [*(row for row in existing if row.instrument_type == kind),
+                    *(change.row for change in new if change.row.instrument_type == kind)]]
+        positions = {key: number for number, key in enumerate(ordered)}
+        writer = CatalogWriter(conn, revision, now)
+        for change in plan.changes:
+            if change.entity == INSTRUMENT:
+                row = change.row
+                writer.put_instrument(replace(row, position=positions[(row.instrument_type, row.key)]))
+                log(change)
+        for item in existing:
+            if positions[(item.instrument_type, item.key)] != item.position:
+                conn.execute("UPDATE catalog_instruments SET position=? WHERE instrument_type=? AND instrument_key=?",
+                             (positions[(item.instrument_type, item.key)], item.instrument_type, item.key))
+        # Привязки: новые — последними у своего инструмента, в порядке файла.
+        last: dict[tuple[str, str], int] = {}
+        for change in plan.changes:
+            if change.entity != BINDING:
+                continue
+            row = change.row
+            if row.position < 0:
+                key = (row.instrument_type, row.instrument_key)
+                if key not in last:
+                    found = conn.execute("SELECT MAX(position) FROM catalog_bindings WHERE instrument_type=? AND "
+                                         "instrument_key=?", key).fetchone()[0]
+                    last[key] = -1 if found is None else int(found)
+                last[key] += 1
+                row = replace(row, position=last[key])
+            writer.put_binding(row)
+            log(change)
+        summary = plan.summary()
+        self._log(conn, revision, IMPORT, CATALOG_ENTITY, CATALOG_ENTITY, None,
+                  {"source": "file", "document": document.info(), "summary": summary}, SOURCE_API, now,
+                  f"Загрузка справочника из файла: добавлено {summary['added']}, изменено {summary['changed']}, "
+                  f"в архив {summary['archived']}, из архива {summary['restored']}")
+
     def profiles(self) -> list[StoredProfile]:
         """Все профили любого статуса в порядке справочника (управление, затем фильтры)."""
         with self._connect() as conn:
@@ -809,6 +934,19 @@ class CatalogStore:
         ``CatalogMissing``."""
         with self._connect() as conn, _reading(conn):
             return _snapshot(conn, frozenset(drafts))
+
+    def export(self, *, robot_version: str) -> dict:
+        """Файл выгрузки справочника целиком одной транзакцией чтения (add-binding-catalog-export)."""
+        from src.catalog.document import export_document
+
+        with self._connect() as conn, _reading(conn):
+            state = _state(conn.execute("SELECT * FROM catalog_state WHERE id=1").fetchone())
+            if state is None:
+                raise CatalogMissing("Справочника ещё нет: его импортирует ядро при старте робота.")
+            instruments = [_instrument(row) for row in conn.execute(_INSTRUMENTS).fetchall()]
+            bindings = [_binding(row) for row in conn.execute(_BINDINGS).fetchall()]
+            profiles = _profile_rows(conn) or []
+        return export_document(state, instruments, bindings, profiles, robot_version=robot_version)
 
     def contents(self) -> tuple[CatalogState | None, list[StoredInstrument], list[StoredBinding]]:
         """Состояние, все инструменты и все привязки (любых статусов) одной транзакцией — для API."""
@@ -1022,39 +1160,3 @@ class StoredCatalogSource:
         validate_catalog(catalog, profiles=self._profiles, timeframes=self._timeframes,
                          triple_screen_multiplier=self._multiplier, path=self.path.name)
         return catalog
-
-
-# --- расхождение с конфигурацией (design.md решение 3) --------------------------
-ADDED, REMOVED, CHANGED = "added", "removed", "changed"
-
-
-def compare_catalogs(config: BindingCatalog, stored: BindingCatalog) -> list[dict]:
-    """Различия снимка конфигурации со справочником, без учёта порядка.
-
-    ``added`` — есть в конфигурации, нет в справочнике; ``removed`` — наоборот; ``changed`` — поля или
-    инструмент разные. Инструменты сравниваются по типу, ключу и ТФ по умолчанию.
-    """
-    differences: list[dict] = []
-    ours = {(item.instrument_type, item.key): item.timeframe for item in config.instruments}
-    theirs = {(item.instrument_type, item.key): item.timeframe for item in stored.instruments}
-    for key in [*ours, *(key for key in theirs if key not in ours)]:
-        change = ADDED if key not in theirs else REMOVED if key not in ours else \
-            CHANGED if ours[key] != theirs[key] else None
-        if change is not None:
-            differences.append({"instrument": instrument_ref(*key), "change": change})
-    ours_b, theirs_b = config.index(), stored.index()
-    for binding_id in [*ours_b, *(item for item in theirs_b if item not in ours_b)]:
-        change = ADDED if binding_id not in theirs_b else REMOVED if binding_id not in ours_b else \
-            CHANGED if ours_b[binding_id] != theirs_b[binding_id] else None
-        if change is not None:
-            differences.append({"binding": binding_id, "change": change})
-    # Профили (add-binding-catalog-profiles): по типу и параметрам, без ревизии; снимок без профилей не сравнивается.
-    if stored.profiles is not None:
-        ours_p = {item.ref: (item.profile_type, dict(item.parameters)) for item in config.profile_list()}
-        theirs_p = {item.ref: (item.profile_type, dict(item.parameters)) for item in stored.profiles}
-        for ref in [*ours_p, *(item for item in theirs_p if item not in ours_p)]:
-            change = ADDED if ref not in theirs_p else REMOVED if ref not in ours_p else \
-                CHANGED if ours_p[ref] != theirs_p[ref] else None
-            if change is not None:
-                differences.append({"profile": ref, "change": change})
-    return differences

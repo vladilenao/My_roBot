@@ -11,7 +11,7 @@ from functools import partial
 import pytest
 from t_tech.invest import schemas as s
 
-from src.config import BINDING_CATALOG
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.broker_contour.tinvest.account import account_by_id
 from src.broker_contour.tinvest.admission import NO_DERIVATIVES, read_facts
 from src.account.fee_probes import FeeProbes, read_fee_probes

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 
-from src.config import BINDING_CATALOG
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly.broker_supervisor import BrokerContourSupervisor
 from src.assembly.core_state import CoreStateStore, Member
 from src.broker_contour.contours import ACCOUNT_CONTOUR, FINAM_CONTOUR, LIVE_CONTOURS, SANDBOX_CONTOUR, live_contour

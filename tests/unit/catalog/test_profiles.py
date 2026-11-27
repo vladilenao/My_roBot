@@ -17,9 +17,12 @@ from src.bot.catalog_view import CatalogView, CatalogViewError
 from src.catalog import BindingCatalog, CatalogError
 from src.catalog.live import CatalogFollower, LiveCatalog, journal_lines, profiled_bindings, replace_assignments
 from src.catalog.model import FILTER, MANAGEMENT, CatalogProfile, catalog_from_payload, catalog_payload
-from src.catalog.store import CatalogRefused, CatalogStore, compare_catalogs, read_snapshot
+from src.catalog.store import CatalogRefused, CatalogStore, read_snapshot
 from src.catalog.validation import check_profile, validate_catalog
-from src.config import BINDING_CATALOG, TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
+from src.config import TIMEFRAMES
+from tests.unit.catalog.support import MANAGEMENT_PROFILES as TRADE_MANAGEMENT_PROFILES
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
+from tests.unit.catalog.support import TRIPLE_SCREEN as TRIPLE_SCREEN_PARAMS
 from src.decision import filters
 from src.decision.filters.triple_screen import TripleScreenParams
 from src.history.warmup import binding_requirements
@@ -31,7 +34,7 @@ from tests.unit.clusters.test_report import _check
 
 MACD = Assignment("future-ng-macd", "macd_rsi_stoch", "levels_rr", "triple_screen", timeframe="15m")
 FLAT = Assignment("future-ng-flat", "flat_triangle", "atr_trend", timeframe="1h")
-SMALL = BindingCatalog.from_mappings({}, {"NG": [MACD, FLAT]})
+SMALL = BindingCatalog.from_mappings({}, {"NG": [MACD, FLAT]}, profiles=BINDING_CATALOG.profiles)
 PROFILE = views.CATALOG_PROFILES + "/management/levels_rr"
 
 
@@ -48,23 +51,23 @@ def _validate(kind):
 
 
 # --- профили конфигурации и снимок ------------------------------------------------------
-def test_config_profiles_equal_the_running_parameters():
-    """Импортированные профили — ровно то, чем робот торговал до К4."""
+def test_starter_profiles_equal_the_running_parameters():
+    """Профили стартового набора — ровно то, чем робот торговал до К4 (прежние вшитые дефолты)."""
     assert BINDING_CATALOG.management_profiles() == TRADE_MANAGEMENT_PROFILES
     assert BINDING_CATALOG.triple_screens() == {"triple_screen": TRIPLE_SCREEN_PARAMS}
     assert BINDING_CATALOG.filter_profiles()["basic_levels"] == ("basic_levels", {})
-    assert BindingCatalog().profile_versions() == {name: 1 for name in TRADE_MANAGEMENT_PROFILES}
+    assert BINDING_CATALOG.profile_versions() == {name: 1 for name in TRADE_MANAGEMENT_PROFILES}
+    assert BindingCatalog().profiles == () and BindingCatalog().management_profiles() == {}
 
 
-def test_payload_keeps_profiles_and_old_payload_falls_back_to_config():
+def test_payload_keeps_profiles_and_old_payload_has_none():
     catalog = BindingCatalog(SMALL.instruments, 5, (CatalogProfile(MANAGEMENT, "levels_rr", "levels_rr",
                                                                    {"type": "levels_rr", "target_R": [1.0]}, 3),))
     again = catalog_from_payload(catalog_payload(catalog))
     assert again == catalog and again.profile_versions() == {"levels_rr": 3}
     old = catalog_payload(catalog)
     old.pop("profiles")
-    assert catalog_from_payload(old).profiles is None
-    assert catalog_from_payload(old).management_profiles() == TRADE_MANAGEMENT_PROFILES
+    assert catalog_from_payload(old).profiles == ()     # профили прогона до К4 — из базы (run._history_catalog)
 
 
 # --- проверки ---------------------------------------------------------------------------
@@ -133,7 +136,7 @@ def test_import_into_k3_database_rebuilds_journal(tmp_path):
         conn.execute(sql.replace(", 'management', 'filter'", ""))
         conn.execute("INSERT INTO catalog_changes SELECT * FROM old")
         conn.execute("DROP TABLE old")
-    assert read_snapshot(path).profiles is None
+    assert read_snapshot(path).profiles == ()
     rows = len(CatalogStore(path).changes(limit=1000))
     CoreStateStore(path)                         # перестройка журнала при открытии
     outcome = CatalogStore(path).import_catalog(SMALL, source="robot.toml")
@@ -142,7 +145,7 @@ def test_import_into_k3_database_rebuilds_journal(tmp_path):
     assert len(changes) == rows + 1 + 7 and changes[0]["message"] == "Импорт профилей из конфигурации robot.toml"
     snapshot = read_snapshot(path)
     assert snapshot.revision == 2 and snapshot.management_profiles() == TRADE_MANAGEMENT_PROFILES
-    assert compare_catalogs(SMALL, snapshot) == []
+    assert snapshot.profiles == BINDING_CATALOG.profiles
     assert CatalogStore(path).import_catalog(SMALL, source="robot.toml").profiles == 0
 
 
@@ -181,14 +184,6 @@ def test_profile_commands_revisions_and_journal(tmp_path):
         store.update_binding("future-ng-flat", {"management": "levels_rr_wide"}, validate=lambda assignment: None)
     assert caught.value.code == "CATALOG_INVALID"
     assert store.set_profile_status(MANAGEMENT, "levels_rr_wide", "active").item.status == "active"
-
-
-def test_config_divergence_lists_changed_profiles(tmp_path):
-    store = _store(tmp_path)
-    params = {**TRADE_MANAGEMENT_PROFILES["levels_rr"], "target_R": [1.0, 3.0]}
-    store.update_profile(MANAGEMENT, "levels_rr", params, validate=_validate(MANAGEMENT))
-    assert compare_catalogs(SMALL, read_snapshot(store.path)) == [{"profile": "management:levels_rr",
-                                                                     "change": "changed"}]
 
 
 # --- API ---------------------------------------------------------------------------------

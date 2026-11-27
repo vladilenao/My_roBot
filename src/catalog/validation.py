@@ -1,9 +1,8 @@
-"""Проверки привязок справочника — один модуль для загрузки конфигурации и будущего API правки
-(refactor-binding-catalog, design.md решение 3).
+"""Проверки справочника — один модуль для команд API, загрузки файла выгрузки, стартового набора,
+переноса старых секций ``robot.toml`` и загрузки снимка из базы (refactor-binding-catalog, К0–К5).
 
-Тексты ошибок перенесены дословно из ``config_loader``/``config``. Модуль не знает ``ConfigError``
-(иначе цикл импорта с ``config_loader``): он бросает ``CatalogError``, а слой конфигурации
-переводит её в ``ConfigError`` с тем же текстом.
+Тексты ошибок старых секций — прежние тексты ``ConfigError`` (перенесены дословно из ``config_loader``).
+Ошибка — ``CatalogError``.
 """
 
 from __future__ import annotations
@@ -21,8 +20,6 @@ STRATEGY_TABLE_KEYS = {"strategies", "timeframe"}
 STRATEGY_ENTRY_KEYS = {"id", "name", "management", "filter", "tf", "priority", "clusters"}
 # Стратегии, совместимые с профилем управления pattern_targets.
 PATTERN_STRATEGIES = {"harmonic_abcd"}
-# Ключи конфигурации с таблицами привязок по типам инструментов.
-BINDING_SOURCES = ("share_strategies", "future_strategies")
 
 
 class CatalogError(ValueError):
@@ -107,34 +104,6 @@ def validate_tables(value: dict, key: str, path: Path | str) -> dict[str, dict]:
             validate_entry(item, ticker, path)
         unwrapped[ticker] = {"strategies": strategies, "timeframe": timeframe}
     return unwrapped
-
-
-def validate_ids_and_management(config: Mapping[str, Any], path: Path | str) -> None:
-    """Глобальная уникальность ``id``; ``management`` — из известных профилей; ``pattern_targets`` —
-    только со стратегиями паттернов. Проверка сводной конфигурации (все файлы слиты)."""
-    assignment_ids: set[str] = set()
-    assignments: list[dict[str, Any]] = []
-    for source in BINDING_SOURCES:
-        for table in config.get(source, {}).values():
-            if not isinstance(table, dict) or not isinstance(table.get("strategies"), list):
-                continue
-            for assignment in table["strategies"]:
-                if not isinstance(assignment, dict):
-                    continue
-                assignment_id = assignment["id"]
-                if assignment_id in assignment_ids:
-                    raise CatalogError(f"{path}: повторяющийся id привязки {assignment_id!r}")
-                assignment_ids.add(assignment_id)
-                assignments.append(assignment)
-
-    profiles = config.get("trade_management_profiles")
-    if profiles is not None:
-        for assignment in assignments:
-            management = assignment["management"]
-            if management not in profiles:
-                raise CatalogError(f"{path}: привязка {assignment['id']!r} ссылается на неизвестный management {management!r}")
-            if profiles[management]["type"] == "pattern_targets" and assignment["name"] not in PATTERN_STRATEGIES:
-                raise CatalogError(f"{path}: привязка {assignment['id']!r}: pattern_targets несовместим со стратегией {assignment['name']!r}")
 
 
 def checked_timeframe(value: str, where: str, timeframes: Sequence[str]) -> str:

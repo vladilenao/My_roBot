@@ -10,7 +10,7 @@ from decimal import Decimal
 import pytest
 from t_tech.invest import schemas as s
 
-from src.config import BINDING_CATALOG
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly.core_state import CoreStateStore, Member
 from src.broker_contour.port import AccountSnapshot
 from src.broker_contour.admission import AdmissionError, admit_account, check_settings

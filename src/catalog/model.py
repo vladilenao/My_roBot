@@ -87,39 +87,17 @@ def profile_from_payload(payload: Mapping) -> CatalogProfile:
                           int(payload.get("revision", 1)))
 
 
-def config_profiles(management: Mapping[str, Mapping[str, Any]], triple_screen) -> tuple[CatalogProfile, ...]:
-    """Профили конфигурации: ``[trade_management.profiles.*]`` (имя = тип) и три фильтра — ``raw``, ``basic_levels``
-    без параметров и ``triple_screen`` со всеми полями ``TripleScreenParams`` (источник первого импорта и сверки)."""
-    from dataclasses import asdict, is_dataclass
-
-    params = asdict(triple_screen) if is_dataclass(triple_screen) else dict(triple_screen or {})
-    return (*(CatalogProfile(MANAGEMENT, name, str(values.get("type", name)), _plain(values))
-              for name, values in management.items()),
-            CatalogProfile(FILTER, "raw", "raw", {}), CatalogProfile(FILTER, "basic_levels", "basic_levels", {}),
-            CatalogProfile(FILTER, "triple_screen", "triple_screen", params))
-
-
-def _config_fallback() -> tuple[CatalogProfile, ...]:
-    """Снимок без профилей (тесты, снимок прогона до К4, база без таблицы профилей) — профили конфигурации.
-
-    Единственное место, где справочник читает профили конфигурации; уйдёт в К5 вместе со вшитыми дефолтами.
-    """
-    from src.config import CATALOG_PROFILES
-
-    return CATALOG_PROFILES
-
-
 @dataclass(frozen=True)
 class BindingCatalog:
-    """Неизменяемый снимок справочника: ревизия, инструменты в порядке конфигурации и активные профили.
+    """Неизменяемый снимок справочника: ревизия, инструменты в порядке справочника и активные профили.
 
-    Словари ``share``/``future`` — каждый раз новые: снимок нельзя изменить снаружи. ``profiles=None`` — профили
-    конфигурации (``_config_fallback``).
+    Словари ``share``/``future`` — каждый раз новые: снимок нельзя изменить снаружи. Профили всегда кортеж:
+    профилей конфигурации нет (add-binding-catalog-export).
     """
 
     instruments: tuple[CatalogInstrument, ...] = ()
     revision: int = 0
-    profiles: tuple[CatalogProfile, ...] | None = None
+    profiles: tuple[CatalogProfile, ...] = ()
 
     @classmethod
     def from_mappings(cls, share: Mapping[str, Sequence[Assignment]] | None = None,
@@ -133,12 +111,12 @@ class BindingCatalog:
             for kind, source in ((SHARE, share or {}), (FUTURE, future or {}))
             for key, items in source.items()
         )
-        return cls(instruments, revision, None if profiles is None else tuple(profiles))
+        return cls(instruments, revision, tuple(profiles or ()))
 
     # --- профили (add-binding-catalog-profiles, design.md решение 4) -------------
     def profile_list(self) -> tuple[CatalogProfile, ...]:
-        """Активные профили снимка; снимок без профилей — профили конфигурации."""
-        return self.profiles if self.profiles is not None else _config_fallback()
+        """Активные профили снимка."""
+        return self.profiles
 
     def profile(self, kind: str, name: str) -> CatalogProfile | None:
         return next((item for item in self.profile_list() if item.kind == kind and item.name == name), None)
@@ -256,16 +234,16 @@ def catalog_payload(catalog: BindingCatalog) -> dict:
                "instruments": [{"key": item.key, "instrument_type": item.instrument_type, "timeframe": item.timeframe,
                                 "bindings": [binding_payload(binding) for binding in item.bindings]}
                                for item in catalog.instruments]}
-    if catalog.profiles is not None:
-        payload["profiles"] = [item.payload() for item in catalog.profiles]
+    payload["profiles"] = [item.payload() for item in catalog.profiles]
     return payload
 
 
 def catalog_from_payload(payload: Mapping) -> BindingCatalog:
-    """Снимок из ``catalog_payload``: равен исходному, включая ревизию, порядок и профили (снимок до К4 — без)."""
-    profiles = payload.get("profiles")
+    """Снимок из ``catalog_payload``: равен исходному, включая ревизию, порядок и профили; у снимка прогона до К4
+    профилей нет — пустой кортеж (профили добавляет процесс прогона из базы)."""
+    profiles = payload.get("profiles") or ()
     return BindingCatalog(tuple(
         CatalogInstrument(item["key"], item["instrument_type"], item.get("timeframe"),
                           tuple(binding_from_payload(binding) for binding in item["bindings"]))
         for item in payload["instruments"]), int(payload["revision"]),
-        None if profiles is None else tuple(profile_from_payload(item) for item in profiles))
+        tuple(profile_from_payload(item) for item in profiles))

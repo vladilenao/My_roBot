@@ -37,9 +37,9 @@ JOURNAL_OK, JOURNAL_MISSING, JOURNAL_UNAVAILABLE = "ok", "missing", "unavailable
 class CatalogViewError(Exception):
     """Отказ ресурса справочника: код HTTP, код ошибки, причина."""
 
-    def __init__(self, status: HTTPStatus, code: str, detail: str):
+    def __init__(self, status: HTTPStatus, code: str, detail: str, extra: dict | None = None):
         super().__init__(detail)
-        self.status, self.code, self.detail = status, code, detail
+        self.status, self.code, self.detail, self.extra = status, code, detail, extra
 
 
 def _bad(detail: str) -> CatalogViewError:
@@ -247,14 +247,17 @@ def summary_actions() -> list[dict]:
             _action("add-binding", "Добавить привязку", "POST", views.CATALOG_BINDINGS,
                     {"instrument": {"type": "share", "key": ""}, "strategy": "", "management": "", "status": DRAFT}),
             _action("add-profile", "Добавить профиль", "POST", views.CATALOG_PROFILES,
-                    {"kind": MANAGEMENT, "name": "", "type": "", "parameters": {}})]
+                    {"kind": MANAGEMENT, "name": "", "type": "", "parameters": {}}),
+            # Выгрузка и загрузка (add-binding-catalog-export): проверка по умолчанию, применение — с If-Match.
+            _action("export", "Выгрузить", "GET", views.CATALOG_EXPORT),
+            _action("import", "Загрузить", "POST", views.CATALOG_IMPORT, {"catalog": {}, "dry_run": True})]
 
 
 class CatalogView:
     """Справочник для API: таблицы справочника, состав контуров, журналы сделок контуров.
 
     ``trading`` — номер контура → ресурс торговли (``ContourTrades``); ``members`` — номер контура →
-    участники его желаемого состава; ``divergence`` — сверка с конфигурацией при старте робота.
+    участники его желаемого состава; ``divergence`` — сводка справочника старта робота (``legacy_config``).
     """
 
     def __init__(self, *, store, trading: Mapping, members: Callable[[str], tuple],
@@ -290,6 +293,12 @@ class CatalogView:
             return self.binding(query, parts[1], instruments, bindings), state.revision
         if parts == ["changes"]:
             return self.changes(query), state.revision
+        if parts == ["export"]:
+            from src import __version__
+
+            _known(query, ())
+            exported = self._store.export(robot_version=__version__)
+            return exported, exported["revision"]
         if parts == ["profiles"]:
             return self.profiles(query, bindings), state.revision
         if parts[0] == "profiles" and len(parts) == 3:
@@ -308,11 +317,12 @@ class CatalogView:
             "bindings": _counts(bindings),
             "profiles": _profile_counts(self._store.profiles()),
             "edited": self._store.edited(),
-            "config": {"diverged": bool(divergence.get("config_diverged")),
-                       "differences": list(divergence.get("config_differences") or [])},
+            # Старые секции привязок и профилей в robot.toml (add-binding-catalog-export): что удалить.
+            "legacy_config": divergence.get("legacy_config"),
             "_links": views.links(self=views.CATALOG, instruments=views.CATALOG_INSTRUMENTS,
                                   bindings=views.CATALOG_BINDINGS, profiles=views.CATALOG_PROFILES,
-                                  changes=views.CATALOG_CHANGES, home=views.HOME),
+                                  changes=views.CATALOG_CHANGES, export=views.CATALOG_EXPORT, home=views.HOME,
+                                  **{"import": views.CATALOG_IMPORT}),
             "_actions": summary_actions() if self.commands is not None else [],
             "_disabled": [],
         }

@@ -137,6 +137,8 @@ class CatalogCommands:
             raise CatalogViewError(HTTPStatus.UNPROCESSABLE_ENTITY, CATALOG_INVALID, str(exc)) from None
 
     def _route(self, method: str, parts: list[str]):
+        if method == "POST" and parts == ["import"]:
+            return self.import_catalog
         if method == "POST" and parts == ["instruments"]:
             return self.add_instrument
         if parts[:1] == ["instruments"] and len(parts) in (3, 4):
@@ -347,6 +349,103 @@ class CatalogCommands:
                 raise CatalogRefused(CONFIRM_REQUIRED, text)
 
         return guard
+
+    # --- загрузка файла (add-binding-catalog-export, design.md решение 2) ------------------------
+    def import_catalog(self, body, expected):
+        """Проверка (``dry_run``, по умолчанию) или применение файла выгрузки «как в файле», всё или ничего."""
+        from src.catalog.document import parse_document
+        from src.catalog.load import LoadRules
+        from src.catalog.store import LoadRefused
+
+        body = _object(body, {"catalog", "dry_run", "confirm"}, required=("catalog",))
+        dry_run, confirm = body.get("dry_run", True), body.get("confirm", False)
+        if not isinstance(dry_run, bool):
+            raise _bad("dry_run — true или false.")
+        if not isinstance(confirm, bool):
+            raise _bad("confirm — true или false.")
+        try:
+            document = parse_document(body["catalog"])
+        except CatalogError as exc:
+            raise CatalogViewError(HTTPStatus.UNPROCESSABLE_ENTITY, CATALOG_INVALID, str(exc)) from None
+        if not dry_run and expected is None:
+            raise CatalogViewError(HTTPStatus.PRECONDITION_REQUIRED, "PRECONDITION_REQUIRED",
+                                   "Применение загрузки — с If-Match: ревизия справочника из ответа проверки "
+                                   "(ETag).")
+        _, _, rows = self._store.contents()
+        where = self._view.where([row for row in rows if row.status != ARCHIVED])
+
+        def in_use(conn, row, action: str) -> str | None:
+            reason = in_use_reason(where.get(row.binding_id, {}), self._view.titles, action)
+            if reason is not None:
+                return reason
+            try:
+                self._status_guard(conn, row, action)
+            except CatalogRefused as exc:
+                return exc.detail
+            return None
+
+        def accounts(conn, row) -> list[str]:
+            members = self._members_in(conn)
+            return [title for contour, title in self._view.confirm.items()
+                    if membership(row, members.get(contour, ()), contour) == ACTIVE]
+
+        rules = LoadRules(timeframes=self._timeframes, validate=lambda assignment, catalog: self._validate(
+            assignment, catalog), in_use=in_use, accounts=accounts)
+        try:
+            result = self._store.load_document(document, rules=rules, expected=expected, apply=not dry_run,
+                                               confirm=confirm)
+        except LoadRefused as exc:
+            text = self._load_confirm(exc.plan.confirm)
+            detail = text if exc.code == CONFIRM_REQUIRED and text else exc.detail
+            raise CatalogViewError(HTTPStatus.CONFLICT, exc.code, detail,
+                                   {"plan": {"summary": exc.plan.summary(),
+                                             "rejected": [item.payload() for item in exc.plan.rejected],
+                                             "confirm": text}}) from None
+        if result.applied:
+            self._live.refresh()
+        return self._load_reply(result, document, dry_run=dry_run)
+
+    @staticmethod
+    def _load_confirm(trading: Mapping[str, list[str]]) -> str | None:
+        parts = [f"«{title}»: " + ", ".join(ids[:5]) + (" …" if len(ids) > 5 else "")
+                 for title, ids in trading.items() if ids]
+        if not parts:
+            return None
+        return ("Загрузка меняет настройки или профили привязок реального счёта — " + "; ".join(parts) + ": новые "
+                "настройки подействуют на новые входы, открытые сделки — по своему плану. Повторите с confirm: true.")
+
+    def _load_reply(self, result, document, *, dry_run: bool):
+        plan = result.plan
+        confirm = self._load_confirm(plan.confirm)
+        notices: list[str] = []
+        for change in plan.changes:
+            if change.entity == "binding" and change.row.status == ACTIVE:
+                for line in self._notices(change.row.assignment()):
+                    if line not in notices:
+                        notices.append(line)
+        actions, disabled = [], []
+        if dry_run:
+            title = "Применить загрузку"
+            if plan.rejected:
+                disabled.append({"name": "apply", "title": title,
+                                 "reason": f"Есть отказы ({len(plan.rejected)}): исправьте файл или справочник и "
+                                           "проверьте снова."})
+            elif not plan.changes:
+                disabled.append({"name": "apply", "title": title, "reason": "Справочник уже совпадает с файлом."})
+            else:
+                action = {"name": "apply", "title": title, "method": "POST", "href": views.CATALOG_IMPORT,
+                          "body": {"dry_run": False, **({"confirm": True} if confirm else {})}}
+                if confirm:
+                    action["confirm"] = confirm
+                actions.append(action)
+        payload = {"dry_run": dry_run, "applied": result.applied, "revision": result.revision,
+                   "document": document.info(), "summary": plan.summary(),
+                   "changes": [item.payload() for item in plan.changes],
+                   "rejected": [item.payload() for item in plan.rejected], "confirm": confirm, "notices": notices,
+                   "_links": views.links(self=views.CATALOG_IMPORT, catalog=views.CATALOG,
+                                         export=views.CATALOG_EXPORT),
+                   "_actions": actions, "_disabled": disabled}
+        return int(HTTPStatus.OK), payload, views.etag(result.revision)
 
     # --- профили (add-binding-catalog-profiles, design.md решения 6–8) ------------------------
     def _profile_reply(self, status: int, kind: str, name: str, write):

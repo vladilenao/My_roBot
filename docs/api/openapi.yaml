@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.19.0
+  version: 2.20.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -30,6 +30,10 @@ info:
     * Профили управления и фильтры в справочнике (2.19.0,
       add-binding-catalog-profiles): `/api/v1/catalog/profiles` — чтение и
       команды; параметры профилей больше не из `robot.toml`.
+    * Выгрузка и загрузка справочника (2.20.0, add-binding-catalog-export):
+      `GET /api/v1/catalog/export`, `POST /api/v1/catalog/import` (проверка и
+      применение); привязок и профилей в `robot.toml` больше нет —
+      `legacy_config` вместо `config.differences` / `config_diverged`.
 
     * `/api/v1/candles/{instrument}/{timeframe}/indicators` (2.7.0) —
       индикаторы стратегии привязки на тех же свечах, что `/api/v1/candles…`:
@@ -231,7 +235,7 @@ paths:
                 market_data: null
                 quotas: {}
                 lanes: {}
-                catalog: {revision: 1, config_diverged: false, config_differences: []}
+                catalog: {revision: 1, edited: false, legacy_config: null}
                 _links:
                   self: {href: /api/v1/core}
                   home: {href: /api/v1}
@@ -2173,14 +2177,15 @@ paths:
       summary: Сводка справочника
       description: |
         Справочник инструментов и привязок в `core.sqlite3` (2.16.0,
-        add-binding-catalog-store): ревизия, когда и откуда импортирован,
-        число инструментов и привязок по статусам, расхождение
-        `[strategies.*]` конфигурации со справочником, `edited` — правился ли
-        справочник через API (тогда расхождение с `robot.toml` ожидаемо).
-        `_actions` — `add-instrument`, `add-binding` (2.17.0), `add-profile`
-        (2.19.0); `profiles` — профили управления и фильтры по статусам
-        (2.19.0). `ETag` — ревизия справочника; `304` по `If-None-Match` не
-        отдаётся.
+        add-binding-catalog-store): ревизия, когда и откуда импортирован
+        (`default-catalog.json` — стартовый набор, `robot.toml` — перенос
+        старых секций), число инструментов и привязок по статусам, `edited` —
+        правился ли справочник через API. `legacy_config` (2.20.0) — старые
+        секции привязок и профилей в `robot.toml`, которые нужно удалить, или
+        `null`. `_actions` — `add-instrument`, `add-binding` (2.17.0),
+        `add-profile` (2.19.0), `export`, `import` (2.20.0); `profiles` —
+        профили управления и фильтры по статусам (2.19.0). `ETag` — ревизия
+        справочника; `304` по `If-None-Match` не отдаётся.
       operationId: getCatalog
       security:
         - ControlToken: []
@@ -2195,7 +2200,7 @@ paths:
               example:
                 revision: 1
                 imported_at: '2026-11-26T09:00:00Z'
-                import_source: robot.toml
+                import_source: default-catalog.json
                 updated_at: '2026-11-26T09:00:00Z'
                 instruments: {active: 23, archived: 0}
                 bindings: {draft: 0, active: 88, archived: 0}
@@ -2203,13 +2208,15 @@ paths:
                   management: {active: 4, archived: 0}
                   filter: {active: 3, archived: 0}
                 edited: false
-                config: {diverged: false, differences: []}
+                legacy_config: null
                 _links:
                   self: {href: /api/v1/catalog}
                   instruments: {href: /api/v1/catalog/instruments}
                   bindings: {href: /api/v1/catalog/bindings}
                   profiles: {href: /api/v1/catalog/profiles}
                   changes: {href: /api/v1/catalog/changes}
+                  export: {href: /api/v1/catalog/export}
+                  import: {href: /api/v1/catalog/import}
                   home: {href: /api/v1}
                 _actions:
                   - {name: add-instrument, title: Добавить инструмент, method: POST, href: /api/v1/catalog/instruments,
@@ -2218,6 +2225,9 @@ paths:
                      body: {instrument: {type: share, key: ''}, strategy: '', management: '', status: draft}}
                   - {name: add-profile, title: Добавить профиль, method: POST, href: /api/v1/catalog/profiles,
                      body: {kind: management, name: '', type: '', parameters: {}}}
+                  - {name: export, title: Выгрузить, method: GET, href: /api/v1/catalog/export}
+                  - {name: import, title: Загрузить, method: POST, href: /api/v1/catalog/import,
+                     body: {catalog: {}, dry_run: true}}
                 _disabled: []
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
@@ -3021,6 +3031,87 @@ paths:
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/ForbiddenHost'}
         '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/export:
+    get:
+      tags: [Справочник]
+      summary: Выгрузить справочник
+      description: |
+        2.20.0 (add-binding-catalog-export). Справочник целиком файлом формата
+        `my-robot.binding-catalog` версии 1: профили, инструменты и привязки
+        любых статусов в порядке справочника, номера ревизий. Журнала
+        изменений, состава контуров и секретов в файле нет. Назначение —
+        перенос между роботами (тестовый ↔ ПРОМ) и резервная копия; загрузка —
+        `POST /api/v1/catalog/import`. `Content-Disposition` предлагает имя
+        `catalog-r<ревизия>-<ГГГГММДД>.json`.
+      operationId: exportCatalog
+      security:
+        - ControlToken: []
+      responses:
+        '200':
+          description: Файл справочника.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+            Content-Disposition:
+              schema: {type: string, example: 'attachment; filename="catalog-r40-20261127.json"'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogDocument'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/import:
+    post:
+      tags: [Справочник]
+      summary: Проверить или применить загрузку справочника
+      description: |
+        2.20.0 (add-binding-catalog-export). Загрузка «как в файле»: после
+        применения справочник совпадает с файлом выгрузки. Чего нет у робота —
+        `add`; есть у обоих — `change` и/или `activate`/`deactivate`/`archive`/
+        `restore`; неархивное у робота, но не в файле — `archive`. Правила —
+        как у команд справочника: основа привязки и тип профиля неизменны, из
+        архива привязка не возвращается, в архив и в черновик — только вне
+        состава контуров и без незакрытых сделок, архив инструмента и профиля —
+        без живых привязок. Номера ревизий файла не переносятся.
+
+        `dry_run: true` (по умолчанию) — только план, справочник не меняется;
+        `ETag` ответа — ревизия, на которой план построен. `dry_run: false` —
+        применение: обязателен `If-Match` с этой ревизией (`428` без него,
+        `412` при расхождении); при любом отказе — `409 IMPORT_REJECTED` с тем
+        же планом, ничего не записано (всё или ничего); правка настроек или
+        профиля привязок «Счёта»/«Счёта Финам» — с `confirm: true`, иначе
+        `409 CONFIRM_REQUIRED`. Успех — одна новая ревизия, запись `import` в
+        журнале и запись на каждую изменённую сущность.
+      operationId: importCatalog
+      security:
+        - ControlToken: []
+      parameters:
+        - $ref: '#/components/parameters/CatalogIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CatalogImportRequest'}
+      responses:
+        '200':
+          description: План (проверка) или итог применения; `ETag` — ревизия справочника ответа.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogImportResult'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409': {$ref: '#/components/responses/CatalogImportRefused'}
+        '412': {$ref: '#/components/responses/RevisionChanged'}
+        '422': {$ref: '#/components/responses/CatalogRejected'}
+        '428': {$ref: '#/components/responses/CatalogPreconditionRequired'}
         '503': {$ref: '#/components/responses/CatalogNotReady'}
 
   # ------------------------------------------------------------------ свечи
@@ -4054,6 +4145,20 @@ components:
       content:
         application/problem+json:
           schema: {$ref: '#/components/schemas/Problem'}
+    CatalogImportRefused:
+      description: |
+        Применение загрузки справочника не выполнено (2.20.0), ничего не
+        записано: `IMPORT_REJECTED` — в плане есть отказы (`plan.rejected`);
+        `CONFIRM_REQUIRED` — загрузка меняет привязки реального счёта, нужен
+        `confirm: true` (`plan.confirm` — текст).
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    CatalogPreconditionRequired:
+      description: Применение загрузки — только с `If-Match` (ревизия из ответа проверки), `PRECONDITION_REQUIRED`.
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
     CatalogConflict:
       description: |
         Команда справочника сейчас невозможна (2.17.0): `CATALOG_EXISTS` —
@@ -4311,7 +4416,8 @@ components:
                  CONTOUR_DIR_BUSY, REVISION_CHANGED, INSTRUMENTS_REJECTED, BINDINGS_REJECTED,
                  HISTORY_UNAVAILABLE, INTERNAL, MARKET_DATA_NOT_READY, JOURNAL_UNAVAILABLE, SOURCE_UNAVAILABLE,
                  GUARD_NOT_RESETTABLE, CONFIRM_REQUIRED, ACCOUNT_READ_ONLY, CATALOG_NOT_READY,
-                 CATALOG_INVALID, CATALOG_EXISTS, CATALOG_CONFLICT, INSTRUMENT_REJECTED]
+                 CATALOG_INVALID, CATALOG_EXISTS, CATALOG_CONFLICT, INSTRUMENT_REJECTED, IMPORT_REJECTED,
+                 PRECONDITION_REQUIRED]
         rejections:
           type: array
           description: Только у `INSTRUMENTS_REJECTED` (инструменты) и `BINDINGS_REJECTED` (привязки песочницы).
@@ -4327,6 +4433,17 @@ components:
             attempts: {type: integer}
             next_retry_at: {type: string, format: date-time, nullable: true}
         pid: {type: integer, description: Только у `CONTOUR_DIR_BUSY`.}
+        plan:
+          type: object
+          additionalProperties: false
+          description: Только у `IMPORT_REJECTED` и `CONFIRM_REQUIRED` загрузки справочника (2.20.0).
+          required: [summary, rejected, confirm]
+          properties:
+            summary: {$ref: '#/components/schemas/CatalogImportSummary'}
+            rejected:
+              type: array
+              items: {$ref: '#/components/schemas/CatalogImportRejection'}
+            confirm: {type: string, nullable: true}
         suggestions:
           type: array
           description: |
@@ -4628,45 +4745,173 @@ components:
         draft: {type: integer, minimum: 0}
         active: {type: integer, minimum: 0}
         archived: {type: integer, minimum: 0}
-    CatalogDifference:
-      type: object
-      additionalProperties: false
-      required: [change]
-      description: |
-        Различие `[strategies.*]` конфигурации со справочником: `binding` —
-        `id` привязки или `instrument` — `share:SBER` / `future:NG`; с 2.19.0 —
-        `profile` (`management:levels_rr`, `filter:triple_screen`): профиль
-        конфигурации против активного профиля справочника, по типу и
-        параметрам. `added` — есть в конфигурации, нет в справочнике;
-        `removed` — наоборот; `changed` — поля разные.
-      properties:
-        binding: {type: string}
-        instrument: {type: string}
-        profile: {type: string}
-        change: {type: string, enum: [added, removed, changed]}
     CoreCatalog:
       type: object
       nullable: true
       additionalProperties: false
-      required: [revision, config_diverged, config_differences]
+      required: [revision, edited, legacy_config]
       description: Справочник привязок ядра (2.16.0); `null` — справочник ещё не загружен.
       properties:
         revision: {type: integer, minimum: 1}
-        config_diverged: {type: boolean, description: 'Расходятся ли `[strategies.*]` конфигурации со справочником; торгует справочник.'}
-        edited: {type: boolean, description: 'Справочник правился через API (2.17.0): расхождение с конфигурацией ожидаемо.'}
-        config_differences:
+        edited: {type: boolean, description: 'Справочник правился через API (2.17.0).'}
+        legacy_config: {$ref: '#/components/schemas/CatalogLegacyConfig'}
+    CatalogLegacyConfig:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [sections, migrated, message]
+      description: |
+        2.20.0. Старые секции привязок и профилей в `robot.toml`
+        (`[strategies.share.*]`, `[strategies.future.*]`, `[strategies.filter.*]`,
+        `[trade_management.profiles.*]`); `null` — их нет. `migrated` — секции
+        перенесены в пустой справочник на этом старте; иначе они
+        игнорируются: торгует справочник. `message` — что сделать (удалить
+        секции).
+      properties:
+        sections:
           type: array
-          items: {$ref: '#/components/schemas/CatalogDifference'}
+          items: {type: string}
+        migrated: {type: boolean}
+        message: {type: string}
+    CatalogDocument:
+      type: object
+      additionalProperties: false
+      required: [format, schema_version, profiles, instruments]
+      description: |
+        Файл справочника (2.20.0): выгрузка, резервная копия, стартовый набор
+        `default-catalog.json`. Строгая форма: незнакомые ключи и дубли —
+        отказ файла целиком. `revision`, `exported_at`, `robot_version` и
+        `revision` записей — справочные, загрузкой не переносятся.
+      properties:
+        format: {type: string, enum: [my-robot.binding-catalog]}
+        schema_version: {type: integer, enum: [1]}
+        revision: {type: integer, minimum: 0, nullable: true, description: Ревизия справочника при выгрузке.}
+        exported_at: {type: string, format: date-time, nullable: true}
+        robot_version: {type: string, nullable: true}
+        profiles:
+          type: array
+          items: {$ref: '#/components/schemas/CatalogDocumentProfile'}
+        instruments:
+          type: array
+          items: {$ref: '#/components/schemas/CatalogDocumentInstrument'}
+    CatalogDocumentProfile:
+      type: object
+      additionalProperties: false
+      required: [kind, name, type, status]
+      properties:
+        kind: {type: string, enum: [management, filter]}
+        name: {type: string}
+        type: {type: string}
+        parameters: {type: object, additionalProperties: true, description: Без ключа `type`.}
+        status: {type: string, enum: [active, archived]}
+        revision: {type: integer, minimum: 1}
+    CatalogDocumentInstrument:
+      type: object
+      additionalProperties: false
+      required: [type, key, status, bindings]
+      properties:
+        type: {type: string, enum: [share, future]}
+        key: {type: string}
+        timeframe: {type: string, nullable: true, description: ТФ по умолчанию для новых привязок.}
+        status: {type: string, enum: [active, archived]}
+        bindings:
+          type: array
+          items: {$ref: '#/components/schemas/CatalogDocumentBinding'}
+    CatalogDocumentBinding:
+      type: object
+      additionalProperties: false
+      required: [id, strategy, timeframe, management, filter, status]
+      properties:
+        id: {type: string}
+        strategy: {type: string}
+        timeframe: {type: string}
+        management: {type: string}
+        filter: {type: string}
+        priority: {type: integer, default: 0}
+        clusters: {type: string, enum: ['off', shadow, enforce], default: 'off'}
+        status: {type: string, enum: [draft, active, archived]}
+        revision: {type: integer, minimum: 1}
+    CatalogImportRequest:
+      type: object
+      additionalProperties: false
+      required: [catalog]
+      properties:
+        catalog: {$ref: '#/components/schemas/CatalogDocument'}
+        dry_run: {type: boolean, default: true, description: '`true` — только план; `false` — применить (с `If-Match`).'}
+        confirm: {type: boolean, default: false, description: Подтверждение правки привязок реального счёта.}
+    CatalogImportSummary:
+      type: object
+      additionalProperties: false
+      required: [added, changed, archived, restored, unchanged, rejected]
+      properties:
+        added: {type: integer, minimum: 0}
+        changed: {type: integer, minimum: 0, description: 'Изменены настройки или статус (`change`, `activate`, `deactivate`).'}
+        archived: {type: integer, minimum: 0}
+        restored: {type: integer, minimum: 0}
+        unchanged: {type: integer, minimum: 0}
+        rejected: {type: integer, minimum: 0}
+    CatalogImportChange:
+      type: object
+      additionalProperties: false
+      required: [entity, id, action, message, before, after]
+      properties:
+        entity: {type: string, enum: [instrument, binding, management, filter]}
+        id: {type: string, description: '`share:SBER`, `id` привязки или имя профиля.'}
+        action: {type: string, enum: [add, change, activate, deactivate, archive, restore]}
+        message: {type: string}
+        before: {type: object, nullable: true, additionalProperties: true}
+        after: {type: object, additionalProperties: true}
+    CatalogImportRejection:
+      type: object
+      additionalProperties: false
+      required: [entity, id, code, reason]
+      properties:
+        entity: {type: string, enum: [catalog, instrument, binding, management, filter]}
+        id: {type: string}
+        code: {type: string, enum: [CATALOG_INVALID, CATALOG_CONFLICT, NOT_FOUND]}
+        reason: {type: string}
+    CatalogImportResult:
+      type: object
+      additionalProperties: false
+      required: [dry_run, applied, revision, document, summary, changes, rejected, confirm, notices, _links,
+                 _actions, _disabled]
+      properties:
+        dry_run: {type: boolean}
+        applied: {type: boolean, description: 'Записан ли план; `false` и при применении без изменений.'}
+        revision: {type: integer, minimum: 1, description: 'Ревизия справочника: при проверке — текущая, после применения — новая.'}
+        document:
+          type: object
+          additionalProperties: false
+          required: [schema_version, revision, exported_at, robot_version]
+          properties:
+            schema_version: {type: integer}
+            revision: {type: integer, nullable: true}
+            exported_at: {type: string, nullable: true}
+            robot_version: {type: string, nullable: true}
+        summary: {$ref: '#/components/schemas/CatalogImportSummary'}
+        changes:
+          type: array
+          items: {$ref: '#/components/schemas/CatalogImportChange'}
+        rejected:
+          type: array
+          items: {$ref: '#/components/schemas/CatalogImportRejection'}
+        confirm: {type: string, nullable: true, description: 'Текст подтверждения, если меняются привязки «счёта».'}
+        notices:
+          type: array
+          items: {type: string}
+        _links: {$ref: '#/components/schemas/Links'}
+        _actions: {$ref: '#/components/schemas/Actions'}
+        _disabled: {$ref: '#/components/schemas/DisabledActions'}
     CatalogSummary:
       type: object
       additionalProperties: false
-      required: [revision, imported_at, import_source, updated_at, edited, instruments, bindings, config, _links,
-                 _actions, _disabled]
+      required: [revision, imported_at, import_source, updated_at, edited, instruments, bindings, legacy_config,
+                 _links, _actions, _disabled]
       properties:
         revision: {type: integer, minimum: 1, description: 'Ревизия справочника; она же `ETag`.'}
         edited: {type: boolean, description: 'Справочник правился через API (2.17.0).'}
         imported_at: {type: string, format: date-time}
-        import_source: {type: string, description: 'Откуда импортирован: `robot.toml` (с вшитыми дефолтами).'}
+        import_source: {type: string, description: 'Откуда импортирован: `default-catalog.json` (стартовый набор) или `robot.toml` (перенос старых секций; до 2.20.0 — снимок конфигурации).'}
         updated_at: {type: string, format: date-time}
         instruments:
           type: object
@@ -4684,15 +4929,7 @@ components:
           properties:
             management: {$ref: '#/components/schemas/CatalogProfileCounts'}
             filter: {$ref: '#/components/schemas/CatalogProfileCounts'}
-        config:
-          type: object
-          additionalProperties: false
-          required: [diverged, differences]
-          properties:
-            diverged: {type: boolean}
-            differences:
-              type: array
-              items: {$ref: '#/components/schemas/CatalogDifference'}
+        legacy_config: {$ref: '#/components/schemas/CatalogLegacyConfig'}
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
         _disabled: {$ref: '#/components/schemas/DisabledActions'}

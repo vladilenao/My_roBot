@@ -376,7 +376,7 @@ def test_server_needs_some_key(tmp_path):
 
 class TestContract:
     def test_version_and_control_routes(self):
-        assert SPEC["info"]["version"] == "2.19.0"   # add-binding-catalog-profiles
+        assert SPEC["info"]["version"] == "2.20.0"   # add-binding-catalog-export
         put = SPEC["paths"]["/api/v1/emulation/target"]["put"]
         assert put["security"] == [{"ControlToken": []}]
         assert set(put["responses"]) >= {"200", "202", "400", "401", "403", "409", "412", "422"}
@@ -413,7 +413,7 @@ class TestContract:
         srv, _ = server
         address, port = srv.address
         with request.urlopen(f"http://{address}:{port}/openapi.yaml", timeout=5) as response:
-            assert "version: 2.19.0" in response.read().decode("utf-8")
+            assert "version: 2.20.0" in response.read().decode("utf-8")
 
     def test_schemas_use_only_openapi_keywords(self):
         """Запятая в описании без кавычек превращает хвост фразы в ключ схемы — такой контракт невалиден."""
@@ -770,8 +770,9 @@ class TestCoreApi:
                        "evidence": {"state": "ok", "step_started_at": None,
                                     "last_step_at": "2026-10-24T09:00:04Z"}},
              # Справочник привязок (add-binding-catalog-store).
-             "catalog": {"revision": 1, "config_diverged": True,
-                         "config_differences": [{"binding": "share-sber-flat", "change": "changed"}]}}
+             "catalog": {"revision": 1, "edited": False,
+                         "legacy_config": {"sections": ["[strategies.share.*]"], "migrated": False,
+                                           "message": "Секции [strategies.share.*] в robot.toml игнорируются"}}}
 
     def test_state_matches_contract(self, controlled_server):
         srv, _, _ = controlled_server

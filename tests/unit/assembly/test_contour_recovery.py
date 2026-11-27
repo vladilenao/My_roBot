@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.config import BINDING_CATALOG
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly import core as core_module
 from src.assembly import recovery
 from src.assembly.contour_control import write_status

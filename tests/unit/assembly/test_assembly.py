@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 import run
-from src.config import BINDING_CATALOG
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly import contour, core
 from src.assembly.history import HistoricalMarketServices
 from src.assembly.services import ContourDemand

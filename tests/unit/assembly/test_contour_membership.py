@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.config import BINDING_CATALOG
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly import core as core_module
 from src.assembly.core_state import CoreStateStore
 from src.bot.launch import Chosen, Rejection, Resolution, SOURCE_API

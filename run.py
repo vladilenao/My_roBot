@@ -21,7 +21,6 @@ from src.config import (
     MARKET_DATA_EXPORT_TOKEN,
     ROBOT_CONTROL_TOKEN,
     MARKET_STRUCTURE_REDIS_PASSWORD,
-    BINDING_CATALOG,
     TINKOFF_TOKEN,
     TINKOFF_SANDBOX_TOKEN,
     TINKOFF_TRADE_TOKEN,
@@ -112,12 +111,16 @@ def _catalog() -> BindingCatalog:
 
     Источник — справочник в ``core.sqlite3`` (add-binding-catalog-store): у робота и контуров — из базы,
     у прогона истории — снимок его постановки. Пока вход процесса снимок не поставил (тесты внутренних
-    функций), — снимок конфигурации ``BINDING_CATALOG``. Проверка прогона с черновиками подменяет снимок
+    функций), — стартовый набор ``default-catalog.json``. Проверка прогона с черновиками подменяет снимок
     только в своём потоке (``_CATALOG_SCOPE``)."""
     scoped = _CATALOG_SCOPE.get()
     if scoped is not None:
         return scoped
-    return _CATALOG if _CATALOG is not None else BINDING_CATALOG
+    if _CATALOG is not None:
+        return _CATALOG
+    from src.catalog.document import starter_catalog
+
+    return starter_catalog()
 
 
 def _use_catalog(catalog: BindingCatalog | None) -> BindingCatalog | None:
@@ -174,32 +177,61 @@ def _stored_catalog(path: Path, *, readonly: bool) -> BindingCatalog:
     return StoredCatalogSource(path, timeframes=tuple(TIMEFRAMES), readonly=readonly).load()
 
 
-def _prepare_catalog(path: Path) -> dict:
-    """Робот (add-binding-catalog-store, design.md решения 2–3): импорт справочника при первом старте,
-    снимок из базы, сверка с ``[strategies.*]`` конфигурации. Возвращает сводку для ``GET /api/v1/core``."""
-    from src.catalog.store import CatalogStore, compare_catalogs
+def _first_document(legacy):
+    """Снимок первого старта (add-binding-catalog-export, design.md решение 5): старые секции ``robot.toml``
+    поверх стартового набора или сам стартовый набор, с проверкой; ``(снимок, источник)``."""
+    from src.catalog.document import STARTER_FILENAME, document_catalog, starter_document
+    from src.catalog.legacy import legacy_document
+    from src.config import TIMEFRAME, TIMEFRAMES
 
-    outcome = CatalogStore(path).import_catalog(BINDING_CATALOG, source="robot.toml")
-    if outcome.imported:
-        log.info("Справочник привязок импортирован из конфигурации в %s: инструментов %s, привязок %s, профилей %s, "
-                 "ревизия %s", path.name, outcome.instruments, outcome.bindings, outcome.profiles, outcome.revision)
-    elif outcome.profiles:
-        # База К1–К3 (add-binding-catalog-profiles): профили управления и фильтры — отдельной ревизией.
-        log.info("Профили управления и фильтры импортированы из конфигурации в %s: профилей %s, ревизия %s",
-                 path.name, outcome.profiles, outcome.revision)
+    starter = starter_document()
+    if legacy is None:
+        return document_catalog(starter, timeframes=tuple(TIMEFRAMES), where=STARTER_FILENAME), STARTER_FILENAME
+    try:
+        document = legacy_document(legacy.path, starter=starter, default_timeframe=TIMEFRAME,
+                                   timeframes=tuple(TIMEFRAMES))
+        catalog = document_catalog(document, timeframes=tuple(TIMEFRAMES), where=legacy.path.name)
+    except CatalogError as exc:
+        raise CatalogError(f"Старые секции {', '.join(legacy.sections)} не перенесены в справочник: {exc}. "
+                           f"Исправьте их или удалите из {legacy.path.name} — тогда робот возьмёт стартовый "
+                           "набор.") from None
+    return catalog, legacy.path.name
+
+
+_CONFIG_LEGACY = object()   # старые секции — из загруженной конфигурации (src.config.LEGACY_CONFIG)
+
+
+def _prepare_catalog(path: Path, legacy=_CONFIG_LEGACY) -> dict:
+    """Робот (add-binding-catalog-store, add-binding-catalog-export): при пустом справочнике — импорт стартового
+    набора или однократный перенос старых секций ``robot.toml``; снимок из базы; предупреждение о старых
+    секциях. Возвращает сводку для ``GET /api/v1/core``."""
+    from src.catalog.legacy import migration_message
+    from src.catalog.store import CatalogStore
+    from src.config import LEGACY_CONFIG
+
+    legacy = LEGACY_CONFIG if legacy is _CONFIG_LEGACY else legacy
     store = CatalogStore(path)
+    state = store.state()
+    migrated = False
+    if state is None or not store.profiles():
+        first, source = _first_document(legacy)
+        outcome = store.import_catalog(first, source=source)
+        migrated = legacy is not None and (outcome.imported or bool(outcome.profiles))
+        if outcome.imported:
+            log.info("Справочник привязок импортирован из %s в %s: инструментов %s, привязок %s, профилей %s, "
+                     "ревизия %s", source, path.name, outcome.instruments, outcome.bindings, outcome.profiles,
+                     outcome.revision)
+        elif outcome.profiles:
+            # База К1–К3 (add-binding-catalog-profiles): профили управления и фильтры — отдельной ревизией.
+            log.info("Профили управления и фильтры импортированы из %s в %s: профилей %s, ревизия %s", source,
+                     path.name, outcome.profiles, outcome.revision)
     catalog = _use_catalog(_stored_catalog(path, readonly=False))
-    differences = compare_catalogs(BINDING_CATALOG, catalog)
-    # Справочник правился через API (add-binding-catalog-edit) — расхождение с robot.toml ожидаемо.
-    edited = store.edited()
-    if differences:
-        shown = ", ".join(item.get("binding") or item.get("instrument") or item.get("profile")
-                          for item in differences[:5])
-        (log.info if edited else log.warning)(
-            "[strategies.*] и профили конфигурации расходятся со справочником (%s): %s%s; торгует справочник в %s, "
-            "правка привязок и профилей — через API", len(differences), shown, " …" if len(differences) > 5 else "", path.name)
-    return {"revision": catalog.revision, "config_diverged": bool(differences), "config_differences": differences,
-            "edited": edited}
+    legacy_config = None
+    if legacy is not None:
+        message = migration_message(legacy.sections, migrated=migrated, where=legacy.path.name)
+        log.warning("%s", message)
+        legacy_config = {"sections": list(legacy.sections), "migrated": migrated, "message": message}
+    return {"revision": catalog.revision, "edited": store.edited(), "legacy_config": legacy_config}
 
 
 def _process_catalog(data_dir: Path) -> BindingCatalog | None:
@@ -223,10 +255,18 @@ def _catalog_follower(data_dir: Path, contour_id: str):
 
 def _history_catalog(launch: dict, data_dir: Path) -> BindingCatalog:
     """Прогон истории: снимок справочника его постановки из ``launch.json``; у прогона без снимка — из базы."""
+    from dataclasses import replace
+
     from src.catalog.model import catalog_from_payload
 
     if launch.get("catalog") is not None:
-        return _use_catalog(_check_catalog(catalog_from_payload(launch["catalog"]), "launch.json"))
+        catalog = catalog_from_payload(launch["catalog"])
+        if "profiles" not in launch["catalog"]:
+            # Прогон поставлен до К4 (add-binding-catalog-export): профилей конфигурации больше нет — профили из базы.
+            from src.catalog.store import read_snapshot
+
+            catalog = replace(catalog, profiles=read_snapshot(data_dir / CORE_DATABASE_FILE).profiles)
+        return _use_catalog(_check_catalog(catalog, "launch.json"))
     return _use_catalog(_stored_catalog(data_dir / CORE_DATABASE_FILE, readonly=True))
 
 
@@ -1640,13 +1680,18 @@ def _force_utf8_streams() -> None:
 
 
 def _config_smoke() -> None:
-    """Проверяет bundled default.toml без пользовательских файлов и сети."""
-    from src.config import _DEFAULTS
+    """Проверяет bundled default.toml и стартовый набор справочника без пользовательских файлов и сети."""
+    from src.catalog.document import STARTER_FILENAME, document_catalog, read_document
+    from src.config import _DEFAULTS, TIMEFRAMES
     from src.config_loader import load_config
 
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     load_config(_DEFAULTS, config_file=root / "missing-robot.toml", bundled_file=root / "default.toml")
     print("Конфигурация по умолчанию загружена.")
+    starter = document_catalog(read_document(root / STARTER_FILENAME), timeframes=tuple(TIMEFRAMES),
+                               where=STARTER_FILENAME)
+    print(f"Стартовый набор справочника загружен: инструментов {len(starter.instruments)}, "
+          f"привязок {len(starter.bindings())}, профилей {len(starter.profiles)}.")
 
 
 def _run_smoke_command(args: list[str]) -> bool:

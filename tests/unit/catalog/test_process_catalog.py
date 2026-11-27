@@ -18,37 +18,29 @@ from src.catalog.store import CatalogMissing, CatalogStore
 from src.history.report import MarketDataSync
 from src.strategies.contracts import Assignment
 from tests.unit.assembly.test_history_runs import FakeProcess, _request
+from tests.unit.catalog.support import STARTER
 
 NG = Assignment("future-ng-macd", "macd_rsi_stoch", "levels_rr", "triple_screen", 7, timeframe="1h",
                 clusters="shadow")
 SBER = Assignment("share-sber-flat", "flat_triangle", "levels_rr", timeframe="4h")
-CATALOG = BindingCatalog.from_mappings({"SBER": [SBER]}, {"NG": [NG]})
+CATALOG = BindingCatalog.from_mappings({"SBER": [SBER]}, {"NG": [NG]}, profiles=STARTER.profiles)
 
 
 # --- робот: импорт, снимок, сверка ------------------------------------------------------
-def test_robot_imports_once_and_trades_the_stored_catalog(tmp_path, monkeypatch, caplog):
+def test_robot_imports_starter_once_and_trades_the_stored_catalog(tmp_path, caplog):
     path = tmp_path / "core.sqlite3"
     CoreStateStore(path)
-    monkeypatch.setattr(run, "BINDING_CATALOG", CATALOG)
     with caplog.at_level(logging.INFO, logger="run"):
-        info = run._prepare_catalog(path)
-    assert info == {"revision": 1, "config_diverged": False, "config_differences": [], "edited": False}
-    assert run._catalog().revision == 1 and run._catalog().instruments == CATALOG.instruments
-    assert "Справочник привязок импортирован из конфигурации в core.sqlite3: инструментов 2, привязок 2" in caplog.text
-
-    # Правка конфигурации после импорта: торгует справочник, расхождение — предупреждение и признак.
-    edited = BindingCatalog.from_mappings({"SBER": [Assignment("share-sber-flat", "flat_triangle", "levels_rr", "raw",
-                                                               timeframe="4h")]}, {"NG": [NG]})
-    monkeypatch.setattr(run, "BINDING_CATALOG", edited)
+        info = run._prepare_catalog(path, legacy=None)
+    assert info == {"revision": 1, "edited": False, "legacy_config": None}
+    assert run._catalog().revision == 1 and run._catalog().instruments == STARTER.instruments
+    assert ("Справочник привязок импортирован из default-catalog.json в core.sqlite3: инструментов 23, привязок 88, "
+            "профилей 7") in caplog.text
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="run"):
-        info = run._prepare_catalog(path)
-    assert info == {"revision": 1, "config_diverged": True,
-                    "config_differences": [{"binding": "share-sber-flat", "change": "changed"}], "edited": False}
-    assert run._catalog().binding("share-sber-flat").filter_profile == "basic_levels"
+        assert run._prepare_catalog(path, legacy=None) == info
     assert "импортирован" not in caplog.text
-    assert "[strategies.*] и профили конфигурации расходятся со справочником (1): share-sber-flat" in caplog.text
-    assert len(CatalogStore(path).changes(limit=100)) == 1 + 2 + 2 + 7
+    assert len(CatalogStore(path).changes(limit=1000)) == 1 + 23 + 88 + 7
 
 
 def test_robot_refuses_catalog_with_unknown_profile(tmp_path, monkeypatch):
@@ -57,7 +49,7 @@ def test_robot_refuses_catalog_with_unknown_profile(tmp_path, monkeypatch):
         BindingCatalog.from_mappings({"SBER": [Assignment("x", "flat_triangle", "gone", timeframe="1h")]}),
         source="robot.toml")
     with pytest.raises(CatalogError, match="core.sqlite3: привязка 'x' ссылается на неизвестный management 'gone'"):
-        run._prepare_catalog(path)
+        run._prepare_catalog(path, legacy=None)
 
 
 def test_robot_start_stops_on_catalog_error(tmp_path, monkeypatch):
@@ -114,15 +106,20 @@ def test_contour_reads_catalog_read_only(data_dir, monkeypatch):
 
 # --- прогон истории --------------------------------------------------------------------
 def test_history_catalog_comes_from_launch_then_from_database(tmp_path):
-    snapshot = BindingCatalog(CATALOG.instruments, 5)
+    snapshot = BindingCatalog(CATALOG.instruments, 5, CATALOG.profiles)
     assert run._history_catalog({"catalog": catalog_payload(snapshot)}, tmp_path) == snapshot
     with pytest.raises(CatalogMissing):
         run._history_catalog({}, tmp_path)
     CatalogStore(tmp_path / "core.sqlite3").import_catalog(CATALOG, source="robot.toml")
     assert run._history_catalog({}, tmp_path).revision == 1
-    broken = catalog_payload(BindingCatalog.from_mappings({"SBER": [Assignment("x", "a", "gone", timeframe="1h")]}))
+    broken = catalog_payload(BindingCatalog.from_mappings({"SBER": [Assignment("x", "a", "gone", timeframe="1h")]},
+                                                          profiles=CATALOG.profiles))
     with pytest.raises(CatalogError, match="launch.json: привязка 'x'"):
         run._history_catalog({"catalog": broken}, tmp_path)
+    # Прогон поставлен до К4: снимок без профилей торгует активными профилями базы (профилей конфигурации нет).
+    old = catalog_payload(BindingCatalog(CATALOG.instruments, 5))
+    old.pop("profiles")
+    assert run._history_catalog(old and {"catalog": old}, tmp_path).profiles == CATALOG.profiles
 
 
 def _queue(tmp_path, catalog):
@@ -137,7 +134,7 @@ def _queue(tmp_path, catalog):
 
 
 def test_run_fixes_catalog_snapshot_at_submit(tmp_path):
-    stored = BindingCatalog(CATALOG.instruments, 3)
+    stored = BindingCatalog(CATALOG.instruments, 3, CATALOG.profiles)
     runs = _queue(tmp_path, stored)
     status, payload = runs.queue.submit(_request("NG"))
     assert status == 202 and payload["state"] == RUN_QUEUED and payload["catalog_revision"] == 3
@@ -182,7 +179,7 @@ def test_history_process_trades_its_snapshot_not_the_current_catalog(tmp_path, m
     write_launch(directory, {"contour_id": RUN_PREFIX + name, "kind": "history", "from": "2026-09-01 10:00",
                              "to": "2026-09-02 10:00", "pause": 0, "instruments": ["NG"],
                              "market_data_sync": {}, "snapshot_generation": None,
-                             "catalog": catalog_payload(BindingCatalog(CATALOG.instruments, 1))})
+                             "catalog": catalog_payload(BindingCatalog(CATALOG.instruments, 1, CATALOG.profiles))})
     monkeypatch.setattr(run, "runtime_dir", lambda: tmp_path)
     monkeypatch.setattr(run, "setup_logging", lambda **kw: None)
     monkeypatch.setattr(run, "_run_history", fake_history)
@@ -200,9 +197,9 @@ def test_robot_catalog_commands_refresh_process_snapshot(tmp_path, monkeypatch):
 
     path = tmp_path / "core.sqlite3"
     core_state = CoreStateStore(path)
-    monkeypatch.setattr(run, "BINDING_CATALOG", CATALOG)
+    CatalogStore(path).import_catalog(CATALOG, source="robot.toml")
     try:
-        info = run._prepare_catalog(path)
+        info = run._prepare_catalog(path, legacy=None)
         live = run._live_catalog(path)
         cards = run._binding_cards()
         assert isinstance(cards, LiveCards) and cards["share-sber-flat"]["filter"] == "basic_levels"

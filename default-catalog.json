@@ -1,0 +1,152 @@
+{
+  "format": "my-robot.binding-catalog",
+  "schema_version": 1,
+  "revision": 1,
+  "exported_at": null,
+  "robot_version": null,
+  "profiles": [
+    {"kind": "management", "name": "levels_rr", "type": "levels_rr", "parameters": {"buffer_ticks": 1, "target_R": [1.0, 2.0], "shares": [0.5, 0.5], "max_adds": 0, "min_be_r": 1.5, "min_stop_atr": 1.5, "min_stop_ticks": 10, "stop_beyond_bar": 1.0, "max_stop_atr": 6.0}, "status": "active", "revision": 1},
+    {"kind": "management", "name": "atr_trend", "type": "atr_trend", "parameters": {"atr_period": 14, "initial_k": 2.0, "trail_k": 2.0, "target_R": [1.0, 2.0], "shares": [0.25, 0.25], "max_adds": 2, "add_fraction": 0.5, "advance_R": 0.5, "min_stop_atr": 1.5, "min_stop_ticks": 10, "stop_beyond_bar": 1.0, "max_stop_atr": 6.0}, "status": "active", "revision": 1},
+    {"kind": "management", "name": "ma_cloud", "type": "ma_cloud", "parameters": {"ma_fast_period": 10, "ma_slow_period": 40, "buffer_ticks": 1, "max_adds": 2, "add_fraction": 0.5, "min_stop_atr": 1.5, "min_stop_ticks": 10, "stop_beyond_bar": 1.0, "max_stop_atr": 6.0}, "status": "active", "revision": 1},
+    {"kind": "management", "name": "pattern_targets", "type": "pattern_targets", "parameters": {"min_be_r": 1.5, "buffer_ticks": 1, "fractions_to_D": [0.5, 1.0], "shares": [0.5, 0.5], "max_adds": 0, "min_stop_atr": 1.5, "min_stop_ticks": 10, "stop_beyond_bar": 1.0, "max_stop_atr": 6.0}, "status": "active", "revision": 1},
+    {"kind": "filter", "name": "raw", "type": "raw", "parameters": {}, "status": "active", "revision": 1},
+    {"kind": "filter", "name": "basic_levels", "type": "basic_levels", "parameters": {}, "status": "active", "revision": 1},
+    {"kind": "filter", "name": "triple_screen", "type": "triple_screen", "parameters": {"multiplier": 5, "macd_fast": 12, "macd_slow": 26, "macd_signal": 9, "stoch_k": 14, "stoch_d": 3, "stoch_smooth_k": 3, "oversold": 20, "overbought": 80}, "status": "active", "revision": 1}
+  ],
+  "instruments": [
+    {"type": "share", "key": "SBER", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-sber-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-sber-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-sber-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-sber-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "GAZP", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-gazp-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-gazp-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-gazp-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-gazp-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "LKOH", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-lkoh-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-lkoh-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-lkoh-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-lkoh-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "GMKN", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-gmkn-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-gmkn-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-gmkn-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-gmkn-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "ROSN", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-rosn-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-rosn-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-rosn-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-rosn-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "NVTK", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-nvtk-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-nvtk-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-nvtk-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-nvtk-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "YDEX", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-ydex-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-ydex-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-ydex-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-ydex-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "TCSG", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-tcsg-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-tcsg-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-tcsg-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-tcsg-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "VTBR", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-vtbr-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-vtbr-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-vtbr-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-vtbr-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "MTSS", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-mtss-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-mtss-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-mtss-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-mtss-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "PHOR", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-phor-macd-15m-triple", "strategy": "macd_rsi_stoch", "timeframe": "15m", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-phor-macd-15m-levels", "strategy": "macd_rsi_stoch", "timeframe": "15m", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-phor-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-phor-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "ALRS", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-alrs-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-alrs-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-alrs-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-alrs-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "MOEX", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-moex-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-moex-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-moex-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-moex-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "PLZL", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-plzl-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-plzl-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-plzl-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-plzl-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "share", "key": "TATN", "timeframe": null, "status": "active", "bindings": [
+      {"id": "share-tatn-macd-4h-triple", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-tatn-macd-4h-levels", "strategy": "macd_rsi_stoch", "timeframe": "4h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "share-tatn-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "share-tatn-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "future", "key": "NG", "timeframe": "15m", "status": "active", "bindings": [
+      {"id": "future-ng-flat", "strategy": "flat_triangle", "timeframe": "15m", "management": "levels_rr", "filter": "raw", "priority": 5, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-ng-macd", "strategy": "macd_rsi_stoch", "timeframe": "15m", "management": "levels_rr", "filter": "triple_screen", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-ng-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "basic_levels", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "future", "key": "BR", "timeframe": null, "status": "active", "bindings": [
+      {"id": "future-br-macd", "strategy": "macd_rsi_stoch", "timeframe": "5m", "management": "levels_rr", "filter": "raw", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-br-flat", "strategy": "flat_triangle", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 5, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-br-harmonic", "strategy": "harmonic_abcd", "timeframe": "1h", "management": "pattern_targets", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "future-br-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "15m", "management": "ma_cloud", "filter": "basic_levels", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "future", "key": "RTS", "timeframe": "15m", "status": "active", "bindings": [
+      {"id": "future-rts-flat", "strategy": "flat_triangle", "timeframe": "15m", "management": "levels_rr", "filter": "raw", "priority": 5, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-rts-macd", "strategy": "macd_rsi_stoch", "timeframe": "15m", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-rts-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "triple_screen", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "future", "key": "SBRF", "timeframe": "15m", "status": "active", "bindings": [
+      {"id": "future-sbrf-flat", "strategy": "flat_triangle", "timeframe": "15m", "management": "levels_rr", "filter": "raw", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "future-sbrf-macd", "strategy": "macd_rsi_stoch", "timeframe": "15m", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-sbrf-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "triple_screen", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "future", "key": "GOLD", "timeframe": "15m", "status": "active", "bindings": [
+      {"id": "future-gold-flat", "strategy": "flat_triangle", "timeframe": "15m", "management": "levels_rr", "filter": "raw", "priority": 5, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-gold-macd", "strategy": "macd_rsi_stoch", "timeframe": "15m", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-gold-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "triple_screen", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "future", "key": "SILV", "timeframe": "15m", "status": "active", "bindings": [
+      {"id": "future-silv-flat", "strategy": "flat_triangle", "timeframe": "15m", "management": "levels_rr", "filter": "raw", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "future-silv-macd", "strategy": "macd_rsi_stoch", "timeframe": "15m", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-silv-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "triple_screen", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "future", "key": "SI", "timeframe": null, "status": "active", "bindings": [
+      {"id": "future-si-ma-raw", "strategy": "ma_cloud_rsi_macd", "timeframe": "5m", "management": "ma_cloud", "filter": "raw", "priority": 10, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "future-si-ma-triple", "strategy": "ma_cloud_rsi_macd", "timeframe": "5m", "management": "ma_cloud", "filter": "triple_screen", "priority": 10, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "future-si-macd", "strategy": "macd_rsi_stoch", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-si-harmonic", "strategy": "harmonic_abcd", "timeframe": "1h", "management": "pattern_targets", "filter": "basic_levels", "priority": 10, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "future-si-flat", "strategy": "flat_triangle", "timeframe": "15m", "management": "levels_rr", "filter": "raw", "priority": 5, "clusters": "off", "status": "active", "revision": 1}
+    ]},
+    {"type": "future", "key": "ED", "timeframe": null, "status": "active", "bindings": [
+      {"id": "future-ed-flat", "strategy": "flat_triangle", "timeframe": "15m", "management": "levels_rr", "filter": "raw", "priority": 5, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "future-ed-macd", "strategy": "macd_rsi_stoch", "timeframe": "1h", "management": "levels_rr", "filter": "basic_levels", "priority": 10, "clusters": "shadow", "status": "active", "revision": 1},
+      {"id": "future-ed-harmonic", "strategy": "harmonic_abcd", "timeframe": "1h", "management": "pattern_targets", "filter": "basic_levels", "priority": 10, "clusters": "off", "status": "active", "revision": 1},
+      {"id": "future-ed-ma", "strategy": "ma_cloud_rsi_macd", "timeframe": "1h", "management": "ma_cloud", "filter": "basic_levels", "priority": 10, "clusters": "off", "status": "active", "revision": 1}
+    ]}
+  ]
+}

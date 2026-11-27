@@ -9,6 +9,7 @@ from src.catalog.store import (CATALOG_CONFLICT, CATALOG_EXISTS, CONFIRM_REQUIRE
 from src.catalog.validation import check_binding_id, check_instrument, validate_binding
 from src.config import TIMEFRAMES
 from src.strategies.contracts import Assignment
+from tests.unit.catalog.support import STARTER
 
 PROFILES = {"levels_rr": {"type": "levels_rr"}, "atr_trail": {"type": "atr_trail"},
             "pattern_targets": {"type": "pattern_targets"}}
@@ -23,7 +24,8 @@ def _a(binding_id, timeframe="1h", **kwargs):
 
 SMALL = BindingCatalog.from_mappings(
     {"SBER": [_a("sber-macd", "4h", priority=10), _a("sber-flat", strategy="flat_triangle")]},
-    {"NG": [_a("ng-macd", "15m", filter_profile="raw")]}, timeframes={("share", "SBER"): "4h"})
+    {"NG": [_a("ng-macd", "15m", filter_profile="raw")]}, timeframes={("share", "SBER"): "4h"},
+    profiles=STARTER.profiles)
 
 
 def _validate(assignment):

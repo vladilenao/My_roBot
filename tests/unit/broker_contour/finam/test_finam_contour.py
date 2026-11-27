@@ -12,7 +12,7 @@ import threading
 from contextlib import contextmanager
 from decimal import Decimal
 
-from src.config import BINDING_CATALOG
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.broker_contour.finam.session import adapter
 from src.broker_contour.finam.transport import FinamTransport
 from src.broker_contour.fingerprint import fingerprint_of

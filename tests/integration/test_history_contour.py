@@ -12,6 +12,7 @@ from src.assembly.core_state import CoreStateStore
 from src.assembly.history_runs import prepare_import, run_dir
 from src.assembly.process import write_launch
 from src.catalog import BindingCatalog
+from tests.unit.catalog.support import STARTER
 from src.catalog.model import catalog_payload
 from src.history.report import REPORT_JSON
 from src.portfolio.models import ContractMeta
@@ -40,7 +41,8 @@ def _process(tmp_path, *, stop=False):
                              "to": f"{END:%Y-%m-%d %H:%M}", "pause": 0, "instruments": ["NGV6"],
                              "market_data_sync": sync.__dict__, "snapshot_generation": generation,
                              # Снимок справочника постановки (add-binding-catalog-store) — его кладёт робот.
-                             "catalog": catalog_payload(BindingCatalog.from_mappings({}, {TICKER[:2]: [ASSIGNMENT]}))})
+                             "catalog": catalog_payload(BindingCatalog.from_mappings(
+                                 {}, {TICKER[:2]: [ASSIGNMENT]}, profiles=STARTER.profiles))})
     with contextlib.ExitStack() as stack:
         for item in _assignment_patch():
             stack.enter_context(item)

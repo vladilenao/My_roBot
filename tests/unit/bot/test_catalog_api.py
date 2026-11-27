@@ -12,6 +12,7 @@ from src.bot.catalog_view import CatalogView, CatalogViewError
 from src.bot.launch_control import LaunchControl
 from src.bot.trades_view import ContourTrades, TradesError
 from src.catalog import BindingCatalog
+from tests.unit.catalog.support import STARTER
 from src.catalog.store import CatalogStore
 from src.data.export_api import MarketDataExportServer
 from src.data.market_store import MarketDataStore
@@ -30,7 +31,7 @@ CATALOG = BindingCatalog.from_mappings(
     {"NG": [_a("future-ng-macd", "macd_rsi_stoch", "15m", filter_profile="triple_screen", clusters="shadow")],
      "BR": [_a("future-br-macd", "macd_rsi_stoch", "4h")],
      "Si": [_a("future-si-levels", "levels", "1h", filter_profile="raw")]},
-    timeframes={("share", "SBER"): "1h"})
+    timeframes={("share", "SBER"): "1h"}, profiles=STARTER.profiles)
 NG_MEMBER = Member("uid-ng", {"ticker": "NGZ6", "short_name": "NG-12.26", "instrument_type": "future"},
                    {"name": "NG-12.26"})
 
@@ -62,8 +63,9 @@ def view(tmp_path):
         desired = core.desired(contour)
         return () if desired is None else desired.members
 
-    divergence = {"revision": 1, "config_diverged": True,
-                  "config_differences": [{"binding": "share-sber-flat", "change": "changed"}]}
+    divergence = {"revision": 1, "edited": False,
+                  "legacy_config": {"sections": ["[strategies.share.*]"], "migrated": False,
+                                    "message": "Секции [strategies.share.*] в robot.toml игнорируются"}}
     return CatalogView(store=CatalogStore(path), trading=_contours(tmp_path), members=members,
                        divergence=lambda: divergence)
 
@@ -99,8 +101,9 @@ def test_summary(view):
     assert payload["instruments"] == {"active": 4, "archived": 0}
     assert payload["bindings"] == {"draft": 0, "active": 4, "archived": 0}
     assert payload["import_source"] == "robot.toml" and payload["_actions"] == []
-    assert payload["config"] == {"diverged": True, "differences": [{"binding": "share-sber-flat", "change": "changed"}]}
-    assert set(payload["_links"]) == {"self", "instruments", "bindings", "profiles", "changes", "home"}
+    assert payload["legacy_config"]["sections"] == ["[strategies.share.*]"]
+    assert set(payload["_links"]) == {"self", "instruments", "bindings", "profiles", "changes", "export", "import",
+                                      "home"}
 
 
 def test_instruments_and_filters(view):
@@ -218,8 +221,7 @@ def catalog_server(view, tmp_path):
     srv = MarketDataExportServer(MarketDataStore(tmp_path / "market.sqlite3"), EXPORT_KEY, port=0,
                                  control=LaunchControl(reply_timeout=2), control_token=CONTROL_KEY)
     srv.catalog = view
-    srv.core_state = lambda: {"state": "ready", "catalog": {"revision": 1, "config_diverged": False,
-                                                            "config_differences": []}}
+    srv.core_state = lambda: {"state": "ready", "catalog": {"revision": 1, "edited": False, "legacy_config": None}}
     try:
         srv.start()
     except PermissionError:
@@ -257,7 +259,7 @@ def test_http_home_link_and_core(catalog_server):
     status, payload, _ = _call(catalog_server, "GET", views.HOME, CONTROL_KEY)
     assert status == 200 and payload["_links"]["catalog"] == {"href": "/api/v1/catalog"}
     status, payload, _ = _call(catalog_server, "GET", views.CORE, CONTROL_KEY)
-    assert payload["catalog"] == {"revision": 1, "config_diverged": False, "config_differences": []}
+    assert payload["catalog"] == {"revision": 1, "edited": False, "legacy_config": None}
     _check(payload["catalog"], {"$ref": "#/components/schemas/CoreCatalog"})
 
 

@@ -59,6 +59,8 @@ CATALOG_INSTRUMENTS = CATALOG + "/instruments"
 CATALOG_BINDINGS = CATALOG + "/bindings"
 CATALOG_CHANGES = CATALOG + "/changes"
 CATALOG_PROFILES = CATALOG + "/profiles"   # профили управления и фильтры (add-binding-catalog-profiles)
+CATALOG_EXPORT = CATALOG + "/export"       # выгрузка и загрузка справочника (add-binding-catalog-export)
+CATALOG_IMPORT = CATALOG + "/import"
 
 MODE_ON = "on"
 NO_ENTRIES = "no_entries"
@@ -94,6 +96,9 @@ PROBLEM_TITLES = {
     "CATALOG_EXISTS": "Уже есть в справочнике",
     "CATALOG_CONFLICT": "Сейчас нельзя",
     "INSTRUMENT_REJECTED": "Брокер не подтвердил инструмент",
+    # Загрузка файла справочника (add-binding-catalog-export).
+    "IMPORT_REJECTED": "Загрузка не применена",
+    "PRECONDITION_REQUIRED": "Нужен If-Match",
 }
 _CORE_BRIEF = ("state", "error", "attempts", "next_retry_at")
 
@@ -267,7 +272,8 @@ def run_action_list(run_id: str, names) -> list[dict]:
 # --- ошибки ------------------------------------------------------------------------
 
 def problem(status: int, code: str, detail: str, extra: dict | None = None) -> dict:
-    """Тело ``application/problem+json``; из ``extra`` берутся только ``rejections``, ``core``, ``pid`` и ``suggestions``."""
+    """Тело ``application/problem+json``; из ``extra`` берутся только ``rejections``, ``core``, ``pid``, ``suggestions``
+    и ``plan`` (план загрузки справочника: ``summary``, ``rejected``, ``confirm``)."""
     body = {"type": PROBLEM_TYPE + code.lower().replace("_", "-"), "title": PROBLEM_TITLES.get(code, code),
             "status": int(status), "code": code, "detail": detail}
     extra = extra or {}
@@ -281,4 +287,6 @@ def problem(status: int, code: str, detail: str, extra: dict | None = None) -> d
         body["pid"] = extra["pid"]
     if extra.get("suggestions") is not None:
         body["suggestions"] = [str(item) for item in extra["suggestions"]]
+    if isinstance(extra.get("plan"), dict):
+        body["plan"] = {name: extra["plan"].get(name) for name in ("summary", "rejected", "confirm")}
     return body

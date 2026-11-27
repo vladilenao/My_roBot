@@ -417,9 +417,14 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             payload, revision = catalog.get(path, query)
         except CatalogViewError as exc:
-            self._problem(exc.status, exc.code, exc.detail)
+            self._problem(exc.status, exc.code, exc.detail, exc.extra)
             return
-        self._json(HTTPStatus.OK, payload, headers=views.etag(revision))
+        headers = views.etag(revision)
+        if path.rstrip("/") == views.CATALOG_EXPORT:
+            # Файл выгрузки справочника (add-binding-catalog-export): имя — ревизия и дата выгрузки.
+            day = str(payload.get("exported_at") or "")[:10].replace("-", "")
+            headers["Content-Disposition"] = f'attachment; filename="catalog-r{revision}-{day}.json"'
+        self._json(HTTPStatus.OK, payload, headers=headers)
 
     def _catalog_command(self, path: str) -> None:
         """Команды справочника (add-binding-catalog-edit): ``If-Match`` — ревизия, ответ — ресурс с ``ETag``."""
@@ -439,7 +444,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             status, payload, headers = commands.handle(self.command, path, body, expected)
         except CatalogViewError as exc:
-            self._problem(exc.status, exc.code, exc.detail)
+            self._problem(exc.status, exc.code, exc.detail, exc.extra)
             return
         self._json(HTTPStatus(status), payload, headers=headers)
 

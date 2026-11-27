@@ -25,7 +25,6 @@ import pandas as pd
 import pytest
 from pandas.testing import assert_frame_equal
 
-from src.config_loader import app_dir, load_config
 from src.market_context.models import MarketContext
 from src.market_context.sr_levels import SRLevelsCalculator
 from src.market_context.trend import TrendAnalyzer
@@ -80,10 +79,10 @@ LEVEL_DRIVEN = ("levels_rr", "ma_cloud")
 
 
 def _profiles_config() -> dict:
-    """Профили из поставляемого ``default.toml``, а не из тестового заполнителя."""
-    bundled = app_dir() / "default.toml"
-    config = load_config({}, config_file=bundled.parent / "no_such_robot.toml", bundled_file=bundled)
-    return config["trade_management_profiles"]
+    """Профили поставляемого стартового набора справочника (``default-catalog.json``), а не тестового заполнителя."""
+    from src.catalog.document import starter_catalog
+
+    return starter_catalog().management_profiles()
 
 
 class _Contract:

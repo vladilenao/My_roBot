@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from src.config import BINDING_CATALOG
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly import core as core_module
 from src.assembly.contracts import instrument_payload
 from src.assembly.demand import ContourDemandPoller, merge_demand, merge_obligations

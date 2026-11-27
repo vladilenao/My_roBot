@@ -257,7 +257,7 @@ def test_instruments(env):
 def test_summary_actions_and_edited(env):
     summary, _ = env.view.get(views.CATALOG, {})
     assert summary["edited"] is False and _names(summary["_actions"]) == ["add-instrument", "add-binding",
-                                                                         "add-profile"]
+                                                                         "add-profile", "export", "import"]
     _run(env, "PATCH", SBER_FLAT, {"priority": 2})
     summary, revision = env.view.get(views.CATALOG, {})
     assert summary["edited"] is True and revision == 2

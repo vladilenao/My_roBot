@@ -9,16 +9,14 @@ from src.config_loader import (
     broker_contour_defaults,
     HISTORY_LOGGING_DEFAULTS,
     HISTORY_SCHEDULE_DEFAULTS,
-    ConfigError,
+    LEGACY_KEY,
     app_dir,
-    catalog_errors,
+    ConfigError,
     load_config,
 )
-from src.catalog import BindingCatalog, CatalogSource, TomlCatalogSource
-from src.catalog.model import CatalogProfile, config_profiles
+from src.catalog.legacy import LegacyConfig
 from src.clusters.settings import ClusterSettings
 from src.trade_management.intraday_settings import IntradaySettings
-from src.decision.filters.triple_screen import TripleScreenParams
 from src.events.types import NOTIFICATION_EVENT_TYPES, TRADING_EVENT_TYPES
 
 load_dotenv()  # загружает переменные из .env
@@ -119,23 +117,6 @@ _DEFAULTS = {
     # Live-ingestion: предварительный инженерный профиль design 11c. Значения
     # не являются SLA брокера и не наследуются от [tick] timeout_secs.
     **{f"market_data_{name}": value for name, value in MarketDataSettings().as_dict().items()},
-    # Привязки инструментов к активным стратегиям (имена из реестра src.strategies)
-    "share_strategies": {
-        "SBER": {
-            "strategies": [
-                {"id": "share-sber-macd", "name": "macd_rsi_stoch", "management": "levels_rr"},
-                {"id": "share-sber-flat", "name": "flat_triangle", "management": "levels_rr"},
-                {"id": "share-sber-harmonic", "name": "harmonic_abcd", "management": "pattern_targets"},
-                {"id": "share-sber-ma", "name": "ma_cloud_rsi_macd", "management": "ma_cloud"},
-            ],
-        },
-    },
-    "future_strategies": {
-        "NG": {"strategies": [{"id": "future-ng-macd", "name": "macd_rsi_stoch", "management": "levels_rr"}]},
-        "BR": {"strategies": [{"id": "future-br-macd", "name": "macd_rsi_stoch", "management": "levels_rr"}]},
-        "SI": {"strategies": [{"id": "future-si-macd", "name": "macd_rsi_stoch", "management": "levels_rr"}]},
-        "ED": {"strategies": [{"id": "future-ed-macd", "name": "macd_rsi_stoch", "management": "levels_rr"}]},
-    },
     # Логирование (секция [logging] в robot.toml)
     "logging_service_uid": "b7e3a1c4-92f8-4d5e-a016-7f8b2c3d4e5a",
     "logging_file": "bot_debug.log",
@@ -288,28 +269,12 @@ NOTIFIER_TELEGRAM_MAX_TRANSPORT_ATTEMPTS: int = int(
     _CONFIG["notifier_telegram_max_transport_attempts"]
 )
 
-# Параметры профиля triple_screen (методика Элдера) из [strategies.filter.triple_screen];
-# при отсутствии секции — дефолты (множитель 5, MACD 12/26/9, Stochastic 14/3/3, 20/80).
-TRIPLE_SCREEN_PARAMS: TripleScreenParams = TripleScreenParams.from_config(
-    _CONFIG.get("triple_screen_params") or {}
-)
-
-# Справочник инструментов и привязок (refactor-binding-catalog): источник — таблицы
-# [strategies.share.*] (тикер акции) и [strategies.future.*] (двухбуквенный код базового
-# актива: "NG" покрывает NGU6, NGZ7 и любые следующие контракты). Снимок строится при импорте:
-# недопустимые привязки, ТФ и иерархия triple_screen — fail-fast ConfigError. Модули получают
-# снимок от точки сборки (run.py) и не читают его отсюда.
-# Профили управления и фильтры конфигурации (add-binding-catalog-profiles): источник первого импорта в справочник
-# и сверки; торгуют профили справочника. Снимок без профилей (тесты, прогон до К4) отвечает ими же.
-CATALOG_PROFILES: tuple[CatalogProfile, ...] = config_profiles(
-    _CONFIG.get("trade_management_profiles", {}), TRIPLE_SCREEN_PARAMS)
-CATALOG_SOURCE: CatalogSource = TomlCatalogSource(
-    _CONFIG, default_timeframe=TIMEFRAME, timeframes=tuple(TIMEFRAMES),
-    triple_screen_multiplier=TRIPLE_SCREEN_PARAMS.multiplier, path=app_dir() / "robot.toml",
-    profiles=CATALOG_PROFILES,
-)
-with catalog_errors():
-    BINDING_CATALOG: BindingCatalog = CATALOG_SOURCE.load()
+# Инструменты, привязки, профили управления и фильтры — справочник в core.sqlite3 (refactor-binding-catalog,
+# К0–К5): модули получают снимок от точки сборки (run.py). Старые секции [strategies.*] и
+# [trade_management.profiles.*] в robot.toml конфигурация не читает: файл и имена секций — для однократного
+# переноса при пустом справочнике и предупреждения (add-binding-catalog-export); иначе None.
+_LEGACY = _CONFIG.get(LEGACY_KEY)
+LEGACY_CONFIG: LegacyConfig | None = None if _LEGACY is None else LegacyConfig(Path(_LEGACY[0]), _LEGACY[1])
 
 # Кластерный фильтр входа: пороги из [clusters], режим — у каждой привязки.
 CLUSTER_SETTINGS: ClusterSettings = ClusterSettings.from_config(_CONFIG.get("clusters_params") or {})
@@ -376,7 +341,6 @@ AUDIT_FILE = _CONFIG.get("audit_file", "trade_decision_trace.log")
 AUDIT_MAX_BYTES = _CONFIG.get("audit_max_bytes", 10_485_760)
 AUDIT_BACKUP_COUNT = _CONFIG.get("audit_backup_count", 5)
 RISK_LIMITS = dict(_CONFIG.get("risk_limits", {}))
-TRADE_MANAGEMENT_PROFILES = dict(_CONFIG.get("trade_management_profiles", {}))
 CONTRACT_EXPIRY_BLOCK_DAYS = _CONFIG["contract_expiry_block_days"]
 CONTRACT_EXPIRY_CLOSE_BEFORE_END_MIN = _CONFIG["contract_expiry_close_before_end_min"]
 TRADING_DIRECTIONS = dict(_CONFIG.get("directions", {}))

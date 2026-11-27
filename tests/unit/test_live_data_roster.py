@@ -7,7 +7,7 @@ import tomllib
 import pytest
 
 import src.config as config
-from src.catalog.validation import expand_tables
+from src.catalog.document import starter_catalog
 from src.data.ingestion_settings import MarketDataSettings
 from src.decision.filters.triple_screen import TripleScreenParams, tf_hierarchy
 from src.history.warmup import live_data_requirements
@@ -15,20 +15,20 @@ from src.strategies.contracts import Assignment
 
 
 def test_shipped_roster_fits_live_data_limits(monkeypatch):
-    # Инварианты поставляемого default.toml, а не снимок состава: смена
-    # таймфреймов стратегий не должна требовать правки чисел в тесте.
-    # Каждый ticker/family здесь один UID.
+    # Инварианты поставляемого стартового набора справочника (default-catalog.json), а не снимок состава:
+    # смена таймфреймов стратегий не должна требовать правки чисел в тесте. Каждый ticker/family — один UID.
     with (Path(__file__).resolve().parents[2] / "default.toml").open("rb") as source:
         settings = tomllib.load(source)
     monkeypatch.setattr("src.history.warmup.get_strategy",
                         lambda name, profile: SimpleNamespace(required_history=lambda: 1))
-    params = TripleScreenParams.from_config(settings["strategies"]["filter"]["triple_screen"])
-    profiles = settings["trade_management"]["profiles"]
+    starter = starter_catalog()
+    params = starter.triple_screens()["triple_screen"]
+    profiles = starter.management_profiles()
     ladder = tuple(config.TIMEFRAMES)
     roster = set()
     instruments = []
     for kind in ("share", "future"):
-        assignments = expand_tables(settings["strategies"][kind], settings["robot"]["timeframe"], ladder)
+        assignments = starter.share if kind == "share" else starter.future
         for ticker, bindings in assignments.items():
             uid = f"{kind}:{ticker}"
             instruments.append(uid)

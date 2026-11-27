@@ -2,6 +2,9 @@
 
 import pytest
 
+from src.catalog import CatalogError
+from src.catalog.document import document_catalog, starter_document
+from src.catalog.legacy import legacy_document
 from src.clusters.settings import ClusterSettings
 from src.config_loader import ConfigError, load_config
 
@@ -18,27 +21,32 @@ def _strategies(extra=""):
     return "[strategies.future.BR]\nstrategies = [\n    " + ASSIGNMENT % extra + ",\n]\n"
 
 
+def _migrated(tmp_path, text):
+    """Ключ clusters привязки — у справочника: старая секция переносится с теми же проверками."""
+    path = tmp_path / "robot.toml"
+    path.write_text(text, encoding="utf-8")
+    timeframes = ("1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w", "1M")
+    document = legacy_document(path, starter=starter_document(), default_timeframe="1h", timeframes=timeframes)
+    return document_catalog(document, timeframes=timeframes, where=path.name)
+
+
 def test_defaults_without_section(tmp_path):
     config = _load(tmp_path, _strategies(', clusters = "shadow"'))
 
     settings = ClusterSettings.from_config(config.get("clusters_params") or {})
-    assert config["future_strategies"]["BR"]["strategies"][0]["clusters"] == "shadow"
+    assert _migrated(tmp_path, _strategies(', clusters = "shadow"')).binding("future-br-macd").clusters == "shadow"
     assert (settings.pre_move_veto_sigma, settings.initiative_max_sigma, settings.extreme_position) == (1.5, 0.5, 0.8)
     assert (settings.climax_window_min, settings.initiative_window_min, settings.sigma_days) == (30, 60, 10)
     assert (settings.stream, settings.consumer_group, settings.enforce_level) == ("cluster.events", "robot-v1", "veto")
 
 
 def test_assignment_without_key_is_off(tmp_path):
-    from src.catalog.validation import expand_tables
-
-    config = _load(tmp_path, _strategies())
-
-    assert expand_tables(config["future_strategies"], "1h", ("1h",))["BR"][0].clusters == "off"
+    assert _migrated(tmp_path, _strategies()).binding("future-br-macd").clusters == "off"
 
 
 def test_invalid_mode(tmp_path):
-    with pytest.raises(ConfigError, match="future-br-macd.*off.*shadow.*enforce"):
-        _load(tmp_path, _strategies(', clusters = "on"'))
+    with pytest.raises(CatalogError, match="future-br-macd.*off.*shadow.*enforce"):
+        _migrated(tmp_path, _strategies(', clusters = "on"'))
 
 
 def test_section_overrides(tmp_path):

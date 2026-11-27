@@ -1,38 +1,46 @@
-"""Справочник из конфигурации и граница: глобалы привязок читает только слой конфигурации."""
+"""Конфигурация без привязок и профилей (add-binding-catalog-export): граница справочника."""
 
 import ast
+import tomllib
 from pathlib import Path
 
+import pytest
+
 import src.config as config
-from src.catalog import BindingCatalog, TomlCatalogSource
-from src.catalog.validation import expand_tables
+from src.config_loader import ConfigError, LEGACY_KEY, app_dir, load_config
 
 ROOT = Path(__file__).resolve().parents[3]
-REMOVED = {"SHARE_STRATEGIES", "FUTURE_STRATEGIES", "CLUSTERS_ENABLED", "ACTIVE_TIMEFRAMES"}
-CONFIG_LAYER = {ROOT / "src" / "config.py", ROOT / "src" / "config_loader.py"}
+FORMER = {"SHARE_STRATEGIES", "FUTURE_STRATEGIES", "CLUSTERS_ENABLED", "ACTIVE_TIMEFRAMES"}
+REMOVED = FORMER | {"BINDING_CATALOG", "CATALOG_SOURCE", "CATALOG_PROFILES", "TRADE_MANAGEMENT_PROFILES",
+                    "TRIPLE_SCREEN_PARAMS"}
 
 
-def test_config_builds_snapshot_from_toml_source():
-    assert isinstance(config.CATALOG_SOURCE, TomlCatalogSource)
-    assert isinstance(config.BINDING_CATALOG, BindingCatalog)
-    assert config.BINDING_CATALOG == config.CATALOG_SOURCE.load()
-    assert config.BINDING_CATALOG.revision == 0
+def test_config_has_no_catalog_globals():
     assert not REMOVED & set(vars(config))
+    assert config.LEGACY_CONFIG is None or config.LEGACY_CONFIG.sections
 
 
-def test_snapshot_answers_like_former_globals():
-    """Запросы снимка дают то же, что прежние глобалы ``src.config`` на той же конфигурации."""
-    raw = config._CONFIG
-    share = expand_tables(raw["share_strategies"], config.TIMEFRAME, tuple(config.TIMEFRAMES))
-    future = expand_tables(raw["future_strategies"], config.TIMEFRAME, tuple(config.TIMEFRAMES))
-    catalog = config.BINDING_CATALOG
-    assert catalog.share == share and catalog.future == future
-    assert list(catalog.share) == list(share) and list(catalog.future) == list(future)
-    items = [item for source in (share, future) for assignments in source.values() for item in assignments]
-    assert catalog.clusters_enabled == any(item.clusters != "off" for item in items)
-    assert catalog.active_timeframes == frozenset(item.timeframe for item in items)
-    assert catalog.index() == {item.id: (kind, key, item) for kind, source in (("share", share), ("future", future))
-                               for key, assignments in source.items() for item in assignments}
+def test_bundled_default_has_no_legacy_sections():
+    data = tomllib.loads((ROOT / "default.toml").read_text(encoding="utf-8"))
+    assert "strategies" not in data and "trade_management" not in data
+    assert LEGACY_KEY not in load_config({}, bundled_file=app_dir() / "default.toml",
+                                         config_file=app_dir() / "missing.toml")
+
+
+def test_legacy_sections_do_not_fail_loading(tmp_path):
+    path = tmp_path / "robot.toml"
+    path.write_text('[robot]\ntimeframe = "15m"\n[strategies.share.SBER]\nbogus = 1\n'
+                    '[trade_management.profiles.levels_rr]\ntarget_R = "x"\n', encoding="utf-8")
+    loaded = load_config({}, bundled_file=app_dir() / "default.toml", config_file=path)
+    assert loaded["timeframe"] == "15m"
+    assert loaded[LEGACY_KEY] == (path, ("[strategies.share.*]", "[trade_management.profiles.*]"))
+
+
+def test_unknown_section_still_fails(tmp_path):
+    path = tmp_path / "robot.toml"
+    path.write_text("[strategy]\nx = 1\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match=r"незнакомая секция \[strategy\]"):
+        load_config({}, bundled_file=app_dir() / "default.toml", config_file=path)
 
 
 def _module_names(path: Path) -> set[str]:
@@ -41,17 +49,15 @@ def _module_names(path: Path) -> set[str]:
     for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
         if isinstance(node, ast.ImportFrom) and node.module == "src.config":
             names |= {alias.name for alias in node.names}
-        elif isinstance(node, ast.Attribute) and node.attr in REMOVED | {"BINDING_CATALOG"}:
+        elif isinstance(node, ast.Attribute) and node.attr in REMOVED and isinstance(node.value, ast.Name) \
+                and node.value.id in ("config", "src"):
             names.add(node.attr)
-        elif isinstance(node, ast.Name) and node.id in REMOVED:
+        elif isinstance(node, ast.Name) and node.id in FORMER:
             names.add(node.id)
     return names
 
 
-def test_only_config_layer_and_assembly_point_read_bindings():
-    sources = [path for path in (ROOT / "src").rglob("*.py") if path not in CONFIG_LAYER]
-    offenders = {str(path.relative_to(ROOT)): sorted(_module_names(path) & (REMOVED | {"BINDING_CATALOG"}))
-                 for path in sources}
+def test_no_module_reads_removed_globals():
+    sources = [*(ROOT / "src").rglob("*.py"), ROOT / "run.py"]
+    offenders = {str(path.relative_to(ROOT)): sorted(_module_names(path) & REMOVED) for path in sources}
     assert {path: names for path, names in offenders.items() if names} == {}
-    # Точка сборки берёт снимок, но не прежние словари.
-    assert not _module_names(ROOT / "run.py") & REMOVED

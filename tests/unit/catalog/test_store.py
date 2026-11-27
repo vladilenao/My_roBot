@@ -1,4 +1,4 @@
-"""Справочник в core.sqlite3: миграция, импорт, снимок, проверка, сверка (add-binding-catalog-store)."""
+"""Справочник в core.sqlite3: миграция, импорт, снимок, проверка (add-binding-catalog-store)."""
 
 import sqlite3
 
@@ -7,8 +7,11 @@ import pytest
 from src.assembly.core_state import SCHEMA_VERSION, CoreStateStore
 from src.catalog import BindingCatalog, CatalogError
 from src.catalog.model import catalog_from_payload, catalog_payload
-from src.catalog.store import (CatalogMissing, CatalogStore, StoredCatalogSource, compare_catalogs, read_snapshot)
-from src.config import BINDING_CATALOG, TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
+from src.catalog.store import (CatalogMissing, CatalogStore, StoredCatalogSource, read_snapshot)
+from src.config import TIMEFRAMES
+from tests.unit.catalog.support import MANAGEMENT_PROFILES as TRADE_MANAGEMENT_PROFILES
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
+from tests.unit.catalog.support import TRIPLE_SCREEN as TRIPLE_SCREEN_PARAMS
 from src.strategies.contracts import Assignment
 
 PROFILES = {"levels_rr": {"type": "levels_rr"}, "pattern_targets": {"type": "pattern_targets"}}
@@ -21,7 +24,8 @@ def _a(binding_id, timeframe="1h", **kwargs):
 
 SMALL = BindingCatalog.from_mappings(
     {"SBER": [_a("sber-macd", "4h", priority=10, clusters="shadow"), _a("sber-flat", strategy="flat_triangle")]},
-    {"NG": [_a("ng-macd", "15m", filter_profile="raw")]}, timeframes={("share", "SBER"): "4h"})
+    {"NG": [_a("ng-macd", "15m", filter_profile="raw")]}, timeframes={("share", "SBER"): "4h"},
+    profiles=BINDING_CATALOG.profiles)
 
 
 def _source(path, *, readonly=False, profiles=PROFILES):
@@ -82,7 +86,7 @@ def test_import_of_defaults_gives_the_same_snapshot(tmp_path):
         # Инструменты, ТФ по умолчанию, привязки, поля и порядок — как у снимка конфигурации.
         assert catalog.instruments == BINDING_CATALOG.instruments
         assert catalog.share == BINDING_CATALOG.share and catalog.future == BINDING_CATALOG.future
-        assert compare_catalogs(BINDING_CATALOG, catalog) == []
+    assert read_snapshot(path).profiles == BINDING_CATALOG.profiles
 
     state, instruments, bindings = CatalogStore(path).contents()
     assert state.import_source == "robot.toml" and state.revision == 1
@@ -168,10 +172,6 @@ def test_drafts_and_archive_do_not_trade(tmp_path):
     catalog = _source(path, readonly=True).load()
     assert [item.id for item in catalog.bindings()] == ["sber-macd"]
     assert [item.key for item in catalog.instruments] == ["SBER"]
-    # В конфигурации есть, в торговом снимке справочника нет — «added».
-    assert compare_catalogs(SMALL, catalog) == [{"instrument": "future:NG", "change": "added"},
-                                                {"binding": "sber-flat", "change": "added"},
-                                                {"binding": "ng-macd", "change": "added"}]
 
 
 def test_readonly_source_does_not_write(tmp_path):
@@ -204,21 +204,6 @@ def test_pattern_targets_with_pattern_strategy_is_fine(tmp_path):
     binding = _a("abcd", strategy="harmonic_abcd", management="pattern_targets")
     CatalogStore(path).import_catalog(BindingCatalog.from_mappings({"SBER": [binding]}), source="robot.toml")
     assert _source(path).load().binding("abcd") == binding
-
-
-# --- сверка с конфигурацией -----------------------------------------------------------
-def test_compare_catalogs_reports_changes_without_order():
-    reordered = BindingCatalog.from_mappings(
-        {"SBER": [_a("sber-flat", strategy="flat_triangle"), _a("sber-macd", "4h", priority=10, clusters="shadow")]},
-        {"NG": [_a("ng-macd", "15m", filter_profile="raw")]}, timeframes={("share", "SBER"): "4h"})
-    assert compare_catalogs(SMALL, reordered) == []
-    edited = BindingCatalog.from_mappings(
-        {"SBER": [_a("sber-macd", "4h", priority=10, clusters="shadow"), _a("sber-new")]},
-        {"NG": [_a("ng-macd", "15m", filter_profile="basic_levels")]})
-    assert compare_catalogs(edited, SMALL) == [{"instrument": "share:SBER", "change": "changed"},
-                                               {"binding": "sber-new", "change": "added"},
-                                               {"binding": "ng-macd", "change": "changed"},
-                                               {"binding": "sber-flat", "change": "removed"}]
 
 
 def test_snapshot_round_trips_through_json():
