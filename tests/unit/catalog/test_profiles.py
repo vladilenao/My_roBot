@@ -268,7 +268,7 @@ def test_copy_switch_binding_and_archive(env):
     status, payload, _ = _run(env, "POST", views.CATALOG_PROFILES + "/management/levels_rr_wide/archive", {})
     assert payload["status"] == "archived" and [item["name"] for item in payload["_actions"]] == ["restore", "copy"]
     error = _refused(env, "PATCH", views.CATALOG_BINDINGS + "/future-br-macd", {"management": "levels_rr_wide"})
-    assert (error.status, error.code) == (422, "CATALOG_INVALID")
+    assert (error.status, error.code) == (422, "CATALOG_INVALID") and "в архиве" in error.detail
 
 
 def test_patch_merges_parameters_and_base_is_immutable(env):
@@ -434,3 +434,17 @@ def test_controls_reprofile_and_account_hears_about_profile(tmp_path):
     account.apply()
     assert seen == [("reprofile", 2), ("rebind", {"future-ng-macd"}), ("account", 2)]
     assert changed == [(["future-ng-macd"], ["профиль управления levels_rr версия 1 → 2: max_adds 0 → 1"])]
+
+
+def test_switch_to_new_profile_is_one_settings_line(tmp_path):
+    """Привязку переключили на только что созданный профиль: в сообщении — смена управления, а не перечень
+    параметров нового профиля (ручная проверка 6.4, 27.11)."""
+    store = _store(tmp_path)
+    follower = CatalogFollower(store.path, catalog=read_snapshot(store.path), load=lambda: read_snapshot(store.path),
+                               contour_id="finam", every_secs=0)
+    store.create_profile(MANAGEMENT, "levels_rr_k4check", "levels_rr", dict(TRADE_MANAGEMENT_PROFILES["levels_rr"]),
+                         validate=_validate(MANAGEMENT))
+    store.update_binding("future-ng-macd", {"management": "levels_rr_k4check"}, validate=lambda assignment: None)
+    update = follower.poll()
+    assert journal_lines(update, "future-ng-macd") == (1, 2, ["управление levels_rr → levels_rr_k4check"])
+    assert update.changed == {"future-ng-macd"} and update.profiled == frozenset()   # смена ссылки — не профилем

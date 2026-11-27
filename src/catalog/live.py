@@ -169,11 +169,15 @@ class CatalogUpdate:
         return [item for item in self.changes if item.get("entity") == "binding" and item.get("entity_id") == binding_id]
 
     def profile_changes_of(self, binding_id: str) -> list[dict]:
-        """Записи журнала о профилях привязки (её профиль управления и фильтр в новом снимке)."""
-        found = self.catalog.binding(binding_id) or self.before.binding(binding_id)
-        if found is None:
+        """Записи журнала о профилях привязки: профиль управления или фильтр, который был у неё и до, и после
+        ревизии. Переключение на другой (в том числе только что созданный) профиль — строка настроек привязки,
+        а не перечень параметров нового профиля."""
+        before, after = self.before.binding(binding_id), self.catalog.binding(binding_id)
+        if before is None or after is None:
             return []
-        refs = {("management", found.management), ("filter", found.filter_profile)}
+        refs = {(kind, name) for kind, name, old in (("management", after.management, before.management),
+                                                     ("filter", after.filter_profile, before.filter_profile))
+                if name == old}
         return [item for item in self.changes if (item.get("entity"), item.get("entity_id")) in refs]
 
 
@@ -183,7 +187,7 @@ def profiled_bindings(before: BindingCatalog, after: BindingCatalog) -> frozense
     old, new = before.index(), after.index()
     touched = set()
     for key in old.keys() & new.keys():
-        if before.binding_profiles(old[key][2]) != after.binding_profiles(new[key][2]):
+        if old[key] == new[key] and before.binding_profiles(old[key][2]) != after.binding_profiles(new[key][2]):
             touched.add(key)
     return frozenset(touched)
 

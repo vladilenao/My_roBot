@@ -144,7 +144,7 @@ def test_create_binding_explicit_id_is_unique_forever(store):
     with pytest.raises(CatalogRefused) as caught:
         _create(store, binding_id="sber-flat")
     assert caught.value.code == CATALOG_EXISTS and "архиве" in caught.value.detail
-    with pytest.raises(CatalogError, match="неизвестный management"):
+    with pytest.raises(CatalogError, match="no_such.* нет в справочнике"):
         _create(store, binding_id="sber-new", management="no_such")
     assert store.state().revision == 2      # отказ проверки ничего не записал
 

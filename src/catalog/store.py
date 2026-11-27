@@ -650,8 +650,8 @@ class CatalogStore:
             row = StoredBinding(binding_id, instrument_type, key, strategy, timeframe, management, filter_profile,
                                 priority, clusters, status, (last if last is not None else -1) + 1, 1, tx.revision,
                                 tx.now, tx.now)
+            tx.check_profiles(row)          # «в архиве» понятнее, чем «неизвестный профиль» проверки снимка
             validate(row.assignment())
-            tx.check_profiles(row)
             tx.put_binding(row)
             tx.log(CREATE, "binding", binding_id, None, row.journal(), message or "Привязка создана")
         return CatalogWrite(row, tx.revision, True)
@@ -671,8 +671,8 @@ class CatalogStore:
             if updated != row:
                 updated = replace(updated, revision=row.revision + 1, catalog_revision=tx.revision,
                                   updated_at=tx.now)
-                validate(updated.assignment())
                 tx.check_profiles(updated)
+                validate(updated.assignment())
                 if guard is not None:
                     guard(tx.conn, row, "edit")
                 tx.put_binding(updated)
@@ -698,9 +698,9 @@ class CatalogStore:
                     instrument = tx.instrument(row.instrument_type, row.instrument_key)
                     if instrument.status != ACTIVE:
                         raise CatalogRefused(CATALOG_CONFLICT, f"Инструмент {instrument.ref} в архиве.")
+                    tx.check_profiles(row)
                     if validate is not None:
                         validate(row.assignment())
-                    tx.check_profiles(row)
                 elif guard is not None:
                     guard(tx.conn, row, "archive" if status == ARCHIVED else "deactivate")
                 return_row = replace(row, status=status, revision=row.revision + 1, catalog_revision=tx.revision,
