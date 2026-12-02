@@ -546,6 +546,11 @@ class LiveAnalysis:
                 self._guard_sessions(instrument, needs, managed, execution_complete)
                 for tf in sorted({a.timeframe for a in self.bot._strategies_for(instrument)} | set(needs)):
                     bindings = self._bindings(instrument, tf)
+                    if bindings and self._key(instrument, tf) not in self.states:
+                        # Привязка с новой парой добавлена на ходу и ещё в прогреве
+                        # (fix-binding-warmup-tick): состояние пары заведёт стартовый
+                        # обзор при допуске (bootstrap_instrument), до него пару не обходим.
+                        continue
                     if not bindings and self._key(instrument, tf) not in self.states:
                         self._prime_management_pair(instrument, tf, needs[tf])
                     frame = self.cache.frame_for(instrument, tf)
