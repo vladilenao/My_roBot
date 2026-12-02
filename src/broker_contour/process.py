@@ -342,7 +342,11 @@ class BrokerContour:
                                 stops=stops, order_outcome=guards.order_outcome)
             holder["broker"] = broker
             # Настоящие комиссии брокера (add-account-vs-emulation-report): источник — у адаптера.
-            holder["fees"] = None if link.fee_source is None else link.fee_source(lambda: storage.connection)
+            holder["fees"] = (None if link.fee_source is None
+                              else link.fee_source(lambda: storage.connection, ledger))
+            # Ставка комиссии инструмента до клиринга (fix-finam-fee-estimate).
+            holder["commission_rate"] = (None if link.commission_rate is None
+                                         else link.commission_rate(lambda: storage.connection))
             return broker
 
         strategies: tuple[dict, dict] = ({}, {})
@@ -356,7 +360,9 @@ class BrokerContour:
         self._control = control
         trading = BrokerTrading(broker_factory=broker_factory, capital=lambda: self._capital,
                                 initial_deposit=admitted.snapshot.rub, poll=control.apply,
-                                execution_alarm=self._execution_alarm)
+                                execution_alarm=self._execution_alarm,
+                                commission_rate=None if link.commission_rate is None else
+                                lambda instrument, now: holder["commission_rate"](instrument, now))
         contour = self._trading_factory(trading, control, strategies)
         stream = None
         try:

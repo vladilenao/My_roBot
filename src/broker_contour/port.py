@@ -266,9 +266,13 @@ class TradingLink:
     margin_limits: MarginLimits | None
     fills_prefix: str                       # номера исполнений <префикс>:<сделка>, <префикс>-order:<заявка>:<лоты>
     margin_every: timedelta                 # как часто перечитывать ГО брокера
-    fee_source: Callable[[Callable[[], Any]], FeeSource] | None = None
+    # Настоящие комиссии исполнений: фабрика от соединения журнала сделок и журнала заявок ``OrderLedger``.
+    fee_source: Callable[[Callable[[], Any], Any], FeeSource] | None = None
     # Расходы счёта без сделки (add-finam-compare): фабрика от ``BrokerStore`` контура; у Т-Инвест нет.
     account_fees: Callable[[Any], AccountFeeSource] | None = None
+    # Ставка комиссии инструмента до клиринга (fix-finam-fee-estimate): фабрика от соединения журнала,
+    # ``(инструмент, сейчас) → CommissionRate | None``; у Т-Инвест нет — действует ``commission_pct``.
+    commission_rate: Callable[[Callable[[], Any]], Callable[[Any, datetime], Any]] | None = None
 
 
 @runtime_checkable

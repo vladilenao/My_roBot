@@ -11,7 +11,7 @@ from typing import Callable, Mapping, Sequence
 from uuid import uuid4
 from contextlib import contextmanager
 
-from src.broker.port import BrokerPort, ExecutionEvent, ExecutionStatus, FeeAdjustment, resolve_execution_fee
+from src.broker.port import BrokerPort, CommissionRate, ExecutionEvent, ExecutionStatus, FeeAdjustment, resolve_execution_fee
 from src.logging_setup import get_logger
 from src.market_calendar.expiry import expiry_cutoff
 from src.portfolio.risk import PortfolioRiskManager, RiskLimits, RiskTrade
@@ -298,6 +298,7 @@ class TradeManager:
         session_calendar: Callable[[object, datetime], object] | None = None,
         protection_timeframe: str = "1m",
         capital_provider: Callable[[], Decimal | None] | None = None,
+        commission_rate: Callable[[object, datetime], CommissionRate | None] | None = None,
     ) -> None:
         self._storage = storage
         self._broker = broker
@@ -321,6 +322,8 @@ class TradeManager:
         self._commission = Decimal(str(commission)) if commission is not None else Decimal("0")
         # Комиссия за сторону, % стоимости контракта (add-commission-pct); None — ``commission`` ₽ за контракт.
         self._commission_pct = Decimal(str(commission_pct)) if commission_pct is not None else None
+        # Ставка инструмента вместо общего процента (fix-finam-fee-estimate); None — всегда ``commission_pct``.
+        self._commission_rate = commission_rate
         self._slippage = Decimal(str(slippage)) if slippage is not None else Decimal("0")
         self._slippage_tolerance = (
             Decimal(str(slippage_tolerance)) if slippage_tolerance is not None else DEFAULT_SLIPPAGE_TOLERANCE
@@ -1401,7 +1404,7 @@ class TradeManager:
                 profile_parameters=dict(plan.profile.parameters),
                 signal=False,
                 commission=self._commission,
-                commission_pct=self._commission_pct,
+                commission_pct=self._commission_percent(instrument)[0],
                 slippage=self._slippage,
             )
             self._enrich_owned_market(recovered, market)
@@ -2049,7 +2052,7 @@ class TradeManager:
             price=decision.price,
             signal=True,
             commission=self._commission,
-            commission_pct=self._commission_pct,
+            commission_pct=self._commission_percent(instrument)[0],
             slippage=self._slippage,
         )
         self._enrich_owned_market(owned, market)
@@ -2153,6 +2156,11 @@ class TradeManager:
             assignment, decision, instrument, frame, context, meta, timeframe)
         return admission if cluster is None else replace(admission, cluster=cluster)
 
+    def _commission_percent(self, instrument) -> tuple[Decimal | None, CommissionRate | None]:
+        """Процент комиссии за сторону: ставка инструмента от контура, без неё — ``commission_pct``."""
+        rate = None if self._commission_rate is None else self._commission_rate(instrument, as_aware(self._clock.now()))
+        return (self._commission_pct, None) if rate is None else (rate.pct, rate)
+
     def _plan_new_entry(self, assignment, decision, instrument, frame, context, meta, timeframe) -> SignalAdmission:
         live_market = None
         if self._live_market_provider is not None:
@@ -2184,6 +2192,7 @@ class TradeManager:
         snapshot = build_profile_snapshot(
             assignment.management, self._profiles_config.get(assignment.management, {})
         )
+        commission_pct, commission_source = self._commission_percent(instrument)
         market = build_management_market(
             contract=meta,
             frame=frame,
@@ -2192,7 +2201,7 @@ class TradeManager:
             price=decision.price,
             signal=False,
             commission=self._commission,
-            commission_pct=self._commission_pct,
+            commission_pct=commission_pct,
             slippage=self._slippage,
             admission_snapshot={
                 "portfolio_pct": self._budget_policy.portfolio_pct,
@@ -2204,6 +2213,20 @@ class TradeManager:
                 **({"max_entry_deviation_r": self._max_entry_deviation_r} if live_market is not None else {}),
             },
         )
+        if self._commission_rate is not None:
+            self._traces.record(calculation_trace(
+                "portfolio.commission-estimate",
+                inputs={"commission_pct": MeasuredValue(commission_pct, "%"),
+                        "source_execution_at": MeasuredValue(
+                            None if commission_source is None else commission_source.at, "timestamp"),
+                        "price": MeasuredValue(None if decision.price is None else Decimal(str(decision.price)), "price"),
+                        "price_step": MeasuredValue(market["price_step"], "price"),
+                        "step_cost": MeasuredValue(market["step_cost"], "RUB")},
+                result=MeasuredValue(market["entry_cost"], "RUB/contract"),
+                reason="commission_pct" if commission_source is None else commission_source.source,
+                formula="ceil(price*step_cost/price_step*commission_pct/100, 0.01)",
+                links=TraceLinks(assignment_id=assignment.id, signal_id=decision.event_id),
+            ))
         trade_id = decision.event_id or f"{assignment.id}:{timeframe}:{decision.signal_type.value}"
         if live_market is not None:
             market["live_market"] = dict(live_market)
