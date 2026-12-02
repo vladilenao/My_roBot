@@ -12,6 +12,7 @@ from src.broker_contour.port import OrderFailure
 from src.broker_contour.broker import ExitPolicy
 from src.broker_contour.orders import CANCELLED, CANCELLING, OrderLedger, order_key
 from src.broker_contour.prices import PriceCard, entry_limit, executed_lots, exit_limit, trade_lots
+from src.broker_contour.tinvest.api import OrderReport
 from src.broker_contour.tinvest.prices import fill_average, points_from_rub
 from src.events.types import EventType
 from src.trade_management.actions import CancelEntry, CloseTrade, EntryOrderType, MoveStop, OpenTrade, ReduceTrade
@@ -270,7 +271,7 @@ def test_not_found_resent_with_same_key_or_cancelled_when_stale(tmp_path):
     h = Harness(tmp_path)
     h.api.failures.append(OrderFailure("unknown", "UNAVAILABLE"))
     action, _ = h.open()
-    h.broker.service(h.clock.advance(5))
+    h.broker.service(h.clock.advance(15))
     keys = [call[2] for call in h.api.posts()]
     assert keys == [order_key(action.command_id)] * 2 and h.kinds()[-1] == "resent"
 
@@ -281,6 +282,82 @@ def test_not_found_resent_with_same_key_or_cancelled_when_stale(tmp_path):
     events = other.drain()
     assert [(e.status, e.reason) for e in events] == [(ExecutionStatus.CANCEL, "entry-undelivered")]
     assert len(other.api.posts()) == 1
+
+
+def _late(h, action, lots=2):
+    """Брокер зарегистрировал заявку уже после потерянного ответа — как MOEX 01.12 в песочнице."""
+    key = order_key(action.command_id)
+    h.api.orders[key] = OrderReport("broker-order-late", key, "new", lots, 0, NG)
+    return key
+
+
+def test_order_registered_after_empty_lookup_is_not_sent_again(tmp_path):
+    h = Harness(tmp_path)
+    h.api.failures.append(OrderFailure("unknown", "UNAVAILABLE"))
+    action, answer = h.open()
+    assert answer.reason == "broker-unknown"
+    h.broker.service(h.clock.advance(1))                    # брокер ещё обрабатывает: по ключу пусто
+    assert len(h.api.posts()) == 1 and h.kinds() == ["sent", "unknown"]
+    key = _late(h, action)
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == 1 and h.kinds()[-1] == "found"
+    h.broker.ingest(h.api.fill(key, 2, "2.845"))
+    h.drain()
+    assert h.broker.trade_state("trade-ng-1").position == 2
+
+
+def test_second_lost_answer_waits_again(tmp_path):
+    h = Harness(tmp_path)
+    h.api.failures += [OrderFailure("unknown", "UNAVAILABLE"), OrderFailure("unknown", "UNAVAILABLE")]
+    action, _ = h.open()
+    h.broker.service(h.clock.advance(14))
+    assert len(h.api.posts()) == 1
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == 2                          # повтор, ответ снова потерян
+    h.broker.service(h.clock.advance(14))
+    assert len(h.api.posts()) == 2                          # отсчёт — от последней отправки
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == 3
+    assert {call[2] for call in h.api.posts()} == {order_key(action.command_id)}
+
+
+def test_cancelled_entry_is_not_undelivered_while_broker_may_register_it(tmp_path):
+    h = Harness(tmp_path)
+    h.api.failures.append(OrderFailure("unknown", "UNAVAILABLE"))
+    action, _ = h.open()
+    h.broker.submit(CancelEntry("cancel-1", "trade-ng-1", 1, "entry-timeout"), h.clock())
+    h.broker.service(h.clock.advance(1))
+    assert h.ledger.get(order_key(action.command_id)).state == "unknown" and not h.drain()
+    _late(h, action)
+    h.broker.service(h.clock.advance(1))                    # нашлась — снимается, а не бросается
+    assert ("cancel", "broker-order-late") in h.api.calls and len(h.api.posts()) == 1
+
+    other = Harness(tmp_path / "gone")
+    other.api.failures.append(OrderFailure("unknown", "UNAVAILABLE"))
+    other.open()
+    other.broker.submit(CancelEntry("cancel-1", "trade-ng-1", 1, "entry-timeout"), other.clock())
+    other.broker.service(other.clock.advance(15))
+    events = other.drain()                                  # итог входа и итог команды снятия
+    assert {event.status for event in events} == {ExecutionStatus.CANCEL} and len(other.api.posts()) == 1
+
+
+def test_lost_exit_is_not_sent_twice(tmp_path):
+    h = Harness(tmp_path)
+    h.filled()
+    h.broker.service(h.clock())                             # цели стоят
+    h.broker.submit(CloseTrade("close-1", "trade-ng-1", 2, "signal-exit"), h.clock())
+    for order_id in [call[1] for call in h.api.calls if call[0] == "cancel"]:
+        h.broker.ingest(h.api.cancelled(h.api.key_of(order_id)))
+    h.api.failures.append(OrderFailure("unknown", "UNAVAILABLE"))
+    before = len(h.api.posts())
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == before + 1                 # выход ушёл, ответ потерян
+    lost = h.api.posts()[-1]
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == before + 1
+    h.api.orders[lost[2]] = OrderReport("broker-order-late", lost[2], "new", lost[4], 0, NG)
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == before + 1 and h.ledger.get(lost[2]).state == "accepted"
 
 
 def test_duplicate_key_is_looked_up(tmp_path):
