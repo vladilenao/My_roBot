@@ -44,6 +44,7 @@ _STATE = {"new": ACCEPTED, "partial": PARTIAL, "fill": FILLED, "cancelled": CANC
 ENTRY_KINDS = ("entry", "add")
 EXIT_KINDS = ("exit", "stop", "emergency", "broker_stop")
 CANCEL_CONFIRM_SECS = 10
+ORDER_LOST = timedelta(seconds=15)   # сколько ждать заявку с потерянным ответом, прежде чем верить, что её нет
 SYNC_EVERY_SECS = 60
 MINUTE = timedelta(minutes=1)
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -380,7 +381,7 @@ class LiveBroker(StopKeeping, BrokerPort):
     def _send(self, row: LedgerOrder, now: datetime, *, resend: bool = False) -> LedgerOrder:
         """Строка журнала до вызова, затем ``PostOrder``; ошибки по виду из ``api.classify``."""
         if resend:
-            row = self._ledger.update(row.key, state=SENDING, sends=row.sends + 1)
+            row = self._ledger.update(row.key, state=SENDING, sends=row.sends + 1, sent_at=now.isoformat())
             self._notify("resent", row)
         else:
             row = self._ledger.create(row)
@@ -523,7 +524,7 @@ class LiveBroker(StopKeeping, BrokerPort):
 
     # --- неизвестные заявки и досверка ----------------------------------------
     def _resolve(self, row: LedgerOrder, now: datetime) -> None:
-        """Поиск по ключу: найдена — её состояние; пусто — повтор тем же ключом или итог «не дошла»."""
+        """Поиск по ключу: найдена — её состояние; пусто дольше ``ORDER_LOST`` — повтор тем же ключом или «не дошла»."""
         try:
             report = self._api.order_state(row.instrument_uid, row.key, row.broker_order_id or None)
         except OrderFailure as failure:
@@ -538,6 +539,8 @@ class LiveBroker(StopKeeping, BrokerPort):
             return
         if row.reason == "duplicate":
             return  # брокер назвал ключ занятым, а поиск пуст — спросим снова на следующем шаге
+        if now - datetime.fromisoformat(row.sent_at) < ORDER_LOST:
+            return  # брокер мог ещё не зарегистрировать принятую заявку (fix-lost-order-resend)
         if self._actual(row, now):
             self._send(row, now, resend=True)
         else:
