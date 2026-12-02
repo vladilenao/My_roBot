@@ -41,6 +41,15 @@ def rate_limit_reset_secs(exc) -> float | None:
     return max(reset, 1)
 
 
+def doubling_delay(base, attempts, maximum):
+    """Пауза перед повтором: ``base`` с удвоением на каждую неудачу, не больше ``maximum``.
+
+    Степень ограничена: счётчик долгого сбоя растёт сутками, а ``2 ** 1024``
+    уже не переводится в float (fix-live-lane-backoff-overflow).
+    """
+    return min(maximum, base * 2.0 ** min(max(0, attempts - 1), 64))
+
+
 def _parse_reset_delay(exc):
     """Пауза до сброса лимита; без подсказки — базовый интервал ретрая."""
     reset = rate_limit_reset_secs(exc)

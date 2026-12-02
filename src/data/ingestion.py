@@ -19,6 +19,7 @@ from threading import Lock
 import pandas as pd
 from t_tech.invest.schemas import TradeSourceType
 
+from src.api.retry import doubling_delay
 from src.data.ingestion_settings import MarketDataSettings
 from src.data.coverage_states import RESOLVED_INTERVAL_STATES
 from src.data.request_budget import RequestDeferred
@@ -132,6 +133,9 @@ class IngestionWorker:
         self._stream_pairs = set()
         self._held_pairs = set()
         self._handoffs = {}
+        # Неудачное согласование пары ждёт своего срока и не держит очередь.
+        self._handoff_attempts = {}
+        self._handoff_retry_at = {}
         self._execution_lock = Lock()
         self._execution_obligations = {}
         self._execution_cursor = 0
@@ -219,6 +223,7 @@ class IngestionWorker:
         """
         key = self._pair_key(uid, timeframe)
         acknowledged = _naive(acknowledged_at)
+        self._clear_handoff_retry(uid, timeframe)
         if key is None:
             self._handoffs[uid, timeframe] = (epoch, None, on_ready, acknowledged)
             return
@@ -226,6 +231,11 @@ class IngestionWorker:
 
     def cancel_handoff(self, uid, timeframe):
         self._handoffs.pop((uid, timeframe), None)
+        self._clear_handoff_retry(uid, timeframe)
+
+    def _clear_handoff_retry(self, uid, timeframe):
+        self._handoff_attempts.pop((uid, timeframe), None)
+        self._handoff_retry_at.pop((uid, timeframe), None)
 
     def note_loss(self, uid, timeframe, since, *, reason="delivery_loss"):
         """Известный обрыв/переполнение: range recovery без ожидания deadline."""
@@ -322,101 +332,128 @@ class IngestionWorker:
         for key, instrument, min_bars in self._cache.live_needs():
             if now < self._need_retry_at.get(key, pd.Timestamp.min):
                 continue
-            timeframe = key[2]
-            uid = self._cache._uids.get(key) or getattr(instrument, "uid", None)
-            if not uid:
-                self._need_attempts[key] = self._need_attempts.get(key, 0) + 1
-                uid = self._resolve_uid(instrument)
-                if uid is None:
-                    self._need_retry_at[key] = now + self._backoff(self._need_attempts[key])
-                    continue
-            known = (uid, timeframe) in self._cache._live_members
             try:
-                self._cache.register_live_pair(instrument, uid, timeframe, min_bars)
-            except ValueError as exc:
-                # Неоднозначный alias UID: данные не смешиваются, пара
-                # удерживается неготовой с причиной, без быстрого повтора.
-                self._cache._live_errors[key] = str(exc)
-                self._need_attempts[key] = self._need_attempts.get(key, 0) + 1
-                self._cache.finish_live_need(key, min_bars)
-                log.warning("Live-пара %s удержана: %s", key, exc)
-                continue
-            self._need_attempts.setdefault(key, 0)
-            if not known:
-                self.roster_dirty = True
-            pair = self._pair(uid, timeframe)
-            if pair["closed"] >= min_bars and pair["history"] == "done":
-                self._cache.finish_live_need(key, min_bars)
-                continue
-            if pair["closed"] >= min_bars and (pair["warmup_days"] or pair["closed"]):
-                self._cache.mark_live_history(uid, timeframe, done=True)
-                self._cache.finish_live_need(key, min_bars)
-                continue
-            days = next((value for value in WARMUP_DAYS if value > pair["warmup_days"]), None)
-            if days is None:
-                self._cache.mark_live_history(uid, timeframe, done=True,
-                    error=f"Недостаточно истории: {pair['closed']}/{min_bars} свечей")
-                self._cache.finish_live_need(key, min_bars)
-                continue
-            self._attempted.add((uid, timeframe))
-            self._need_attempts[key] = self._need_attempts.get(key, 0) + 1
-            earliest = self._earliest(uid, timeframe)
-            try:
-                self._load_range(instrument, timeframe, now - timedelta(days=days), now, wait=True)
+                worked = self._serve_need(key, instrument, min_bars, now)
             except RequestDeferred:
                 raise
             except Exception as exc:
-                self.errors[uid, timeframe] = str(exc)
-                self._cache.mark_live_history(uid, timeframe, error=str(exc))
+                # Ошибка одной потребности не останавливает остальные пары,
+                # подключение к потоку и свежий опрос.
+                self._need_attempts[key] = self._need_attempts.get(key, 0) + 1
                 self._need_retry_at[key] = now + self._backoff(self._need_attempts[key])
-                log.warning("Прогрев %s %s: %s", uid, timeframe, exc)
+                log.warning("Потребность %s не обслужена: %s", key, exc)
+                continue
+            if worked:
                 return True
-            self._cache.mark_live_history(uid, timeframe, days=days)
-            pair = self._pair(uid, timeframe)
-            if pair["closed"] >= min_bars:
-                self._cache.mark_live_history(uid, timeframe, done=True)
-                self._cache.finish_live_need(key, min_bars)
-            elif pair["warmup_days"] > 30 and earliest is not None and self._earliest(uid, timeframe) == earliest:
-                # Расширение не дало ни одной более ранней свечи: достигнут
-                # предел доступной истории, дальнейшие окна не запрашиваются.
-                self._cache.mark_live_history(uid, timeframe, done=True,
-                    error=f"Недостаточно истории: {pair['closed']}/{min_bars} свечей")
-                self._cache.finish_live_need(key, min_bars)
-            return True
         return False
+
+    def _serve_need(self, key, instrument, min_bars, now):
+        """Шаг одной потребности; True — выполнена единица работы."""
+        timeframe = key[2]
+        uid = self._cache._uids.get(key) or getattr(instrument, "uid", None)
+        if not uid:
+            self._need_attempts[key] = self._need_attempts.get(key, 0) + 1
+            uid = self._resolve_uid(instrument)
+            if uid is None:
+                self._need_retry_at[key] = now + self._backoff(self._need_attempts[key])
+                return False
+        known = (uid, timeframe) in self._cache._live_members
+        try:
+            self._cache.register_live_pair(instrument, uid, timeframe, min_bars)
+        except ValueError as exc:
+            # Неоднозначный alias UID: данные не смешиваются, пара
+            # удерживается неготовой с причиной, без быстрого повтора.
+            self._cache._live_errors[key] = str(exc)
+            self._need_attempts[key] = self._need_attempts.get(key, 0) + 1
+            self._cache.finish_live_need(key, min_bars)
+            log.warning("Live-пара %s удержана: %s", key, exc)
+            return False
+        self._need_attempts.setdefault(key, 0)
+        if not known:
+            self.roster_dirty = True
+        pair = self._pair(uid, timeframe)
+        if pair["closed"] >= min_bars and pair["history"] == "done":
+            self._cache.finish_live_need(key, min_bars)
+            return False
+        if pair["closed"] >= min_bars and (pair["warmup_days"] or pair["closed"]):
+            self._cache.mark_live_history(uid, timeframe, done=True)
+            self._cache.finish_live_need(key, min_bars)
+            return False
+        days = next((value for value in WARMUP_DAYS if value > pair["warmup_days"]), None)
+        if days is None:
+            self._cache.mark_live_history(uid, timeframe, done=True,
+                error=f"Недостаточно истории: {pair['closed']}/{min_bars} свечей")
+            self._cache.finish_live_need(key, min_bars)
+            return False
+        self._attempted.add((uid, timeframe))
+        self._need_attempts[key] = self._need_attempts.get(key, 0) + 1
+        earliest = self._earliest(uid, timeframe)
+        try:
+            self._load_range(instrument, timeframe, now - timedelta(days=days), now, wait=True)
+        except RequestDeferred:
+            raise
+        except Exception as exc:
+            self.errors[uid, timeframe] = str(exc)
+            self._cache.mark_live_history(uid, timeframe, error=str(exc))
+            self._need_retry_at[key] = now + self._backoff(self._need_attempts[key])
+            log.warning("Прогрев %s %s: %s", uid, timeframe, exc)
+            return True
+        self._cache.mark_live_history(uid, timeframe, days=days)
+        pair = self._pair(uid, timeframe)
+        if pair["closed"] >= min_bars:
+            self._cache.mark_live_history(uid, timeframe, done=True)
+            self._cache.finish_live_need(key, min_bars)
+        elif pair["warmup_days"] > 30 and earliest is not None and self._earliest(uid, timeframe) == earliest:
+            # Расширение не дало ни одной более ранней свечи: достигнут
+            # предел доступной истории, дальнейшие окна не запрашиваются.
+            self._cache.mark_live_history(uid, timeframe, done=True,
+                error=f"Недостаточно истории: {pair['closed']}/{min_bars} свечей")
+            self._cache.finish_live_need(key, min_bars)
+        return True
 
     def _service_handoff(self, now):
         for (uid, timeframe), (epoch, horizon, on_ready, acknowledged) in list(self._handoffs.items()):
+            if now < self._handoff_retry_at.get((uid, timeframe), pd.Timestamp.min):
+                continue
             pair = self._pair(uid, timeframe)
             if pair is None or pair["history"] != "done":
                 continue
-            if acknowledged is not None:
-                # Пара зарегистрирована после ACK: H фиксируется от момента ACK один раз.
-                horizon = self._cache.expected_live_open(pair["key"], acknowledged)
-                self._handoffs[uid, timeframe] = (epoch, horizon, on_ready, None)
-            grid = self._timeline.grid(timeframe)
-            if horizon is not None:
-                last = pair["last_closed"]
-                cursor = self._store.cursors(source=self._source, instrument_uid=uid, interval=timeframe)
-                resolved = cursor.get("resolved_through")
-                lower = (pd.Timestamp(resolved).tz_convert("UTC").tz_localize(None) if resolved is not None
-                         else last if last is not None else horizon)
-                lower = min(_naive(lower), horizon)
-                floor = self._cache.live_floor(uid, timeframe)
-                if floor is not None:
-                    lower = min(max(lower, floor), horizon)
-                try:
-                    self._load_range(pair["instrument"], timeframe, lower, grid.bar_close(horizon))
-                except RequestDeferred:
-                    raise
-                except Exception as exc:
-                    # Пара остаётся в RECONCILING; приём stream продолжается.
-                    self.errors[uid, timeframe] = str(exc)
-                    return True
+            try:
+                if acknowledged is not None:
+                    # Пара зарегистрирована после ACK: H фиксируется от момента ACK один раз.
+                    horizon = self._cache.expected_live_open(pair["key"], acknowledged)
+                    self._handoffs[uid, timeframe] = (epoch, horizon, on_ready, None)
+                if horizon is not None:
+                    self._load_handoff(pair, horizon)
+            except RequestDeferred:
+                raise
+            except Exception as exc:
+                # Пара остаётся в RECONCILING до повтора; приём stream
+                # продолжается, очередь идёт к следующей паре.
+                attempts = self._handoff_attempts[uid, timeframe] = self._handoff_attempts.get((uid, timeframe), 0) + 1
+                self._handoff_retry_at[uid, timeframe] = now + self._backoff(attempts)
+                self.errors[uid, timeframe] = str(exc)
+                log.warning("Подключение %s %s к потоку не согласовано: %s", uid, timeframe, exc)
+                return True
             self._handoffs.pop((uid, timeframe), None)
+            self._clear_handoff_retry(uid, timeframe)
             on_ready(uid, timeframe, epoch)
             return True
         return False
+
+    def _load_handoff(self, pair, horizon):
+        """Историческое перекрытие пары до фиксированного H."""
+        uid, timeframe = pair["uid"], pair["timeframe"]
+        last = pair["last_closed"]
+        cursor = self._store.cursors(source=self._source, instrument_uid=uid, interval=timeframe)
+        resolved = cursor.get("resolved_through")
+        lower = (pd.Timestamp(resolved).tz_convert("UTC").tz_localize(None) if resolved is not None
+                 else last if last is not None else horizon)
+        lower = min(_naive(lower), horizon)
+        floor = self._cache.live_floor(uid, timeframe)
+        if floor is not None:
+            lower = min(max(lower, floor), horizon)
+        self._load_range(pair["instrument"], timeframe, lower, self._timeline.grid(timeframe).bar_close(horizon))
 
     def _earliest(self, uid, timeframe):
         frame = self._cache._closed_member_frame(self._cache._live_members[uid, timeframe], timeframe)
@@ -454,7 +491,14 @@ class IngestionWorker:
             for pair in self._cache.live_pairs():
                 if pair["history"] != "done" or not self._polled(pair):
                     continue
-                expected = self._cache.expected_live_open(pair["key"], now)
+                try:
+                    expected = self._cache.expected_live_open(pair["key"], now)
+                except Exception as exc:
+                    # Ошибка расписания одной пары не закрывает свежий опрос остальных.
+                    if self._cache._live_errors.get(pair["key"]) != str(exc):
+                        log.warning("Свежий опрос %s: срок бара не определён: %s", pair["key"], exc)
+                    self._cache._live_errors[pair["key"]] = str(exc)
+                    continue
                 if expected is None:
                     continue
                 last = pair["last_closed"] if pair["last_closed"] is not None else pd.Timestamp.min
@@ -811,7 +855,7 @@ class IngestionWorker:
 
     def _backoff(self, attempts):
         base = max(1.0, float(self._cache._data_refresh_min_interval or 1))
-        return timedelta(seconds=min(self.settings.recovery_backoff_max_secs, base * (2 ** max(0, attempts - 1))))
+        return timedelta(seconds=doubling_delay(base, attempts, self.settings.recovery_backoff_max_secs))
 
     def _service_recovery(self, now):
         if now >= self._detect_at:
