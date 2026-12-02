@@ -17,7 +17,7 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 
-from src.api.retry import _is_rate_limited, rate_limit_reset_secs
+from src.api.retry import _is_rate_limited, doubling_delay, rate_limit_reset_secs
 from src.data.ingestion_settings import MarketDataSettings
 from src.data.live_state import StreamClosureEvidence
 from src.logging_setup import get_logger
@@ -187,8 +187,8 @@ class StreamSupervisor:
         if exc is not None and _is_rate_limited(exc):
             reset = rate_limit_reset_secs(exc) or settings.stream_reconnect_max_secs
             return max(reset, settings.stream_reconnect_initial_secs)
-        base = min(settings.stream_reconnect_max_secs,
-                   settings.stream_reconnect_initial_secs * (2 ** max(0, self._failures - 1)))
+        base = doubling_delay(settings.stream_reconnect_initial_secs, self._failures,
+                              settings.stream_reconnect_max_secs)
         spread = settings.stream_reconnect_jitter_pct / 100.0
         return max(0.0, base * (1 + spread * (2 * self._jitter() - 1)))
 
