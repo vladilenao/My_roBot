@@ -335,7 +335,7 @@ def test_commission_after_clearing(h, tmp_path):
     h.filled()
     [execution] = [e.execution_id for e in h.ledger.executions(order_key(f"{TRADE}:entry"))]
     connection = _fills(tmp_path, [execution], h.clock())
-    fees = FinamFees(h.port, lambda: connection)
+    fees = FinamFees(h.port, lambda: connection, h.ledger)
     assert fees.run(h.clock.advance(60)) == []                # до клиринга — оценка
     h.exchange.clearing("3.79")
     assert fees.run(h.clock.advance(60)) == []                # не чаще раза в 30 минут
@@ -351,6 +351,7 @@ def test_session_trading_link(h):
     account = RobotAccount(ACCOUNT_ID, opened=False, access_level="full_access")
     link = session.trading(account, PriceBook())
     assert link.fills_prefix == "finam" and link.margin_limits is link.api
+    assert isinstance(link.fee_source(lambda: None, h.ledger), FinamFees)
     assert session.capital(account) == D("30000")
     assert session.short_name(NG_UID, {}) == "NG-12.26"
 

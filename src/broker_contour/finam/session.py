@@ -59,7 +59,7 @@ class FinamSession:
         """Порты Финама; лоты и шаг — из карточек ядра, поэтому книга цен контура адаптеру не нужна."""
         port = FinamPort(self.transport, self.symbols, account.account_id)
         return TradingLink(api=port, margin_limits=port, fills_prefix=FILLS_PREFIX, margin_every=MARGIN_EVERY,
-                           fee_source=lambda connection: FinamFees(port, connection),
+                           fee_source=lambda connection, ledger: FinamFees(port, connection, ledger),
                            account_fees=lambda store: FinamAccountFees(port, store),
                            commission_rate=FinamFeeEstimate)
 

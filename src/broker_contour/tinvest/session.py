@@ -69,7 +69,7 @@ class TInvestSession:
         api = TInvestApi(self.gateway, account.account_id)
         port = TInvestPort(api, book)
         return TradingLink(api=port, margin_limits=port if self._margin_limits else None, fills_prefix=FILLS_PREFIX,
-                           margin_every=MARGIN_EVERY, fee_source=lambda connection: FeeSync(api, connection))
+                           margin_every=MARGIN_EVERY, fee_source=lambda connection, ledger: FeeSync(api, connection))
 
     def fee_probes(self, path: Path):
         return None if self._fee_probes is None else _FeeProbes(self._fee_probes(path), self.gateway)

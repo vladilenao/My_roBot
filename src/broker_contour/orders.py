@@ -233,6 +233,13 @@ class OrderLedger:
                                       (key, SUPERSEDED)).fetchall()
         return [self._execution(row) for row in rows]
 
+    def execution(self, execution_id: str) -> tuple[LedgerOrder, LedgerExecution] | None:
+        """Исполнение по номеру и его заявка."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM broker_executions WHERE execution_id=?", (execution_id,)).fetchone()
+        order = None if row is None else self.get(row["key"])
+        return None if order is None else (order, self._execution(row))
+
     def pending_executions(self) -> list[LedgerExecution]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM broker_executions WHERE consumed=0 ORDER BY seq").fetchall()
