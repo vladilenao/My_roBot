@@ -13,7 +13,9 @@
 
 Нужен перезапуск робота владельцем на коде с этой веткой. Ветка — от `release/release-12`, в `feature/finam-compare` вливается одним коммитом без кода справочника.
 
-- [ ] 3.1 Сразу после запуска: в `data/bot_debug.log` нет «int too large to convert to float», «не найден в каталоге» по NGX6 повторяется не чаще раза в 5 минут на таймфрейм (после разгона паузы). В `data/market-data.sqlite3` запрос `SELECT json_extract(status_json,'$.state'), count(*) FROM pair_readiness GROUP BY 1` (только чтение) показывает `READY`, а не `RECONCILING`.
+- [x] 3.1 Сразу после запуска: в `data/bot_debug.log` нет «int too large to convert to float», «не найден в каталоге» по NGX6 повторяется не чаще раза в 5 минут на таймфрейм (после разгона паузы). В `data/market-data.sqlite3` запрос `SELECT json_extract(status_json,'$.state'), count(*) FROM pair_readiness GROUP BY 1` (только чтение) показывает `READY`, а не `RECONCILING`.
 - [ ] 3.2 После первого обрыва потока (`Live-stream: stream_epoch` с новой эпохой в `data/bot_debug.log`) пары снова `READY`: появляются строки `stream_ready` с той же эпохой, запрос из 3.1 даёт `READY`. Ждать естественного обрыва (был 01.12 в 16:20 и 23:05) либо выключить сеть на минуту.
 - [ ] 3.3 Следующий вход любого контура отправлен брокеру: в журнале контура нет «Снят недоставленный вход» по нему.
 - [ ] 3.4 Через 4 суток без перезапуска (раньше сбой наступал через 85 часов): «int too large» в журналах нет, пары `READY`.
+
+Ход проверки: 02.12 22:24–22:47, 8102 на fd911c0: «int too large» нет; NGX6 — 5 строк раз в 5 минут (по одной на таймфрейм, после разгона паузы); `pair_readiness` — READY 108.
