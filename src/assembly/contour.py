@@ -457,6 +457,8 @@ class BrokerTrading:
     poll: object = None
     # ``execution_alarm(raised, resumed, holds)`` — тревога сторожа исполнения 1m (fix-sandbox-restart-safety).
     execution_alarm: object = None
+    # ``commission_rate(инструмент, сейчас)`` — ставка комиссии инструмента (fix-finam-fee-estimate); None — процент контура.
+    commission_rate: object = None
 
 
 def _build_runtime(
@@ -563,6 +565,7 @@ def _build_runtime(
         commission=RISK_LIMITS.get("commission", costs.get("commission")),
         # Своя комиссия контура, % стоимости контракта (add-commission-pct); None — общий [trading.risk_limits].
         commission_pct=RISK_LIMITS.get("commission_pct") if commission_pct is None else commission_pct,
+        commission_rate=None if broker_trading is None else broker_trading.commission_rate,
         slippage=RISK_LIMITS.get("slippage", costs.get("slippage")),
         slippage_tolerance=RISK_LIMITS.get("slippage_tolerance"),
         min_trade_risk_pct=RISK_LIMITS.get("min_trade_risk_pct"),

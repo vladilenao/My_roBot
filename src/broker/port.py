@@ -73,6 +73,15 @@ def resolve_execution_fee(event: ExecutionEvent, commission: Decimal | None) -> 
 
 
 @dataclass(frozen=True)
+class CommissionRate:
+    """Ставка комиссии инструмента за сторону, % стоимости контракта, и откуда она взята (fix-finam-fee-estimate)."""
+
+    pct: Decimal
+    source: str
+    at: str                 # время исполнения, по которому посчитана ставка
+
+
+@dataclass(frozen=True)
 class FeeAdjustment:
     adjustment_id: str
     execution_id: str

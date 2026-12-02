@@ -269,6 +269,9 @@ class TradingLink:
     fee_source: Callable[[Callable[[], Any]], FeeSource] | None = None
     # Расходы счёта без сделки (add-finam-compare): фабрика от ``BrokerStore`` контура; у Т-Инвест нет.
     account_fees: Callable[[Any], AccountFeeSource] | None = None
+    # Ставка комиссии инструмента до клиринга (fix-finam-fee-estimate): фабрика от соединения журнала,
+    # ``(инструмент, сейчас) → CommissionRate | None``; у Т-Инвест нет — действует ``commission_pct``.
+    commission_rate: Callable[[Callable[[], Any]], Callable[[Any, datetime], Any]] | None = None
 
 
 @runtime_checkable
