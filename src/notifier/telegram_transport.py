@@ -5,6 +5,7 @@ from io import BytesIO
 import requests
 from urllib3.exceptions import MaxRetryError, NewConnectionError
 
+from src import bundle_resources
 from src.logging_setup import get_logger
 
 log = get_logger(__name__)
@@ -62,10 +63,10 @@ class TelegramTransport:
         data = {"chat_id": self.chat_id, **(data or {})}
         try:
             if photo is None:
-                response = requests.post(self._base + "/" + method, data=data, timeout=self.timeout)
+                response = bundle_resources.post(self._base + "/" + method, data=data, timeout=self.timeout)
             else:
                 with BytesIO(photo) as stream:
-                    response = requests.post(self._base + "/" + method, data=data,
+                    response = bundle_resources.post(self._base + "/" + method, data=data,
                         files={"photo": ("trade.png", stream, "image/png")}, timeout=self.timeout)
             body = response.json()
             if not isinstance(body, dict):

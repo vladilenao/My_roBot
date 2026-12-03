@@ -8,8 +8,11 @@ from math import ceil
 
 from src.events.types import EventType
 from src.events.visual import breaks_of, serializable, utc
+from src.logging_setup import get_logger
 from src.notifier.telegram_templates import chart_notes, money, price, quantity, terminal, timeframe_label
 from src.scheduler.timing import CandleScheduler
+
+log = get_logger(__name__)
 
 GREEN, RED, BLUE = "#36d399", "#ff7185", "#73baff"
 BACKGROUND = "#101827"
@@ -289,17 +292,36 @@ def render_png(scene):
         figure.clear()
 
 
+def _smoke_scene():
+    return {"stage": "plan", "instrument": "Проверка кириллицы", "side": "BUY", "timeframe": "1m",
+            "tz_offset_hours": 3, "as_of": "2026-01-01T00:01:00", "original_stop": "99",
+            "candles": [{"time": "2026-01-01T00:00:00", "open": "100", "high": "102", "low": "99", "close": "101"}],
+            "levels": [{"price": "100", "label": "Вход · 1 лот", "kind": "entry"},
+                       {"price": "99", "label": "СТОП 99", "kind": "stop"},
+                       {"price": "103", "label": "ЦЕЛЬ1 103", "kind": "target"}],
+            "markers": [], "before_window": [], "stop_steps": [], "result": None, "financial": {},
+            "breaks": [], "notes": []}
+
+
+def warm_up() -> bool:
+    """Загрузить matplotlib, Pillow и шрифты в поток отправки до того, как файлы сборки пропадут.
+
+    Шрифт matplotlib держит открытым кэш своего потока, библиотеки остаются
+    загруженными. Сбой не мешает отправке: график заменится текстом, как раньше.
+    """
+    try:
+        png = render_png(_smoke_scene())
+        compact_png(png, len(png) // 2)
+    except Exception as exc:
+        log.warning("Telegram: подготовка графиков не удалась (%s), графики могут замениться текстом.",
+                    type(exc).__name__)
+        return False
+    return True
+
+
 def smoke():
     """Автономная проверка поставки Agg/fonts. Не запускает бота или HTTP."""
-    scene = {"stage": "plan", "instrument": "Проверка кириллицы", "side": "BUY", "timeframe": "1m",
-             "tz_offset_hours": 3, "as_of": "2026-01-01T00:01:00", "original_stop": "99",
-             "candles": [{"time": "2026-01-01T00:00:00", "open": "100", "high": "102", "low": "99", "close": "101"}],
-             "levels": [{"price": "100", "label": "Вход · 1 лот", "kind": "entry"},
-                        {"price": "99", "label": "СТОП 99", "kind": "stop"},
-                        {"price": "103", "label": "ЦЕЛЬ1 103", "kind": "target"}],
-             "markers": [], "before_window": [], "stop_steps": [], "result": None, "financial": {},
-             "breaks": [], "notes": []}
-    png = render_png(scene)
+    png = render_png(_smoke_scene())
     if not png.startswith(b"\x89PNG\r\n\x1a\n"):
         raise RuntimeError("PNG недоступен")
     print(f"График Telegram: Agg и кириллица доступны, PNG {len(png)} байт.")

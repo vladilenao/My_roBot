@@ -47,6 +47,19 @@ def _live_path(path: str) -> bool:
 
 
 _OPENAPI = Path(__file__).resolve().parents[2] / "docs" / "api" / "openapi.yaml"
+
+
+def _read_openapi(path: Path = _OPENAPI) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        log.warning("OpenAPI не прочитан из сборки (%s): /openapi.yaml недоступен", type(exc).__name__)
+        return None
+
+
+# Читается при импорте, пока временная распаковка сборки свежая: позже файл может пропасть
+# (fix-onefile-bundle-resources).
+_OPENAPI_TEXT = _read_openapi()
 # Маршруты экспорта рыночных данных и отчёта кластеров: им нужна рыночная база ядра.
 _EXPORT_GET = ("/api/v1/market-data/source", "/api/v1/market-data/changes",
                "/api/v1/market-data/trading-schedules", "/api/v1/clusters/report")
@@ -171,7 +184,10 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if parsed.path == "/openapi.yaml":
-            self._send_text(HTTPStatus.OK, _OPENAPI.read_text(encoding="utf-8"), "application/yaml; charset=utf-8")
+            if _OPENAPI_TEXT is None:
+                self._send_text(HTTPStatus.NOT_FOUND, "openapi.yaml недоступен\n", "text/plain; charset=utf-8")
+            else:
+                self._send_text(HTTPStatus.OK, _OPENAPI_TEXT, "application/yaml; charset=utf-8")
             return
         if parsed.path == "/docs":
             self._send_text(HTTPStatus.OK, _swagger_html(), "text/html; charset=utf-8")

@@ -23,6 +23,7 @@ from typing import Any
 
 import grpc
 
+from src import bundle_resources
 from src.broker_contour.port import BrokerCallError, BrokerOutage, mask_account
 from src.finam.proto.grpc.tradeapi.v1.accounts import accounts_service_pb2_grpc
 from src.finam.proto.grpc.tradeapi.v1.assets import assets_service_pb2_grpc
@@ -62,7 +63,8 @@ STUBS = {
 
 
 def _secure_channel(target: str):
-    return grpc.secure_channel(target, grpc.ssl_channel_credentials())
+    # Корни TLS — из памяти процесса: временная распаковка сборки может пропасть (fix-onefile-bundle-resources).
+    return grpc.secure_channel(target, bundle_resources.grpc_ssl_credentials())
 
 
 def _stubs(channel) -> dict[str, Any]:
