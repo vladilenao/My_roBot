@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -491,6 +491,43 @@ def test_margin_from_futures_margin_replaces_core_card(tmp_path):
     assert h.broker.refresh_margins(NOW) == [NG]
     assert h.broker.contract_for(NG).go_buy == pytest.approx(6228.44)
     assert h.broker.refresh_margins(NOW + timedelta(hours=1)) == []
+
+
+def _margin_calls(h):
+    return [call for call in h.api.calls if call[0] == "margin"]
+
+
+def test_margin_refusal_retries_after_pause_not_every_step(tmp_path):
+    """Финам 03.12: ГО BR-12.26 отклонялось, и контур спрашивал снова на каждом шаге — дважды в секунду."""
+    h = Harness(tmp_path)
+    h.api.margin_failures.append(OrderFailure("rejected", "INVALID_ARGUMENT"))
+    assert h.broker.refresh_margins(NOW) == []
+    for seconds in (1, 2, 60, 299):
+        assert h.broker.refresh_margins(NOW + timedelta(seconds=seconds)) == []
+    assert len(_margin_calls(h)) == 1                          # за 5 минут — один запрос
+    assert h.broker.refresh_margins(NOW + timedelta(minutes=5)) == [NG]
+    assert h.broker.contract_for(NG).go_buy == pytest.approx(6228.44)
+    assert len(_margin_calls(h)) == 2
+
+
+def test_margin_retry_pause_not_longer_than_refresh_period(tmp_path):
+    h = Harness(tmp_path)
+    h.broker = live_broker(h.api, h.ledger, contour="sandbox", clock=h.clock, margin_every=timedelta(minutes=2))
+    h.broker.set_contracts({NG: NG_META})
+    h.api.margin_failures.append(OrderFailure("unavailable", "UNAVAILABLE"))
+    assert h.broker.refresh_margins(NOW) == []
+    assert h.broker.refresh_margins(NOW + timedelta(minutes=2)) == [NG]
+
+
+def test_expired_contract_margin_not_requested(tmp_path):
+    """Карточка истёкшего контракта остаётся у контура, но ГО по ней брокера не спрашивают."""
+    from dataclasses import replace
+
+    h = Harness(tmp_path)
+    h.broker.set_contracts({NG: replace(NG_META, expiration_date=datetime(2026, 10, 30, 9, 0))})
+    assert h.broker.refresh_margins(NOW) == []
+    assert _margin_calls(h) == []
+    assert h.broker.contract_for(NG) is not None
 
 
 def test_sell_side_entry_and_cancel_without_live_orders(tmp_path):

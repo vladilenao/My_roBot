@@ -46,6 +46,7 @@ EXIT_KINDS = ("exit", "stop", "emergency", "broker_stop")
 CANCEL_CONFIRM_SECS = 10
 SYNC_EVERY_SECS = 60
 MINUTE = timedelta(minutes=1)
+MARGIN_RETRY = timedelta(minutes=5)   # ГО не прочитано — следующая попытка не раньше (fix-margin-refresh-retry)
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _CENT = Decimal("0.01")
 
@@ -154,6 +155,7 @@ class LiveBroker(StopKeeping, BrokerPort):
         self._cards: dict[str, PriceCard] = book.cards
         self._margins: dict[str, dict] = {}
         self._margin_at: dict[str, datetime] = {}
+        self._margin_retry_at: dict[str, datetime] = {}   # UID → не спрашивать ГО раньше (после отказа)
         self._names: dict[str, str] = {}
         self._keys: dict[str, str] = book.keys       # UID брокера → ключ инструмента контура (тикер или UID)
         self._last_close: dict[str, Decimal] = {}
@@ -202,23 +204,42 @@ class LiveBroker(StopKeeping, BrokerPort):
             return None
 
     def refresh_margins(self, now: datetime) -> list[str]:
-        """ГО фьючерсов у брокера: при допуске инструмента и раз в ``margin_every``."""
+        """ГО фьючерсов у брокера: при допуске инструмента и раз в ``margin_every``.
+
+        Истёкший контракт не спрашивается: брокер его уже не знает, а карточка остаётся для сделок по нему.
+        Отказ откладывает следующую попытку на ``MARGIN_RETRY``, но не дальше ``margin_every``
+        (fix-margin-refresh-retry: Финам 03.12 отклонял ГО истёкшего BR-12.26 дважды в секунду).
+        """
         updated = []
         for uid in list(self._cards):
             card = self._card_for(uid)
-            if card is None or not card.future or (uid in self._margin_at and now - self._margin_at[uid] < self._margin_every):
+            if card is None or not card.future or self._expired(uid, now):
+                continue
+            if uid in self._margin_at and now - self._margin_at[uid] < self._margin_every:
+                continue
+            if uid in self._margin_retry_at and now < self._margin_retry_at[uid]:
                 continue
             try:
                 margin = self._api.futures_margin(card.uid)
             except OrderFailure as failure:
+                self._margin_retry_at[uid] = now + min(MARGIN_RETRY, self._margin_every)
                 log.warning("ГО %s не прочитано: %s", self._display(uid), failure.kind)
                 continue
             with self._lock:
                 self._margins[uid] = margin
                 self._margin_at[uid] = now
+                self._margin_retry_at.pop(uid, None)
                 self._cards[uid] = with_margin(card, margin)
             updated.append(uid)
         return updated
+
+    def _expired(self, uid: str, now: datetime) -> bool:
+        """Контракт истёк: ``expiration_date`` карточки ядра (naive UTC) не позже ``now``."""
+        expiration = getattr(self._contracts.get(uid), "expiration_date", None)
+        if expiration is None:
+            return False
+        moment = now.astimezone(timezone.utc).replace(tzinfo=None) if now.tzinfo else now
+        return expiration <= moment
 
     def _display(self, uid: str) -> str:
         key = self._keys.get(uid, uid)

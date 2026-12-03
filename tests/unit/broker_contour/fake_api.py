@@ -50,6 +50,7 @@ class FakeApi:
         self.hidden_stops: set[str] = set()                # приняты, но GetStopOrders их пока не показывает
         self.operation_items: list = []                    # OperationReport счёта (add-account-vs-emulation-report)
         self.operations_failure: OrderFailure | None = None
+        self.margin_failures: list[OrderFailure] = []     # GetFuturesMargin: отказы по очереди
         self.max_lots_answer: int | OrderFailure = 10       # GetMaxLots: лоты по обеспечению счёта
         self._seq = 0
         self._trade = 0
@@ -159,6 +160,8 @@ class FakeApi:
 
     def futures_margin(self, uid):
         self.calls.append(("margin", uid))
+        if self.margin_failures:
+            raise self.margin_failures.pop(0)
         return dict(self.margin)
 
     # --- сценарии брокера ---------------------------------------------------
@@ -185,9 +188,9 @@ class FakeApi:
         return [call for call in self.calls if call[0] == "post" and (kind is None or call[1] == kind)]
 
 
-def live_broker(api, ledger, *, margin: bool = False, **kwargs) -> LiveBroker:
+def live_broker(api, ledger, *, margin: bool = False, margin_every=MARGIN_EVERY, **kwargs) -> LiveBroker:
     """``LiveBroker`` на адаптере Т-Инвест поверх фейка (refactor-broker-port); ``margin`` — ``GetMaxLots`` «Счёта»."""
     book = PriceBook()
     port = TInvestPort(api, book)
-    return LiveBroker(port, ledger, book=book, fills_prefix=FILLS_PREFIX, margin_every=MARGIN_EVERY,
+    return LiveBroker(port, ledger, book=book, fills_prefix=FILLS_PREFIX, margin_every=margin_every,
                       margin_limits=port if margin else None, **kwargs)
