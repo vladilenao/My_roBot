@@ -1,5 +1,5 @@
 import src.grpc_fork  # noqa: F401  — первым, до загрузки gRPC
-from src import __version__
+from src import __version__, bundle_resources
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -127,6 +127,9 @@ def main(argv=None):
     """Точка входа: служебный вход процесса контура или робот без параметров (add-history-contour)."""
     global _OPEN_FILES
     _OPEN_FILES = raise_open_files_limit()  # до открытия баз, сокетов и запуска процессов контуров
+    # Сертификаты сборки — в память до первых подключений: временная распаковка onefile
+    # через ~3 суток пропадает (fix-onefile-bundle-resources).
+    bundle_resources.preload()
     argv = list(argv or [])
     if argv[:1] == ["--contour"]:
         # Служебный вход процесса контура: его запускает робот (add-contour-process).

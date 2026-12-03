@@ -72,3 +72,12 @@ def _no_real_broker_client(request, monkeypatch):
     if request.node.get_closest_marker("real_broker_sdk") is None:
         monkeypatch.setattr(clients.Client, "__init__", _forbidden("Настоящий Client SDK брокера"))
         monkeypatch.setattr(clients.AsyncClient, "__init__", _forbidden("Настоящий AsyncClient SDK брокера"))
+
+
+@pytest.fixture(autouse=True)
+def _bundle_resources_reset():
+    """``run.main`` читает ресурсы сборки в память и подменяет чтение сертификата SDK; после теста — как было."""
+    yield
+    from src import bundle_resources
+
+    bundle_resources.reset_for_tests()
