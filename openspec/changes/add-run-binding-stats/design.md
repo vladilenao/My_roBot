@@ -44,7 +44,7 @@
 class TradeOutcome:            # одна закрытая сделка
     ref: str                   # непрозрачный id сделки (trade_ref), без тикера
     instrument: str | None     # короткое имя
-    side: str                  # LONG | SHORT
+    side: str                  # long | short, как `side` в `…/trades`
     opened_at: datetime; closed_at: datetime
     result_r: Decimal | None; mae_r: Decimal | None; mfe_r: Decimal | None
     risk: Decimal | None       # фактический начальный риск, ₽

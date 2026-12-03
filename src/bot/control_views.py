@@ -126,6 +126,11 @@ def run_href(run_id: str) -> str:
     return f"{HISTORY}/{run_id}"
 
 
+def stats_href(run_id: str, binding_id: str | None = None) -> str:
+    """Статистика прогона по связкам (add-run-binding-stats): сводка или одна связка."""
+    return f"{HISTORY}/{run_id}/stats" + (f"/{binding_id}" if binding_id is not None else "")
+
+
 def etag(revision: int | None) -> dict | None:
     return None if revision is None else {"ETag": f'"{revision}"'}
 

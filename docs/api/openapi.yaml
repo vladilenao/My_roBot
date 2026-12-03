@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.19.0
+  version: 2.21.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -74,6 +74,12 @@ info:
       исключение и возврат инструментов справочника. В справочнике
       эмуляция не держит привязку: `deactivate` разрешён и при её открытых
       сделках (их доведёт эмуляция), `archive` — без незакрытых сделок.
+    * `/api/v1/history/{run_id}/stats` (2.21.0, add-run-binding-stats) —
+      статистика завершённого прогона по каждой связке в рисках (R) и
+      рублях: сделок, среднее R с 95 % диапазоном, флаг «мало данных»,
+      прибыльные, профит-фактор, просадка, серия убытков, лонг и шорт,
+      причины выхода, MAE/MFE, комиссии; `…/stats/{binding_id}` — с кривой
+      накопленного R и сделками. Считается из журнала прогона по запросу.
     Общие части (целевое и текущее состояние, процесс, участник
     состава, ошибки) — общие схемы. Будущий контур «Счёт» встанет рядом на
     них же.
@@ -2140,6 +2146,7 @@ paths:
                 open_positions: []
                 _links:
                   run: {href: /api/v1/history/20261024-101500}
+                  stats: {href: /api/v1/history/20261024-101500/stats}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/ForbiddenHost'}
         '404':
@@ -2147,6 +2154,112 @@ paths:
           content:
             application/problem+json:
               schema: {$ref: '#/components/schemas/Problem'}
+
+  /api/v1/history/{run_id}/stats:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+    get:
+      tags: [История]
+      summary: Статистика прогона по связкам
+      description: |
+        Статистика завершённого прогона по каждой связке (2.21.0,
+        add-run-binding-stats) — в рисках (R) и рублях, без кривой и списка
+        сделок: для сравнения попыток. Считается из журнала сделок прогона
+        по запросу, поэтому есть и у прогонов прежних версий. Связки — в
+        порядке отчёта прогона (иначе — постановки), затем привязки журнала
+        без связки (`binding = null`) по алфавиту. Открытые на конце прогона
+        сделки в статистику не входят — их число в `open_at_end`.
+      operationId: getHistoryRunStats
+      security:
+        - ControlToken: []
+      responses:
+        '200':
+          description: Сводка по связкам.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HistoryRunStats'}
+              example:
+                run: '20261127-101257'
+                min_trades: 30
+                currency: RUB
+                items:
+                  - id: future-br-macd-wide
+                    binding: {id: future-br-macd-wide, instrument: BR, strategy: macd_rsi_stoch, timeframe: 5m,
+                              filter: raw, management: levels_rr_wide}
+                    open_at_end: 0
+                    trades: 5
+                    trades_with_r: 5
+                    min_trades: 30
+                    low_sample: true
+                    mean_r: '0.56'
+                    mean_r_interval: {low: '-1.16', high: '2.27'}
+                    total_r: '2.78'
+                    win_rate: '0.600'
+                    average_win_r: '1.46'
+                    average_loss_r: '-0.80'
+                    profit_factor: '2.75'
+                    max_drawdown: {r: '-1.11', at: '2026-05-28T13:46:00Z'}
+                    longest_losing_streak: 1
+                    average_mae_r: '0.66'
+                    average_mfe_r: '1.62'
+                    sides:
+                      long: {trades: 1, trades_with_r: 1, mean_r: '-1.11', win_rate: '0.000', total_r: '-1.11'}
+                      short: {trades: 4, trades_with_r: 4, mean_r: '0.97', win_rate: '0.750', total_r: '3.89'}
+                    exits:
+                      - {code: raw-opposite-signal, kind: signal, label: встречный сигнал, trades: 2, share: '0.400'}
+                      - {code: intraday-session-end, kind: session_end, label: закрытие перед концом торговой сессии, trades: 1, share: '0.200'}
+                      - {code: protective, kind: stop, label: стоп, trades: 1, share: '0.200'}
+                      - {code: 'tp:tp-2', kind: target, label: TP2, trades: 1, share: '0.200'}
+                    money: {currency: RUB, gross: '5593.33', fees: '782.48', net: '4810.85', fees_share: '0.140',
+                            average_fees_r: '0.09'}
+                    _links:
+                      self: {href: /api/v1/history/20261127-101257/stats/future-br-macd-wide}
+                _links:
+                  self: {href: /api/v1/history/20261127-101257/stats}
+                  run: {href: /api/v1/history/20261127-101257}
+                  report: {href: /api/v1/history/20261127-101257/report}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404':
+          description: '`NOT_FOUND` — прогона нет; `REPORT_NOT_READY` — прогон ещё не завершён или отчёт не записан.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
+
+  /api/v1/history/{run_id}/stats/{binding_id}:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+      - name: binding_id
+        in: path
+        required: true
+        description: '`id` связки прогона — по правилу `id` привязки справочника.'
+        schema: {type: string, pattern: '^[a-z0-9][a-z0-9_.-]{1,63}$'}
+    get:
+      tags: [История]
+      summary: Статистика одной связки прогона
+      description: |
+        Сводка связки, кривая накопленного R (`curve`, без прореживания) и
+        закрытые сделки в порядке закрытия (`closed_trades`) — 2.21.0.
+        Сумма `result_r` сделок равна `total_r`, последняя точка кривой —
+        `total_r`.
+      operationId: getHistoryBindingStats
+      security:
+        - ControlToken: []
+      responses:
+        '200':
+          description: Связка целиком.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HistoryBindingStatsDetail'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404':
+          description: '`NOT_FOUND` — прогона или связки в прогоне нет; `REPORT_NOT_READY` — прогон ещё не завершён или отчёт не записан.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
 
   /api/v1/history/{run_id}/log:
     parameters:
@@ -6109,7 +6222,9 @@ components:
           type: array
           items: {type: string}
           description: Черновики привязок, которые прогон торгует наравне с активными (2.17.0).
-        _links: {$ref: '#/components/schemas/Links'}
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: '`self`, `log`, `collection`; `report` и `stats` (2.21.0) — когда записан отчёт.' 
         _actions: {$ref: '#/components/schemas/Actions'}
     HistoryRunList:
       type: object
@@ -6146,7 +6261,167 @@ components:
           nullable: true
           items: {$ref: '#/components/schemas/HistoryBinding'}
           description: 'Связки, по которым торговал процесс прогона (2.13.0); `null` — отчёт записан прежней версией.'
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: '`run`; `stats` (2.21.0) — статистика прогона по связкам.' 
+    HistoryRunStats:
+      type: object
+      additionalProperties: false
+      required: [run, min_trades, currency, items, _links]
+      description: Статистика завершённого прогона по связкам (2.21.0, add-run-binding-stats).
+      properties:
+        run: {type: string, description: '`id` прогона.'}
+        min_trades: {type: integer, description: 'Порог «мало данных»: меньше стольких сделок с R — `low_sample`.'}
+        currency: {type: string, enum: [RUB]}
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/HistoryBindingStats'}
         _links: {$ref: '#/components/schemas/Links'}
+    HistoryBindingStats:
+      description: Связка прогона и её статистика (2.21.0).
+      allOf:
+        - type: object
+          required: [id, binding, open_at_end, _links]
+          properties:
+            id: {type: string, description: '`assignment_id` сделок журнала — `id` связки.'}
+            binding:
+              allOf: [{$ref: '#/components/schemas/HistoryBinding'}]
+              nullable: true
+              description: 'Связка из отчёта прогона (иначе — постановки); `null` — привязки нет среди связок прогона (прогоны прежних версий).'
+            open_at_end: {type: integer, minimum: 0, description: Незакрытые к концу прогона сделки связки; в статистику не входят.}
+            _links: {$ref: '#/components/schemas/Links'}
+        - {$ref: '#/components/schemas/TradeStats'}
+    HistoryBindingStatsDetail:
+      description: Связка прогона целиком — со сделками и кривой (2.21.0).
+      allOf:
+        - {$ref: '#/components/schemas/HistoryBindingStats'}
+        - {$ref: '#/components/schemas/TradeStatsDetail'}
+    TradeStats:
+      type: object
+      description: |
+        Статистика закрытых сделок одной привязки (2.21.0, `trade-stats`).
+        Сделки — закрытые с исполненным входом; R, MAE, MFE и причины — как
+        в `…/trades` и CSV «Позиции». Показатели в R — по сделкам с
+        известным R (`trades_with_r`); рубли и причины выхода — по всем.
+        R и рубли — строки с двумя знаками, доли — с тремя. Общая схема:
+        ей же будет отвечать статистика привязки по контурам.
+      required: [trades, trades_with_r, min_trades, low_sample, mean_r, mean_r_interval, total_r, win_rate,
+                 average_win_r, average_loss_r, profit_factor, max_drawdown, longest_losing_streak,
+                 average_mae_r, average_mfe_r, sides, exits, money]
+      properties:
+        trades: {type: integer, minimum: 0, description: Закрытых сделок.}
+        trades_with_r: {type: integer, minimum: 0, description: Из них с известным R.}
+        min_trades: {type: integer, description: Порог «мало данных» (30).}
+        low_sample: {type: boolean, description: '`trades_with_r < min_trades` — выводам верить рано; решает робот.'}
+        mean_r: {type: string, nullable: true, description: Среднее R на сделку — «сколько рублей на 1 ₽ риска».}
+        mean_r_interval:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [low, high]
+          description: '95 % доверительный интервал среднего R по Стьюденту; `null` при меньше чем двух сделках с R.'
+          properties:
+            low: {type: string}
+            high: {type: string}
+        total_r: {type: string}
+        win_rate: {type: string, nullable: true, description: 'Доля сделок с R > 0; R = 0 — ни прибыльная, ни убыточная.'}
+        average_win_r: {type: string, nullable: true}
+        average_loss_r: {type: string, nullable: true, description: Отрицательное.}
+        profit_factor: {type: string, nullable: true, description: 'Сумма R прибыльных / модуль суммы R убыточных; `null` без убыточных.'}
+        max_drawdown:
+          type: object
+          additionalProperties: false
+          required: [r, at]
+          description: Наибольшее падение кривой накопленного R от предыдущего максимума, начиная с нуля.
+          properties:
+            r: {type: string, description: Не больше нуля.}
+            at: {type: string, format: date-time, nullable: true, description: '`closed_at` сделки дна.'}
+        longest_losing_streak: {type: integer, minimum: 0, description: 'Убыточных сделок подряд; сделки без R пропускаются.'}
+        average_mae_r: {type: string, nullable: true, description: 'Средний MAE в R (модулем).'}
+        average_mfe_r: {type: string, nullable: true, description: 'Средний MFE в R.'}
+        sides:
+          type: object
+          additionalProperties: false
+          required: [long, short]
+          properties:
+            long: {$ref: '#/components/schemas/TradeStatsSide'}
+            short: {$ref: '#/components/schemas/TradeStatsSide'}
+        exits:
+          type: array
+          description: По коду последнего выхода; по убыванию `trades`, затем по `code`.
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, kind, label, trades, share]
+            properties:
+              code: {type: string}
+              kind: {$ref: '#/components/schemas/ExitKind'}
+              label: {type: string}
+              trades: {type: integer, minimum: 1}
+              share: {type: string}
+        money:
+          type: object
+          additionalProperties: false
+          required: [currency, gross, fees, net, fees_share, average_fees_r]
+          properties:
+            currency: {type: string, enum: [RUB]}
+            gross: {type: string}
+            fees: {type: string}
+            net: {type: string}
+            fees_share: {type: string, nullable: true, description: '`fees / gross` при `gross > 0`: какую часть заработка до комиссий забрали комиссии.'}
+            average_fees_r: {type: string, nullable: true, description: Средняя комиссия сделки в её начальных рисках.}
+    TradeStatsSide:
+      type: object
+      additionalProperties: false
+      required: [trades, trades_with_r, mean_r, win_rate, total_r]
+      properties:
+        trades: {type: integer, minimum: 0}
+        trades_with_r: {type: integer, minimum: 0}
+        mean_r: {type: string, nullable: true}
+        win_rate: {type: string, nullable: true}
+        total_r: {type: string}
+    TradeStatsDetail:
+      type: object
+      required: [curve, closed_trades]
+      properties:
+        curve:
+          type: array
+          description: 'Ноль `{n: 0, closed_at: null}`, затем точка на каждую сделку с R: номер, время закрытия, накопленный R.'
+          items:
+            type: object
+            additionalProperties: false
+            required: [n, closed_at, r]
+            properties:
+              n: {type: integer, minimum: 0}
+              closed_at: {type: string, format: date-time, nullable: true}
+              r: {type: string}
+        closed_trades:
+          type: array
+          description: Закрытые сделки в порядке закрытия.
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, instrument, side, opened_at, closed_at, result_r, mae_r, mfe_r, gross, fees, net, exit]
+            properties:
+              id: {type: string, description: 'Непрозрачный `id` сделки, как в `…/trades`.'}
+              instrument: {type: string, nullable: true, description: Короткое имя.}
+              side: {type: string, enum: [long, short]}
+              opened_at: {type: string, format: date-time}
+              closed_at: {type: string, format: date-time}
+              result_r: {type: string, nullable: true}
+              mae_r: {type: string, nullable: true}
+              mfe_r: {type: string, nullable: true}
+              gross: {type: string}
+              fees: {type: string}
+              net: {type: string}
+              exit:
+                type: object
+                additionalProperties: false
+                required: [kind, code, label]
+                properties:
+                  kind: {$ref: '#/components/schemas/ExitKind'}
+                  code: {type: string}
+                  label: {type: string}
     HistoryBinding:
       type: object
       additionalProperties: false
