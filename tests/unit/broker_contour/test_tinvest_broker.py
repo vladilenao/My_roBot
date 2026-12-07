@@ -555,6 +555,75 @@ def test_exit_rejected_alarm_once_and_retry_after_minute(tmp_path):
     assert len(h.api.posts()) == posts + 1 and h.kinds().count("exit_rejected") == 1
 
 
+def _closed() -> OrderFailure:
+    return OrderFailure("market_closed", "INVALID_ARGUMENT", "30079", "Instrument is not available for trading")
+
+
+def test_target_waits_for_session_after_market_closed(tmp_path):
+    """fix-target-retry-closed-market: брокер снял цели ночью — ставим их заново в начале окна торгов, без тревоги."""
+    h = Harness(tmp_path)
+    opens = NOW + timedelta(hours=2, minutes=50)
+    asked = []
+    h.broker.set_order_window(lambda key, now: asked.append(key) or opens.replace(tzinfo=None))
+    h.filled()
+    h.api.failures += [_closed(), _closed()]
+    h.broker.service(h.clock())
+    posts = len(h.api.posts())
+    assert asked == [NG, NG] and "exit_rejected" not in h.kinds()
+    for _ in range(170):                                  # до открытия — ни одной новой заявки
+        h.broker.service(h.clock.advance(60))
+    assert len(h.api.posts()) == posts and h.clock() == opens   # ждём ещё 10 с запаса
+    h.broker.service(h.clock.advance(60))
+    assert len(h.api.posts()) == posts + 2 and "exit_rejected" not in h.kinds()
+    assert [call[5] for call in h.api.posts()[-2:]] == [D("2.912"), D("2.978")]
+
+
+def test_target_closed_without_schedule_retries_every_five_minutes(tmp_path):
+    h = Harness(tmp_path)
+    h.broker.set_order_window(lambda key, now: (_ for _ in ()).throw(RuntimeError("нет базы")))
+    h.filled()
+    h.api.failures += [_closed(), _closed(), _closed()]
+    h.broker.service(h.clock())
+    posts = len(h.api.posts())
+    h.broker.service(h.clock.advance(299))
+    assert len(h.api.posts()) == posts
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == posts + 2 and "exit_rejected" not in h.kinds()
+
+
+def test_target_schedule_wait_capped(tmp_path):
+    """Ошибка расписания задерживает цель не дольше шести часов."""
+    h = Harness(tmp_path)
+    h.broker.set_order_window(lambda key, now: now + timedelta(days=3))
+    h.filled()
+    h.api.failures += [_closed(), _closed()]
+    h.broker.service(h.clock())
+    posts = len(h.api.posts())
+    h.broker.service(h.clock.advance(6 * 3600 - 1))
+    assert len(h.api.posts()) == posts
+    h.broker.service(h.clock.advance(2))
+    assert len(h.api.posts()) == posts + 2
+
+
+def test_target_reject_alarm_again_after_placed(tmp_path):
+    """Тревога об отказе цели — о первом отказе после каждой успешной постановки, ночной «торги закрыты» не в счёт."""
+    h = Harness(tmp_path)
+    rejected = OrderFailure("rejected", "INVALID_ARGUMENT", "30042", "недостаточно средств")
+    h.filled()
+    h.api.failures += [_closed(), rejected]
+    h.broker.service(h.clock())
+    assert h.kinds().count("exit_rejected") == 1
+    first = h.api.posts("limit")[1][2]
+    h.broker.service(h.clock.advance(301))           # обе цели встали
+    targets = [call[2] for call in h.api.posts("limit")[-2:]]
+    assert first not in targets
+    for key in targets:                               # брокер снял их в конце дня
+        h.broker.ingest(h.api.cancelled(key))
+    h.api.failures += [rejected]
+    h.broker.service(h.clock.advance(1))
+    assert h.kinds().count("exit_rejected") == 2
+
+
 def test_consumed_execution_not_emitted_again(tmp_path):
     h = Harness(tmp_path)
     key = h.filled()

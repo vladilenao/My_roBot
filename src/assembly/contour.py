@@ -504,6 +504,8 @@ def _build_runtime(
         if broker_trading is not None:
             broker = broker_trading.broker_factory(storage)
             broker.set_names(_instrument_names(instruments))
+            if hasattr(broker, "set_order_window"):
+                broker.set_order_window(_order_window_provider(data_cache, instruments))
         else:
             broker = create_addressable_journal_broker(
                 INITIAL_DEPOSIT,
@@ -849,6 +851,29 @@ def _session_calendar_provider(data_cache):
         # Восстановленные дни прогона — только для сессионной защиты; календарь
         # отдаёт их, лишь если прогон их разрешил ([historical.schedule]).
         return calendar.calendar_for(uid, now, include_reconstructed=True)
+    return provider
+
+
+def _order_window_provider(data_cache, instruments):
+    """Начало ближайшего окна торгов инструмента по сохранённому расписанию (fix-target-retry-closed-market).
+
+    Ключ — адрес инструмента контура (UID или тикер); состав читается на каждом вызове, он меняется на ходу.
+    """
+    from src.market_calendar import next_order_window
+
+    def provider(key, now):
+        calendar = getattr(data_cache, "market_calendar", None)
+        if calendar is None:
+            return None
+        instrument = next((item for item in instruments if instrument_key(item) == key), None)
+        if instrument is not None:
+            uid = data_cache.instrument_uid(instrument)
+        else:   # вне состава (прежний контракт): ключ — UID, если режим торгов по нему уже известен
+            uid = key if calendar.exchange_for(key) is not None else None
+        if not uid:
+            return None
+        schedule = calendar.calendar_for(uid, now)
+        return None if schedule is None else next_order_window(schedule, now)
     return provider
 
 

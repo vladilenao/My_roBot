@@ -48,6 +48,11 @@ ORDER_LOST = timedelta(seconds=15)   # сколько ждать заявку с
 SYNC_EVERY_SECS = 60
 MINUTE = timedelta(minutes=1)
 MARGIN_RETRY = timedelta(minutes=5)   # ГО не прочитано — следующая попытка не раньше (fix-margin-refresh-retry)
+# Цель отклонена «торги закрыты» (fix-target-retry-closed-market): следующая попытка — в начале окна торгов
+# по расписанию с запасом, без расписания — через паузу; ошибка расписания задерживает цель не дольше потолка.
+CLOSED_TARGET_RETRY = timedelta(minutes=5)
+CLOSED_TARGET_GRACE = timedelta(seconds=10)
+CLOSED_TARGET_LONGEST = timedelta(hours=6)
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _CENT = Decimal("0.01")
 
@@ -163,6 +168,10 @@ class LiveBroker(StopKeeping, BrokerPort):
         self._processed_bars: set[tuple[str, datetime]] = set()
         self._sync: set[str] = set()
         self._target_retry: dict[str, datetime] = {}
+        self._target_alarmed: set[str] = set()       # «сделка:цель» с тревогой об отказе до успешной постановки
+        self._closed_rejects: set[str] = set()       # ключи заявок, отклонённых «торги закрыты»
+        # ``(ключ инструмента, now) → начало ближайшего окна торгов`` (UTC); ``None`` — окно идёт или неизвестно.
+        self._order_window: Callable[[str, datetime], datetime | None] = lambda key, now: None
         self._last_sync: datetime | None = None
         self.fills_since_capital = False
         self.stream_link = "ok"
@@ -178,6 +187,10 @@ class LiveBroker(StopKeeping, BrokerPort):
 
     def set_names(self, names: Mapping[str, str] | None) -> None:
         self._names.update(names or {})
+
+    def set_order_window(self, provider: Callable[[str, datetime], datetime | None]) -> None:
+        """Расписание инструментов контура: когда снова ставить цель после отказа «торги закрыты»."""
+        self._order_window = provider
 
     def contract_for(self, uid: str):
         """Карточка для допуска и бюджета ``TradeManager``: ГО — из ``GetFuturesMargin``, если прочитано."""
@@ -435,6 +448,9 @@ class LiveBroker(StopKeeping, BrokerPort):
             self._notify("unknown", row)
             return row
         reason = "rate-limited" if failure.kind == "rate_limited" else failure.reason
+        if failure.kind == "market_closed" and row.kind == "target":
+            self._closed_rejects.add(row.key)       # штатно: цель встанет после открытия, без тревоги
+            return self._ledger.update(row.key, state=REJECTED, reason=reason)
         log.warning("Заявка %s %s отклонена: %s", row.kind, self._display(row.instrument_uid), failure)
         return self._ledger.update(row.key, state=REJECTED, reason=reason)
 
@@ -837,10 +853,32 @@ class LiveBroker(StopKeeping, BrokerPort):
             row = self._send(LedgerOrder(order_key(f"{trade_id}:tp:{target.target_id}:{number}"),
                                          f"{trade_id}:tp:{target.target_id}", trade_id, "target", card.uid,
                                          view.exit_side, "limit", wanted, price, target_id=target.target_id), now)
-            if row.state == REJECTED:
-                self._target_retry[f"{trade_id}:{target.target_id}"] = now + timedelta(seconds=self._policy.retry_secs)
-                if retry is None:
+            mark = f"{trade_id}:{target.target_id}"
+            if row.key in self._closed_rejects:
+                self._closed_rejects.discard(row.key)
+                self._target_retry[mark] = self._closed_retry(view.plan.instrument_id, row, now)
+            elif row.state == REJECTED:
+                self._target_retry[mark] = now + timedelta(seconds=self._policy.retry_secs)
+                if mark not in self._target_alarmed:
+                    self._target_alarmed.add(mark)
                     self._notify("exit_rejected", row, reason=row.reason)
+            else:
+                self._target_retry.pop(mark, None)
+                self._target_alarmed.discard(mark)    # следующий настоящий отказ — снова с тревогой
+
+    def _closed_retry(self, key: str, row: LedgerOrder, now: datetime) -> datetime:
+        """Когда снова ставить цель, отклонённую «торги закрыты»: начало окна торгов по расписанию."""
+        try:
+            opens = self._order_window(key, now)
+        except Exception as exc:   # расписание не должно ломать сопровождение сделки
+            log.warning("Расписание %s недоступно: %s", self._display(row.instrument_uid), type(exc).__name__)
+            opens = None
+        wait = CLOSED_TARGET_RETRY if opens is None else \
+            max(MINUTE, min(_utc_naive(opens) - _utc_naive(now) + CLOSED_TARGET_GRACE, CLOSED_TARGET_LONGEST))
+        at = now + wait
+        log.info("Цель %s %s: торги закрыты, следующая попытка %s UTC", row.target_id,
+                 self._display(row.instrument_uid), f"{_utc_naive(at):%d.%m %H:%M:%S}")
+        return at
 
     def _unsettled(self, trade_id: str, job_id: str | None = None) -> bool:
         """Исполнения сделки ещё не учтены её представлением — объём выхода и целей по нему считать нельзя.
@@ -1088,6 +1126,10 @@ class LiveBroker(StopKeeping, BrokerPort):
         return ExecutionEvent(execution_id=execution_id, order_id=command_id, command_id=command_id,
                               trade_id=trade_id, status=status, filled_quantity=0, price=None, fee=Decimal("0"),
                               timestamp=now, reason=reason, fee_source=FeeSource.UNKNOWN)
+
+
+def _utc_naive(moment: datetime) -> datetime:
+    return moment if moment.tzinfo is None else moment.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def _broker_reject(reason: str | None) -> bool:
