@@ -22,6 +22,7 @@ from .core import (
     TradingCalendar,
     expect,
     expected_bars,
+    next_order_window,
     scheduled_closed_eligible,
 )
 from .rules import CANDLE_RULES, CandleRule, candle_rule
@@ -48,6 +49,7 @@ __all__ = [
     "exchange_date",
     "expect",
     "expected_bars",
+    "next_order_window",
     "interval_kind",
     "normalize_exchange",
     "scheduled_closed_eligible",
