@@ -86,10 +86,14 @@ def test_target_read_only_changes_nothing(tmp_path):
     assert _members(store, "account") == {BINDING: (True, None)} and _members(store, "finam") == {}
 
 
-def test_finam_comparison_link_by_description(tmp_path):
+def test_finam_comparison_link_by_description(tmp_path, monkeypatch):
     """Ссылка на сравнение — по описанию finam (сравнение «да») и только с заявками."""
     import run
+    import src.config as config
     from src.broker_contour.contours import FINAM_CONTOUR
+
+    # Заявки Финама — по умолчанию default.toml, а не по локальному robot.toml владельца.
+    monkeypatch.setitem(config._CONFIG, "contours_finam_orders", False)
 
     store = CoreStateStore(tmp_path / "core.sqlite3")
     supervisor = FakeSupervisor(tmp_path / "contours" / "finam")

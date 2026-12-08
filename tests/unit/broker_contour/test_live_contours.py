@@ -106,11 +106,16 @@ def test_assembly_builds_finam_adapter_and_secrets(monkeypatch):
             "999:fake-finam-bot-for-mask-0003"} <= set(secrets)
 
 
-def test_assembly_builds_live_resources(tmp_path):
+def test_assembly_builds_live_resources(tmp_path, monkeypatch):
     """Ресурсы API контуров вида «счёт» собираются по описаниям (add-finam-contour, решение 13)."""
     import run
+    import src.config as config
     from src.account.fee_probes import fee_probe_extras
     from src.bot import control_views as views
+
+    # Заявки «счетов» — по умолчанию default.toml, а не по локальному robot.toml владельца.
+    monkeypatch.setitem(config._CONFIG, "contours_finam_orders", False)
+    monkeypatch.setitem(config._CONFIG, "contours_account_orders", False)
 
     store = CoreStateStore(tmp_path / "core.sqlite3")
     live = run._live_supervisors(run._broker_supervisors(tmp_path, store))
