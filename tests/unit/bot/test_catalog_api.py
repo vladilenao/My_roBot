@@ -103,7 +103,7 @@ def test_summary(view):
     assert payload["import_source"] == "robot.toml" and payload["_actions"] == []
     assert payload["legacy_config"]["sections"] == ["[strategies.share.*]"]
     assert set(payload["_links"]) == {"self", "instruments", "bindings", "profiles", "changes", "export", "import",
-                                      "home"}
+                                      "parts", "home"}
 
 
 def test_instruments_and_filters(view):

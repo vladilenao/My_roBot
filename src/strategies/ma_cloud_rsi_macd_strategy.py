@@ -15,6 +15,7 @@ from src.strategies.indicators.macd.signalEnum import MacdZeroCrossSignalEnum
 from src.strategies.indicators.rsi import RsiIndicator
 from src.strategies.indicators.rsi.signalEnum import RsiSignalEnum
 from src.strategies.registry import register
+from src.part_about import StrategyAbout
 
 EVENT_COLUMNS = ["datetime", "signal", "price"]
 ENTRY_WINDOW = 6
@@ -65,6 +66,16 @@ class MaCloudRsiMacdStrategy:
 
     NAME = "ma_cloud_rsi_macd"
     STRATEGY_WINDOW = 1
+    ABOUT = StrategyAbout(
+        title="Облако MA + RSI + MACD",
+        style="trend",
+        summary=(
+            "Покупает, когда за 6 свечей собрались три подтверждения роста: быстрая средняя (10) пересекла "
+            "медленную (40) снизу вверх, RSI поднялся выше 50, MACD — выше нуля; продаёт зеркально."
+        ),
+        details="Ловит начало движения и держится тренда; в боковике часто входит на ложном развороте.",
+        window=ENTRY_WINDOW,
+    )
 
     def __init__(self, config: StrategyConfig | None = None) -> None:
         self._config = config or DEFAULT_CONFIG

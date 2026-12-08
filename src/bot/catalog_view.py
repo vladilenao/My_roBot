@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from http import HTTPStatus
-from typing import Callable, Mapping
+from typing import Callable, Mapping, Sequence
 from urllib.parse import quote, unquote, urlencode
 
 from src.bot import control_views as views
@@ -262,8 +262,10 @@ class CatalogView:
 
     def __init__(self, *, store, trading: Mapping, members: Callable[[str], tuple],
                  divergence: Callable[[], dict | None] = lambda: None, titles: Mapping[str, str] | None = None,
-                 confirm: Mapping[str, str] | None = None) -> None:
+                 confirm: Mapping[str, str] | None = None, timeframes: Sequence[str] | None = None) -> None:
         self._store = store
+        # Лестница ТФ робота для вариантов конструктора (add-strategy-parts-api); по умолчанию — ``TIMEFRAMES``.
+        self._timeframes = tuple(timeframes) if timeframes is not None else None
         self._trading = trading
         self._members = members
         self._divergence = divergence
@@ -301,6 +303,10 @@ class CatalogView:
             return exported, exported["revision"]
         if parts == ["profiles"]:
             return self.profiles(query, bindings), state.revision
+        if parts == ["parts"]:
+            return self.parts(query), state.revision
+        if parts == ["parts", "options"]:
+            return self.part_options(query, bindings), state.revision
         if parts[0] == "profiles" and len(parts) == 3:
             return self.profile(query, parts[1], parts[2], bindings), state.revision
         raise _missing("Эндпоинт не найден.")
@@ -321,8 +327,8 @@ class CatalogView:
             "legacy_config": divergence.get("legacy_config"),
             "_links": views.links(self=views.CATALOG, instruments=views.CATALOG_INSTRUMENTS,
                                   bindings=views.CATALOG_BINDINGS, profiles=views.CATALOG_PROFILES,
-                                  changes=views.CATALOG_CHANGES, export=views.CATALOG_EXPORT, home=views.HOME,
-                                  **{"import": views.CATALOG_IMPORT}),
+                                  changes=views.CATALOG_CHANGES, export=views.CATALOG_EXPORT,
+                                  parts=views.CATALOG_PARTS, home=views.HOME, **{"import": views.CATALOG_IMPORT}),
             "_actions": summary_actions() if self.commands is not None else [],
             "_disabled": [],
         }
@@ -451,6 +457,51 @@ class CatalogView:
                     changes=_href(views.CATALOG_CHANGES, profile=profile_ref(item.kind, item.name))),
                 "_actions": actions, "_disabled": disabled}
 
+    # --- составные части (add-strategy-parts-api) ------------------------------
+    def timeframes(self) -> tuple[str, ...]:
+        if self._timeframes is None:
+            from src.config import TIMEFRAMES
+
+            self._timeframes = tuple(TIMEFRAMES)
+        return self._timeframes
+
+    def parts(self, query) -> dict:
+        from src.catalog.parts import parts_reference
+
+        _known(query, ())
+        return {**parts_reference(), "_links": views.links(self=views.CATALOG_PARTS,
+                                                           options=views.CATALOG_PART_OPTIONS, catalog=views.CATALOG)}
+
+    def part_options(self, query, bindings) -> dict:
+        """Варианты шагов конструктора: доступность — теми же правилами, что отказ команд справочника."""
+        from src.catalog.parts import Choice, part_options
+        from src.clusters.settings import MODES
+        from src.strategies.registry import strategy_names
+
+        keys = ("strategy", "timeframe", "instrument", "filter", "management", "clusters")
+        _known(query, keys)
+        profiles = self._store.profiles()
+        active = [item for item in profiles if item.status == ACTIVE]
+        timeframes = self.timeframes()
+        strategy = _one(query, "strategy", tuple(strategy_names()))
+        timeframe = _one(query, "timeframe", timeframes)
+        signal_filter = _one(query, "filter", tuple(item.name for item in active if item.kind == FILTER))
+        management = _one(query, "management", tuple(item.name for item in active if item.kind == MANAGEMENT))
+        clusters = _one(query, "clusters", MODES)
+        instrument = _instrument_query(_one(query, "instrument"))
+        choice = Choice(strategy=strategy, timeframe=timeframe, instrument=instrument, filter=signal_filter,
+                        management=management, clusters=clusters)
+        result = part_options(choice, profiles=profiles, bindings=bindings, timeframes=timeframes)
+        result["duplicates"] = [{"id": item.binding_id, "status": item.status,
+                                 "_links": views.links(self=binding_href(item.binding_id))}
+                                for item in result["duplicates"]]
+        chosen = {key: getattr(choice, key) for key in keys}
+        chosen["instrument"] = None if instrument is None else {"type": instrument[0], "key": instrument[1]}
+        return {"choice": chosen, **result,
+                "_links": views.links(self=_href(views.CATALOG_PART_OPTIONS, **{
+                    key: query[key][0] for key in keys if key in query}), parts=views.CATALOG_PARTS,
+                    catalog=views.CATALOG)}
+
     # --- части ответа ----------------------------------------------------------
     def _instrument_view(self, item: StoredInstrument, bindings) -> dict:
         own = [binding for binding in bindings
@@ -508,6 +559,19 @@ class CatalogView:
                     "pending": None if journal == JOURNAL_UNAVAILABLE else counts.get("pending", 0),
                     "journal": journal}
         return result
+
+
+def _instrument_query(value: str | None) -> tuple[str, str] | None:
+    """``share:SBER`` / ``future:si`` → тип и ключ в виде справочника."""
+    if value is None:
+        return None
+    from src.catalog.validation import CatalogError, check_instrument
+
+    kind, _, key = value.partition(":")
+    try:
+        return kind, check_instrument(kind, key)
+    except CatalogError as exc:
+        raise _bad(f"instrument — тип и ключ: share:SBER или future:SI; {exc}") from None
 
 
 def _active(instruments) -> set[tuple[str, str]]:

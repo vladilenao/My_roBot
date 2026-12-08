@@ -905,6 +905,7 @@ def _catalog_view(state_dir, core_state, trading: dict, divergence, core=None):
     contours = {base.rsplit("/", 1)[-1]: resource for base, resource in trading.items()}
     store = CatalogStore(state_dir / CORE_DATABASE_FILE)
     view = CatalogView(store=store, trading=contours, members=members, divergence=divergence,
+                       timeframes=tuple(TIMEFRAMES),
                        titles={spec.contour_id: spec.name for spec in LIVE_CONTOURS},
                        confirm={spec.contour_id: spec.name for spec in LIVE_CONTOURS if spec.kind == ACCOUNT})
     if _LIVE is not None:

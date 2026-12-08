@@ -142,7 +142,7 @@ def test_update_settings_new_revision_and_base_is_immutable(env):
     assert error.code == "CATALOG_INVALID" and "скопируйте" in error.detail
     assert _refused(env, "PATCH", SBER_FLAT, {}).code == "INVALID_REQUEST"
     error = _refused(env, "PATCH", views.CATALOG_BINDINGS + "/future-ng-macd", {"management": "pattern_targets"})
-    assert error.code == "CATALOG_INVALID" and "pattern_targets" in error.detail
+    assert error.code == "CATALOG_INVALID" and "Выходу «Цели фигуры» нужны" in error.detail
 
 
 def test_copy_as_new_changes_base(env):

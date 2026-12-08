@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.22.0
+  version: 2.23.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -91,6 +91,13 @@ info:
       `net_after_account_fees` в `/api/v1/finam/performance` и в сводке
       сравнения. Перенос и копирование привязки между «Счётом» и «Счётом
       Финам» — существующими командами состава (см. `POST /api/v1/finam/bindings`).
+    * `/api/v1/catalog/parts` (2.23.0, add-strategy-parts-api) — справочник
+      составных частей привязки: стратегии входа (название, характер, что
+      делает, когда работает, индикаторы, окно, подходящие выходы), фильтры,
+      режимы кластеров и профили выхода с описаниями из кода робота;
+      `…/parts/options` — варианты шагов конструктора привязки с
+      доступностью и причиной, проверка «такая связка уже есть». UI не
+      держит своего словаря стратегий и правил совместимости.
     Общие части (целевое и текущее состояние, процесс, участник
     состава, ошибки) — общие схемы. Будущий контур «Счёт» встанет рядом на
     них же.
@@ -2349,7 +2356,8 @@ paths:
         правился ли справочник через API. `legacy_config` (2.20.0) — старые
         секции привязок и профилей в `robot.toml`, которые нужно удалить, или
         `null`. `_actions` — `add-instrument`, `add-binding` (2.17.0),
-        `add-profile` (2.19.0), `export`, `import` (2.20.0); `profiles` —
+        `add-profile` (2.19.0), `export`, `import` (2.20.0); `_links.parts` —
+        справочник составных частей (2.23.0); `profiles` —
         профили управления и фильтры по статусам (2.19.0). `ETag` — ревизия
         справочника; `304` по `If-None-Match` не отдаётся.
       operationId: getCatalog
@@ -2383,6 +2391,7 @@ paths:
                   changes: {href: /api/v1/catalog/changes}
                   export: {href: /api/v1/catalog/export}
                   import: {href: /api/v1/catalog/import}
+                  parts: {href: /api/v1/catalog/parts}
                   home: {href: /api/v1}
                 _actions:
                   - {name: add-instrument, title: Добавить инструмент, method: POST, href: /api/v1/catalog/instruments,
@@ -3165,6 +3174,136 @@ paths:
         '403': {$ref: '#/components/responses/ForbiddenHost'}
         '404': {$ref: '#/components/responses/NotFound'}
         '412': {$ref: '#/components/responses/RevisionChanged'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/parts:
+    get:
+      tags: [Справочник]
+      summary: Справочник составных частей
+      description: |
+        2.23.0 (add-strategy-parts-api). Описания всех частей привязки из кода
+        робота — для витрины стратегий и справки: характеры стратегий,
+        стратегии входа (по имени: название, характер, одна фраза «что
+        делает», одна-две фразы «когда работает», индикаторы с параметрами —
+        как у графика индикаторов, окно подтверждения в свечах или `null`,
+        возможности, все типы выхода с доступностью и причиной), типы фильтра
+        (`raw`, `basic_levels`, `triple_screen`: название, что делает,
+        требование к привязке, параметры по умолчанию), режимы кластеров
+        (`off`, `shadow`, `enforce`) и типы профилей выхода (по имени, с
+        нужными возможностями стратегии). Меняется только с версией робота;
+        `ETag` — ревизия справочника, как у остальных его ресурсов.
+      operationId: getCatalogParts
+      security:
+        - ControlToken: []
+      responses:
+        '200':
+          description: Справочник частей.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogParts'}
+              example:
+                styles:
+                  - {name: trend, title: Тренд}
+                  - {name: mean_reversion, title: Возврат к среднему}
+                  - {name: pattern, title: Фигура}
+                strategies:
+                  - name: flat_triangle
+                    title: 'Флэт: Боллинджер + RSI + Стохастик'
+                    style: mean_reversion
+                    summary: Покупает, когда на одной свече цена у нижней полосы Боллинджера или ниже, RSI 30 и ниже, а стохастик ниже 20 и развернулся вверх; продаёт зеркально у верхней полосы.
+                    details: Ставит на возврат цены внутрь канала — хорошо в боковике; на сильном тренде цена идёт вдоль полосы, и входы против движения убыточны.
+                    window: 1
+                    indicators:
+                      - {key: bbands, title: Боллинджер 20/2, params: {length: 20, std: 2.0}}
+                      - {key: rsi, title: RSI 14, params: {period: 14}}
+                      - {key: stochastic, title: Стохастик 5/3/3, params: {k: 5, d: 3, smooth_k: 3}}
+                    capabilities: []
+                    exits:
+                      - {type: atr_trend, available: true, reason: null}
+                      - {type: levels_rr, available: true, reason: null}
+                      - {type: ma_cloud, available: true, reason: null}
+                      - {type: pattern_targets, available: false,
+                         reason: 'Выходу «Цели фигуры» нужны ориентиры фигуры A, B, C, D, а стратегия «Флэт: Боллинджер + RSI + Стохастик» их не даёт.'}
+                filters:
+                  - {type: raw, title: Без фильтра, summary: Пропускает все сигналы стратегии как есть., requires: null, defaults: {}}
+                clusters:
+                  - {mode: shadow, title: В тени, summary: 'Кластеры считаются и записываются, но вход не запрещают — видно, что было бы.'}
+                exits:
+                  - {type: pattern_targets, title: Цели фигуры,
+                     summary: 'Стоп за точкой C фигуры; первая цель — середина пути до D, последняя — сама D.',
+                     requires: [{name: pattern_context, title: 'ориентиры фигуры A, B, C, D'}]}
+                _links:
+                  self: {href: /api/v1/catalog/parts}
+                  options: {href: /api/v1/catalog/parts/options}
+                  catalog: {href: /api/v1/catalog}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+
+  /api/v1/catalog/parts/options:
+    get:
+      tags: [Справочник]
+      summary: Варианты конструктора привязки
+      description: |
+        2.23.0 (add-strategy-parts-api). Варианты шагов конструктора
+        «вход → инструмент и ТФ → фильтр → кластеры → выход» с доступностью
+        по правилам робота. Все параметры необязательны; заданные учитываются:
+        `strategy` — какие профили выхода с ней сочетаются, `timeframe` — какие
+        фильтры на нём работают, `filter` — на каких ТФ работает этот фильтр.
+        Варианты — активные профили справочника; недоступный остаётся в ответе
+        с `available: false` и причиной — тем же текстом, что отказ команды
+        `add-binding`, `copy` или правки (`422 CATALOG_INVALID`). При всех
+        шести параметрах `duplicates` — неархивные привязки справочника на этом
+        инструменте с тем же составом (приоритет не сравнивается). Неизвестное
+        значение или параметр — `400 INVALID_REQUEST` с допустимыми значениями.
+      operationId: getCatalogPartOptions
+      security:
+        - ControlToken: []
+      parameters:
+        - {name: strategy, in: query, required: false, description: Стратегия входа., schema: {type: string}}
+        - {name: timeframe, in: query, required: false, description: Рабочий ТФ привязки., schema: {type: string}}
+        - {name: instrument, in: query, required: false, description: 'Инструмент — `share:SBER`, `future:SI`.',
+           schema: {type: string}}
+        - {name: filter, in: query, required: false, description: Имя активного фильтра справочника., schema: {type: string}}
+        - {name: management, in: query, required: false, description: Имя активного профиля управления справочника.,
+           schema: {type: string}}
+        - {name: clusters, in: query, required: false, schema: {type: string, enum: ['off', shadow, enforce]}}
+      responses:
+        '200':
+          description: Варианты шагов.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CatalogPartOptions'}
+              example:
+                choice: {strategy: flat_triangle, timeframe: 1d, instrument: null, filter: null, management: null,
+                         clusters: null}
+                timeframes:
+                  - {timeframe: 1h, available: true, reason: null}
+                filters:
+                  - {name: basic_levels, type: basic_levels, title: По тренду, available: true, reason: null}
+                  - {name: triple_screen, type: triple_screen, title: Старшие ТФ, available: false,
+                     reason: 'Фильтру «Старшие ТФ» с множителем 5 нужны два таймфрейма старше рабочего 1d, а таких нет.'}
+                clusters:
+                  - {mode: 'off', title: Выключены, available: true, reason: null}
+                management:
+                  - {name: levels_rr, type: levels_rr, title: 'От уровня, цели в R', available: true, reason: null}
+                  - {name: pattern_targets, type: pattern_targets, title: Цели фигуры, available: false,
+                     reason: 'Выходу «Цели фигуры» нужны ориентиры фигуры A, B, C, D, а стратегия «Флэт: Боллинджер + RSI + Стохастик» их не даёт.'}
+                duplicates: []
+                _links:
+                  self: {href: '/api/v1/catalog/parts/options?strategy=flat_triangle&timeframe=1d'}
+                  parts: {href: /api/v1/catalog/parts}
+                  catalog: {href: /api/v1/catalog}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/CatalogNotReady'}
 
   /api/v1/catalog/changes:
@@ -5068,6 +5207,179 @@ components:
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
         _disabled: {$ref: '#/components/schemas/DisabledActions'}
+    CatalogParts:
+      type: object
+      additionalProperties: false
+      required: [styles, strategies, filters, clusters, exits, _links]
+      description: Справочник составных частей привязки (2.23.0, add-strategy-parts-api).
+      properties:
+        styles:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, title]
+            properties:
+              name: {type: string, enum: [trend, mean_reversion, pattern]}
+              title: {type: string}
+        strategies:
+          type: array
+          items: {$ref: '#/components/schemas/CatalogPartStrategy'}
+        filters:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [type, title, summary, requires, defaults]
+            properties:
+              type: {type: string, example: triple_screen}
+              title: {type: string, example: Старшие ТФ}
+              summary: {type: string}
+              requires: {type: string, nullable: true, description: Требование к привязке одной фразой.}
+              defaults: {type: object, description: 'Параметры по умолчанию; `{}` — у типа нет параметров.'}
+        clusters:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [mode, title, summary]
+            properties:
+              mode: {type: string, enum: ['off', shadow, enforce]}
+              title: {type: string}
+              summary: {type: string}
+        exits:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [type, title, summary, requires]
+            properties:
+              type: {type: string, example: pattern_targets}
+              title: {type: string}
+              summary: {type: string}
+              requires:
+                type: array
+                description: Возможности стратегии, без которых выход недоступен.
+                items: {$ref: '#/components/schemas/CatalogPartCapability'}
+        _links: {$ref: '#/components/schemas/Links'}
+    CatalogPartCapability:
+      type: object
+      additionalProperties: false
+      required: [name, title]
+      properties:
+        name: {type: string, example: pattern_context}
+        title: {type: string, example: 'ориентиры фигуры A, B, C, D'}
+    CatalogPartChoice:
+      type: object
+      description: Доступность варианта; `reason` — причина одной фразой, когда недоступен.
+      required: [available, reason]
+      properties:
+        available: {type: boolean}
+        reason: {type: string, nullable: true}
+    CatalogPartOptions:
+      type: object
+      additionalProperties: false
+      required: [choice, timeframes, filters, clusters, management, duplicates, _links]
+      description: Варианты шагов конструктора привязки (2.23.0, add-strategy-parts-api).
+      properties:
+        choice:
+          type: object
+          additionalProperties: false
+          required: [strategy, timeframe, instrument, filter, management, clusters]
+          description: Заданные шаги; `null` — шаг не выбран.
+          properties:
+            strategy: {type: string, nullable: true}
+            timeframe: {type: string, nullable: true}
+            instrument:
+              type: object
+              nullable: true
+              additionalProperties: false
+              required: [type, key]
+              properties:
+                type: {type: string, enum: [share, future]}
+                key: {type: string, description: Тикер акции или код семейства фьючерса в виде справочника.}
+            filter: {type: string, nullable: true}
+            management: {type: string, nullable: true}
+            clusters: {type: string, nullable: true, enum: ['off', shadow, enforce]}
+        timeframes:
+          type: array
+          items:
+            allOf:
+              - {$ref: '#/components/schemas/CatalogPartChoice'}
+              - {type: object, required: [timeframe], properties: {timeframe: {type: string}}}
+        filters:
+          type: array
+          description: Активные фильтры справочника.
+          items: {$ref: '#/components/schemas/CatalogPartProfileChoice'}
+        clusters:
+          type: array
+          items:
+            allOf:
+              - {$ref: '#/components/schemas/CatalogPartChoice'}
+              - type: object
+                required: [mode, title]
+                properties:
+                  mode: {type: string, enum: ['off', shadow, enforce]}
+                  title: {type: string}
+        management:
+          type: array
+          description: Активные профили управления справочника.
+          items: {$ref: '#/components/schemas/CatalogPartProfileChoice'}
+        duplicates:
+          type: array
+          description: Неархивные привязки с тем же составом на этом инструменте (только при всех шести параметрах).
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, status, _links]
+            properties:
+              id: {type: string}
+              status: {type: string, enum: [draft, active]}
+              _links: {$ref: '#/components/schemas/Links'}
+        _links: {$ref: '#/components/schemas/Links'}
+    CatalogPartProfileChoice:
+      allOf:
+        - {$ref: '#/components/schemas/CatalogPartChoice'}
+        - type: object
+          required: [name, type, title]
+          properties:
+            name: {type: string, description: Имя профиля справочника.}
+            type: {type: string, description: Тип профиля.}
+            title: {type: string, description: Название типа для людей.}
+    CatalogPartStrategy:
+      type: object
+      additionalProperties: false
+      required: [name, title, style, summary, details, window, indicators, capabilities, exits]
+      properties:
+        name: {type: string, example: flat_triangle}
+        title: {type: string}
+        style: {type: string, enum: [trend, mean_reversion, pattern]}
+        summary: {type: string, description: Одна фраза — при каком условии покупает и продаёт.}
+        details: {type: string, description: Одна-две фразы — когда работает и когда нет.}
+        window: {type: integer, minimum: 1, nullable: true, description: 'Окно подтверждения в свечах; `null` — окна нет.'}
+        indicators:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [key, title, params]
+            properties:
+              key: {type: string, example: rsi}
+              title: {type: string, example: RSI 14}
+              params: {type: object, additionalProperties: {type: number}}
+        capabilities:
+          type: array
+          items: {$ref: '#/components/schemas/CatalogPartCapability'}
+        exits:
+          type: array
+          description: Все типы профилей выхода с доступностью для этой стратегии.
+          items:
+            allOf:
+              - {$ref: '#/components/schemas/CatalogPartChoice'}
+              - type: object
+                required: [type]
+                properties:
+                  type: {type: string}
     CatalogSummary:
       type: object
       additionalProperties: false

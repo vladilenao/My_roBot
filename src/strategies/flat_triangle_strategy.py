@@ -8,6 +8,7 @@ from src.strategies.indicators.rsi import RsiIndicator
 from src.strategies.indicators.stochastic import StochasticIndicator
 from src.strategies.indicators.stochastic.signalEnum import SignalMode
 from src.strategies.registry import register
+from src.part_about import StrategyAbout
 from src.strategies.base_strategy import StrategyConfig
 from src.logging_setup import get_logger
 
@@ -44,6 +45,18 @@ class FlatTriangleStrategy:
 
     NAME = "flat_triangle"
     STRATEGY_WINDOW = 1
+    ABOUT = StrategyAbout(
+        title="Флэт: Боллинджер + RSI + Стохастик",
+        style="mean_reversion",
+        summary=(
+            "Покупает, когда на одной свече цена у нижней полосы Боллинджера или ниже, RSI 30 и ниже, "
+            "а стохастик ниже 20 и развернулся вверх; продаёт зеркально у верхней полосы."
+        ),
+        details=(
+            "Ставит на возврат цены внутрь канала — хорошо в боковике; на сильном тренде цена идёт вдоль "
+            "полосы, и входы против движения убыточны."
+        ),
+    )
 
     def __init__(self, config: StrategyConfig | None = None) -> None:
         self._config = config or DEFAULT_CONFIG

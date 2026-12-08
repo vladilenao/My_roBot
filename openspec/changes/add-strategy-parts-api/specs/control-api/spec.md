@@ -23,6 +23,7 @@
 ### Requirement: Варианты конструктора привязки
 Нормативный уровень: MUST. `GET /api/v1/catalog/parts/options` под ключом управления ДОЛЖЕН отдавать варианты шагов конструктора привязки с доступностью по правилам робота. Параметры необязательны: `strategy`, `timeframe`, `instrument` (`<тип>:<ключ>`), `filter`, `management`, `clusters`. Ответ:
 
+- `choice` — заданные шаги (`null` — шаг не выбран), инструмент — `type` и `key` в виде справочника;
 - `timeframes` — ТФ робота: `timeframe`, `available`, `reason` (при заданном `filter` — `filter_refusal` с параметрами этого фильтра);
 - `filters` — активные фильтры справочника в порядке справочника: `name`, `type`, `title` типа, `available`, `reason` (при заданном `timeframe` — `filter_refusal`);
 - `clusters` — режимы: `mode`, `title`, `available`, `reason`;

@@ -187,10 +187,10 @@ def test_readonly_source_does_not_write(tmp_path):
 # --- проверка снимка из базы ------------------------------------------------------------
 @pytest.mark.parametrize("binding, message", [
     (_a("x", management="gone"), "core.sqlite3: привязка 'x' ссылается на неизвестный management 'gone'"),
-    (_a("x", management="pattern_targets"), "pattern_targets несовместим со стратегией 'macd_rsi_stoch'"),
+    (_a("x", management="pattern_targets"), "Цели фигуры.*стратегия «MACD"),
     (_a("x", "2h"), "привязка 'x': недопустимый таймфрейм '2h'"),
     (_a("x", clusters="loud"), "привязка 'x': clusters должен быть одним из"),
-    (_a("x", "1M", filter_profile="triple_screen"), "привязка 'SBER'.*triple_screen"),
+    (_a("x", "1M", filter_profile="triple_screen"), "привязка 'x': Фильтру «Старшие ТФ»"),
 ])
 def test_stored_catalog_is_checked_against_configuration(tmp_path, binding, message):
     path = tmp_path / "core.sqlite3"

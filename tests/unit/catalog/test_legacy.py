@@ -173,9 +173,9 @@ def test_triple_screen_section_replaces_parameters(tmp_path):
      "требует непустой строковый ключ 'management'"),
     ('[strategies.share]\nSBER = ["macd_rsi_stoch"]\n', "плоский список более не поддерживается"),
     ('[strategies.share.SBER]\nstrategies = [{ id = "a", name = "macd_rsi_stoch", management = "pattern_targets" }]\n',
-     "pattern_targets несовместим со стратегией 'macd_rsi_stoch'"),
+     "Цели фигуры.*стратегия «MACD"),
     ('[strategies.share.SBER]\nstrategies = [{ id = "a", name = "macd_rsi_stoch", management = "levels_rr", '
-     'tf = "1d", filter = "triple_screen" }]\n', "привязка 'SBER'.*triple_screen"),
+     'tf = "1d", filter = "triple_screen" }]\n', "привязка 'a': Фильтру «Старшие ТФ»"),
     ('[trade_management.profiles.levels_rr]\ntarget_R = [2.0, 1.0]\n', "target_R должен возрастать"),
     ('[trade_management.profiles.fancy]\ntype = "levels_rr"\n', "неизвестный профиль управления 'fancy'"),
     ('[trade_management.profiles.atr_trend]\ntp1_R = 1.0\ntarget_R = [1.0]\n', "конфликт target_R/shares"),

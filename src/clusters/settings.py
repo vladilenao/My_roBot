@@ -6,10 +6,30 @@ import re
 from dataclasses import dataclass, fields
 from typing import Any, Mapping
 
+from src.part_about import PartAbout, check_abouts
+
 MODE_OFF = "off"
 MODE_SHADOW = "shadow"
 MODE_ENFORCE = "enforce"
 MODES = (MODE_OFF, MODE_SHADOW, MODE_ENFORCE)
+# Описания режимов для людей (add-strategy-parts-api); покрывают ровно MODES.
+CLUSTER_MODES_ABOUT = {
+    MODE_OFF: PartAbout(title="Выключены", summary="Кластеры не смотрим."),
+    MODE_SHADOW: PartAbout(
+        title="В тени",
+        summary="Кластеры считаются и записываются, но вход не запрещают — видно, что было бы.",
+    ),
+    MODE_ENFORCE: PartAbout(
+        title="Решают",
+        summary=(
+            "Кластеры запрещают вход, если цена перед сигналом уже сильно ушла в его сторону и по кластерам "
+            "видна кульминация или поглощение против входа; нет данных по кластерам — вход разрешён."
+        ),
+    ),
+}
+if tuple(CLUSTER_MODES_ABOUT) != MODES:
+    raise ValueError(f"Описания режимов кластеров {list(CLUSTER_MODES_ABOUT)} не совпадают с {list(MODES)}")
+check_abouts(CLUSTER_MODES_ABOUT)
 ENFORCE_LEVELS = ("veto", "veto_strong")
 _CONSUMER_GROUP = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _NUMBER_KEYS = ("pre_move_veto_sigma", "initiative_max_sigma", "extreme_position")

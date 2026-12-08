@@ -6,6 +6,7 @@ from typing import Mapping
 
 import pandas as pd
 
+from src.part_about import PartAbout
 from src.strategies.contracts import SignalType
 from src.trade_management.actions import AddToTrade, MoveStop
 from src.trade_management.models import ProfileSnapshot, TargetPlan, TradePlan
@@ -33,6 +34,12 @@ class PatternTargetsProfile(TradeManagementProfile):
     """Plan AB=CD invalidation, midpoint and D targets from confirmed context."""
 
     NAME = "pattern_targets"
+    ABOUT = PartAbout(
+        title="Цели фигуры",
+        summary=(
+            "Стоп за точкой C фигуры; первая цель — середина пути до D, последняя — сама D."
+        ),
+    )
     REQUIRED_STRATEGY_CAPABILITIES = frozenset({"pattern_context"})
 
     @shared_planning_rules

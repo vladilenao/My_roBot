@@ -41,7 +41,7 @@
 
 ## Impact
 
-- Код: `src/strategies/contracts.py`, `registry.py`, четыре `*_strategy.py`; `src/decision/filters/` (`__init__.py`, три фильтра); `src/trade_management/profiles/` (`registry.py`, четыре профиля); `src/clusters/settings.py`; `src/catalog/validation.py`; новый `src/catalog/parts.py` (сборка справочника частей и вариантов); `src/bot/catalog_view.py`, `src/bot/control_views.py`.
+- Код: новый `src/part_about.py` (формы описаний), `src/strategies/contracts.py`, `registry.py`, четыре `*_strategy.py`; `src/decision/filters/` (`__init__.py`, три фильтра); `src/trade_management/profiles/` (`registry.py`, четыре профиля); `src/clusters/settings.py`; `src/catalog/validation.py`; новый `src/catalog/parts.py` (сборка справочника частей и вариантов); `src/bot/catalog_view.py`, `src/bot/control_views.py`.
 - API: `docs/api/openapi.yaml` `2.23.0`, `docs/api/README.md`.
 - Тексты отказов справочника для `pattern_targets` и `triple_screen` меняются на фразы правил (тесты обновляются).
 - Ветка от локальной `feature/integration` (`9fe7b11`: Ф4 + К0–К5 + П1, API 2.22.0), без upstream. Push и PR — по слову владелицы.

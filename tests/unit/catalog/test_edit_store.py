@@ -64,12 +64,12 @@ def test_validation_of_ids_and_instruments():
 
 @pytest.mark.parametrize("binding, text", [
     (_a("x-1", management="no_such"), "неизвестный management 'no_such'"),
-    (_a("x-1", management="pattern_targets"), "pattern_targets несовместим"),
+    (_a("x-1", management="pattern_targets"), "Выходу «Цели фигуры» нужны ориентиры фигуры"),
     (_a("x-1", strategy="nope"), "неизвестная стратегия"),
     (_a("x-1", filter_profile="nope"), "неизвестный фильтр"),
     (_a("x-1", "2h"), "недопустимый таймфрейм"),
     (_a("x-1", clusters="loud"), "x-1"),
-    (_a("x-1", "1d", filter_profile="triple_screen"), "triple_screen"),
+    (_a("x-1", "1d", filter_profile="triple_screen"), "Фильтру «Старшие ТФ» с множителем 5"),
 ])
 def test_validate_binding_rules(binding, text):
     with pytest.raises(CatalogError, match=text):
@@ -164,7 +164,7 @@ def test_update_binding_new_revision_and_unchanged(store):
     assert snapshot.binding("sber-flat").filter_profile == "raw" and snapshot.revision == 2
     with pytest.raises(CatalogRefused):
         store.update_binding("sber-flat", {"timeframe": "4h"}, validate=_validate)
-    with pytest.raises(CatalogError, match="triple_screen"):
+    with pytest.raises(CatalogError, match="Старшие ТФ"):
         store.update_binding("ng-macd", {"filter_profile": "triple_screen", "management": "levels_rr"},
                              validate=lambda a: _validate(Assignment(a.id, a.strategy, a.management,
                                                                      a.filter_profile, timeframe="1d")))

@@ -4,6 +4,7 @@ from typing import Protocol
 
 import pandas as pd
 
+from src.part_about import StrategyAbout
 from src.strategies.names import StrategyName
 
 DEFAULT_FILTER_PROFILE = "basic_levels"
@@ -47,6 +48,8 @@ class Decision:
 class Strategy(Protocol):
     NAME: str
     STRATEGY_WINDOW: int
+    # Описание для людей (add-strategy-parts-api); register() без него отказывает.
+    ABOUT: StrategyAbout
 
     def compute(self, df: pd.DataFrame) -> pd.DataFrame: ...
 

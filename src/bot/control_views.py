@@ -61,6 +61,8 @@ CATALOG_CHANGES = CATALOG + "/changes"
 CATALOG_PROFILES = CATALOG + "/profiles"   # профили управления и фильтры (add-binding-catalog-profiles)
 CATALOG_EXPORT = CATALOG + "/export"       # выгрузка и загрузка справочника (add-binding-catalog-export)
 CATALOG_IMPORT = CATALOG + "/import"
+CATALOG_PARTS = CATALOG + "/parts"         # справочник составных частей (add-strategy-parts-api)
+CATALOG_PART_OPTIONS = CATALOG_PARTS + "/options"
 
 MODE_ON = "on"
 NO_ENTRIES = "no_entries"

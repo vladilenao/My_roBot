@@ -2,26 +2,26 @@
 
 ## 1. Описания частей
 
-- [ ] 1.1 `src/strategies/contracts.py`: `StrategyAbout`, `STYLES` (характеры с подписями), `STRATEGY_CAPABILITIES`; `src/strategies/registry.py`: проверка `ABOUT` в `register()`, `strategy_about(name)`, `default_config(name)`.
-- [ ] 1.2 `ABOUT` четырёх стратегий — тексты из `design.md`, решение 4 (после согласования).
-- [ ] 1.3 `src/decision/filters`: `PartAbout`, `ABOUT` трёх фильтров, `FILTER_TYPES`, `filter_refusal`; проверка описаний при загрузке.
-- [ ] 1.4 `src/trade_management/profiles`: `ABOUT` четырёх профилей; реестр из классов (`required_strategy_capabilities` — из `REQUIRED_STRATEGY_CAPABILITIES`), `exit_refusal`; `validate_strategy_compatibility` — через него.
-- [ ] 1.5 `src/clusters/settings.py`: `CLUSTER_MODES_ABOUT` и проверка покрытия `MODES`.
+- [x] 1.1 `src/part_about.py` (модуль без зависимостей — его берёт и `src/clusters/settings.py`): `StrategyAbout`, `PartAbout`, `STYLES` (характеры с подписями), `STRATEGY_CAPABILITIES`, `check_about`; `Strategy.ABOUT` в протоколе `src/strategies/contracts.py`; `src/strategies/registry.py`: проверка `ABOUT` в `register()`, `strategy_about`, `strategy_capabilities`, `strategy_window`, `default_config`.
+- [x] 1.2 `ABOUT` четырёх стратегий — тексты из `design.md`, решение 4 (согласованы владелицей 08.12).
+- [x] 1.3 `src/decision/filters`: `ABOUT` трёх фильтров, `FILTER_TYPES`, `filter_refusal`; проверка описаний при загрузке.
+- [x] 1.4 `src/trade_management/profiles`: `ABOUT` четырёх профилей; реестр из классов (`required_strategy_capabilities` — из `REQUIRED_STRATEGY_CAPABILITIES`), `exit_refusal`; `validate_strategy_compatibility` — через него.
+- [x] 1.5 `src/clusters/settings.py`: `CLUSTER_MODES_ABOUT` и проверка покрытия `MODES`.
 
 ## 2. Справочник и API
 
-- [ ] 2.1 `src/catalog/validation.py`: `_check_binding_fields` и `validate_triple_screen_hierarchy` — через `exit_refusal` / `filter_refusal`, `PATTERN_STRATEGIES` удалён; `FILTER_TYPES` / `MANAGEMENT_TYPES` сверены с реестрами.
-- [ ] 2.2 `src/catalog/parts.py`: сборка `parts` и `options` (варианты, причины, дубли).
-- [ ] 2.3 `src/bot/catalog_view.py`: маршруты `parts`, `parts/options`, `_links.parts` у сводки; `src/bot/control_views.py` — адреса.
-- [ ] 2.4 `docs/api/openapi.yaml` `2.23.0`: `getCatalogParts`, `getCatalogPartOptions`, схемы `CatalogParts`, `CatalogPartOptions` и элементов; `_links.parts`; `docs/api/README.md`.
+- [x] 2.1 `src/catalog/validation.py`: `_check_binding_fields` и `validate_triple_screen_hierarchy` — через `exit_refusal` / `filter_refusal`, `PATTERN_STRATEGIES` удалён; `FILTER_TYPES` / `MANAGEMENT_TYPES` сверены с реестрами.
+- [x] 2.2 `src/catalog/parts.py`: сборка `parts` и `options` (варианты, причины, дубли); выбранные шаги — в `choice` (в ответе `clusters` и `management` — списки вариантов).
+- [x] 2.3 `src/bot/catalog_view.py`: маршруты `parts`, `parts/options`, `_links.parts` у сводки; `src/bot/control_views.py` — адреса.
+- [x] 2.4 `docs/api/openapi.yaml` `2.23.0`: `getCatalogParts`, `getCatalogPartOptions`, схемы `CatalogParts`, `CatalogPartOptions` и элементов; `_links.parts`; `docs/api/README.md`.
 
 ## 3. Тесты
 
-- [ ] 3.1 `tests/unit/strategies`: `register()` отказывает без `ABOUT`, с пустыми полями, неизвестным характером и возможностью; у всех стратегий полное описание, окна 6/5/1/нет.
-- [ ] 3.2 `tests/unit`: описания фильтров, профилей выхода, режимов кластеров; `filter_refusal` (1h, 4h, 1d при множителе 5; множитель 4); `exit_refusal` (все пары стратегия × выход); реестр профилей из классов.
-- [ ] 3.3 Справочник: отказ `add-binding` и `copy` для `pattern_targets` у `flat_triangle` и `triple_screen` на `1d` — текст причины совпадает с `options`; обновлены тексты в `test_store.py`, `test_legacy.py`.
-- [ ] 3.4 API: схемы OpenAPI, `parts` (порядок, индикаторы, выходы), `options` (доступность, дубли, `400` на неизвестное, `503` до импорта), `_links.parts`, версия `2.23.0`.
-- [ ] 3.5 Полный `pytest` и `ruff check src tests run.py` зелёные.
+- [x] 3.1 `tests/unit/strategies/test_strategy_about.py`: `register()` отказывает без `ABOUT`, с пустыми полями, неизвестным характером и возможностью; у всех стратегий полное описание, окна 6/5/1/нет.
+- [x] 3.2 `tests/unit/catalog/test_strategy_parts.py`: описания фильтров, профилей выхода, режимов кластеров; `filter_refusal` (1h, 4h, 1d при множителе 5; множитель 4); `exit_refusal` (все пары стратегия × выход); реестр профилей из классов.
+- [x] 3.3 Справочник: отказ `add-binding` и `copy` для `pattern_targets` у `flat_triangle` и `triple_screen` на `1d` — текст причины совпадает с `options`; обновлены тексты в `test_store.py`, `test_legacy.py`, `test_legacy_rules.py`, `test_edit_store.py`, `test_profiles.py`, `test_catalog_commands.py`; тестовым стратегиям (`test_registry.py`, `tests/integration/test_historical_run.py`) — `ABOUT`.
+- [x] 3.4 `tests/unit/bot/test_strategy_parts_api.py` — API: схемы OpenAPI, `parts` (порядок, индикаторы, выходы), `options` (доступность, дубли, `400` на неизвестное, `503` до импорта), `_links.parts`, версия `2.23.0`.
+- [x] 3.5 Полный `pytest` и `ruff check src tests run.py` зелёные (4940 passed, 08.12).
 
 ## 4. Ручные проверки (владелица, тестовый робот 8102)
 

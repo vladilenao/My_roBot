@@ -19,6 +19,7 @@ from typing import Any, Mapping, Protocol, Sequence
 import pandas as pd
 
 from src.logging_setup import get_logger
+from src.part_about import PartAbout
 from src.scheduler.timing import tf_period_minutes
 from src.strategies.contracts import Decision, SignalType
 from src.strategies.indicators.macd.indicator import MacdIndicator
@@ -139,6 +140,19 @@ class TripleScreenFilter:
     контексту как источнику данных. `ladder` — лестница стандартных ТФ для
     иерархии Элдера; при умолчании берутся ключи `TIMEFRAMES`.
     """
+
+    # Без аннотации: атрибут класса, не поле dataclass.
+    ABOUT = PartAbout(
+        title="Старшие ТФ",
+        summary=(
+            "Три экрана Элдера: направление — по MACD старшего таймфрейма, откат — по стохастику среднего, "
+            "вход — сигнал стратегии на рабочем."
+        ),
+        requires=(
+            "Нужны два стандартных таймфрейма старше рабочего с шагом множителя: при множителе 5 рабочий ТФ — "
+            "не крупнее 4h."
+        ),
+    )
 
     provider: FrameProvider
     params: TripleScreenParams

@@ -12,14 +12,13 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from src.clusters.settings import check_mode
-from src.decision.filters.triple_screen import tf_hierarchy
+from src.decision.filters import FILTER_TYPES as _FILTER_CLASSES
+from src.decision.filters import filter_refusal
 from src.strategies.contracts import DEFAULT_FILTER_PROFILE, Assignment
 
 # Таблица тикера в [strategies.*]: явные инлайн-привязки с устойчивым ID.
 STRATEGY_TABLE_KEYS = {"strategies", "timeframe"}
 STRATEGY_ENTRY_KEYS = {"id", "name", "management", "filter", "tf", "priority", "clusters"}
-# Стратегии, совместимые с профилем управления pattern_targets.
-PATTERN_STRATEGIES = {"harmonic_abcd"}
 
 
 class CatalogError(ValueError):
@@ -190,14 +189,10 @@ def validate_triple_screen_hierarchy(
             step = multipliers.get(getattr(item, "filter_profile", None))
             if step is None:
                 continue
-            try:
-                tf_hierarchy(item.timeframe, step, ladder)
-            except ValueError as exc:
-                raise CatalogError(
-                    f"{path}: привязка {ticker!r} (стратегия {item.strategy}, "
-                    f"таймфрейм {item.timeframe!r}) несовместима с профилем "
-                    f"triple_screen: {exc}"
-                ) from exc
+            # Правило «фильтр ↔ ТФ» — одна функция с API конструктора (add-strategy-parts-api).
+            reason = filter_refusal("triple_screen", {"multiplier": step}, item.timeframe, ladder)
+            if reason:
+                raise CatalogError(f"{path}: привязка {getattr(item, 'id', None) or ticker!r}: {reason}")
 
 
 def _check_binding_fields(binding, *, profiles: Mapping[str, Mapping[str, Any]] | None, timeframes: Sequence[str],
@@ -214,13 +209,30 @@ def _check_binding_fields(binding, *, profiles: Mapping[str, Mapping[str, Any]] 
         if binding.management not in profiles:
             raise CatalogError(f"{path}: привязка {binding.id!r} ссылается на неизвестный management "
                                f"{binding.management!r}")
-        if profiles[binding.management].get("type") == "pattern_targets" \
-                and binding.strategy not in PATTERN_STRATEGIES:
-            raise CatalogError(f"{path}: привязка {binding.id!r}: pattern_targets несовместим со стратегией "
-                               f"{binding.strategy!r}")
+        # Правило «выход ↔ стратегия» — одна функция с API конструктора (add-strategy-parts-api).
+        reason = _exit_refusal(profiles[binding.management].get("type"), binding.strategy)
+        if reason:
+            raise CatalogError(f"{path}: привязка {binding.id!r}: {reason}")
     if filters is not None and binding.filter_profile not in filters:
         raise CatalogError(f"{path}: привязка {binding.id!r}: неизвестный фильтр {binding.filter_profile!r}; "
                            f"доступны: {', '.join(sorted(filters))}")
+
+
+def _exit_refusal(profile_type: Any, strategy: Any) -> str | None:
+    """Причина несовместимости типа профиля управления со стратегией; неизвестное — забота других проверок."""
+    from src.part_about import capability_titles
+    from src.strategies.registry import strategy_names as registered
+    from src.trade_management.profiles.registry import exit_refusal, get_profile_definition, profile_names
+
+    if profile_type not in profile_names():
+        return None
+    if str(strategy) in registered():
+        return exit_refusal(profile_type, str(strategy))
+    definition = get_profile_definition(profile_type)
+    if not definition.required_strategy_capabilities:
+        return None
+    return (f"Выходу «{definition.about.title}» нужны {capability_titles(definition.required_strategy_capabilities)}, "
+            f"а стратегия {str(strategy)!r} неизвестна.")
 
 
 def validate_catalog(catalog, *, timeframes: Sequence[str], path: Path | str,
@@ -335,7 +347,8 @@ MANAGEMENT_KEYS = {
     | STOP_GEOMETRY_KEYS,
 }
 MANAGEMENT_TYPES = tuple(MANAGEMENT_KEYS)
-FILTER_TYPES = ("raw", "basic_levels", "triple_screen")
+# Типы фильтра — из реестра типов ``src.decision.filters`` (add-strategy-parts-api).
+FILTER_TYPES = tuple(_FILTER_CLASSES)
 PROFILE_TYPES = {MANAGEMENT: MANAGEMENT_TYPES, FILTER: FILTER_TYPES}
 PROFILE_NAME = BINDING_ID
 

@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Mapping
 
+from src.part_about import PartAbout
 from src.strategies.contracts import SignalType
 from src.trade_management.actions import AddToTrade, MoveStop
 from src.trade_management.models import TargetPlan, TradePlan
@@ -30,6 +31,13 @@ class AtrTrendProfile(TradeManagementProfile):
     """Plan an ATR stop, take TP1, then trail the remaining position."""
 
     NAME = "atr_trend"
+    ABOUT = PartAbout(
+        title="ATR-трейлинг",
+        summary=(
+            "Стоп на расстоянии нескольких ATR от входа; часть фиксируется на 1R и 2R, остаток ведётся "
+            "подтягивающимся стопом без фиксированной цели."
+        ),
+    )
 
     @shared_planning_rules
     def plan(self, context: PlanningContext) -> TradePlan | ProfileResult:

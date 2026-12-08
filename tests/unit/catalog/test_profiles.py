@@ -101,7 +101,7 @@ def test_catalog_validation_uses_its_own_profiles():
                 CatalogProfile(FILTER, "screen_m8", "triple_screen", {"multiplier": 8}))
     catalog = BindingCatalog.from_mappings({}, {"NG": [named]}, profiles=profiles)
     # 1d × 8 выводит старший ТФ за лестницу — привязка несовместима с фильтром своего множителя.
-    with pytest.raises(CatalogError, match="triple_screen"):
+    with pytest.raises(CatalogError, match="«Старшие ТФ» с множителем 8 .* рабочего 1d"):
         validate_catalog(catalog, timeframes=tuple(TIMEFRAMES), path="core.sqlite3")
     validate_catalog(BindingCatalog.from_mappings({}, {"NG": [replace(named, timeframe="5m")]}, profiles=profiles),
                      timeframes=tuple(TIMEFRAMES), path="core.sqlite3")

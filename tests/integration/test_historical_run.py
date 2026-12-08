@@ -19,6 +19,7 @@ import run
 from src.assembly.history_runs import prepare_import
 from src.assembly import contour, history
 from src.catalog import BindingCatalog
+from src.part_about import StrategyAbout
 from tests.unit.catalog.support import STARTER
 from src.data.timeutil import to_naive
 from src.history.preflight import PreflightReport
@@ -193,6 +194,9 @@ class AlwaysBuyStrategy:
 
     NAME = "always_buy"
     STRATEGY_WINDOW = 1
+    # Описание обязательно при регистрации (add-strategy-parts-api).
+    ABOUT = StrategyAbout(title="Всегда покупает", style="trend", summary="Покупает на каждой свече.",
+                          details="Только для теста прогона истории.")
 
     def __init__(self, config=None):
         self._config = config

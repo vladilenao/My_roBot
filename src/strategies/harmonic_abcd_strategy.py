@@ -16,6 +16,7 @@ from src.market_structure.harmonic import (
 )
 from src.strategies.contracts import Decision, SignalType
 from src.strategies.registry import register
+from src.part_about import StrategyAbout
 from src.strategies.base_strategy import StrategyConfig
 from src.logging_setup import get_logger
 
@@ -48,6 +49,17 @@ class HarmonicAbcdStrategy:
 
     NAME = "harmonic_abcd"
     STRATEGY_WINDOW = 1
+    ABOUT = StrategyAbout(
+        title="Гармоника AB=CD",
+        style="pattern",
+        summary="Находит фигуру AB=CD и после её подтверждения входит от точки C в сторону цели D.",
+        details=(
+            "Сигналов мало, зато у каждого есть цель и стоп от фигуры; только эта стратегия даёт ориентиры "
+            "для выхода «Цели фигуры»."
+        ),
+        window=0,
+        capabilities=frozenset({"pattern_context"}),
+    )
 
     def __init__(self, config: StrategyConfig | None = None) -> None:
         self._config = config or DEFAULT_CONFIG

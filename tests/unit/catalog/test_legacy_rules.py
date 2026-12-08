@@ -113,7 +113,7 @@ class TestTradeManagementProfiles:
                                 'ma_fast_period = 40\nma_slow_period = 10\n')
 
     def test_pattern_profile_requires_compatible_strategy(self, tmp_path):
-        with pytest.raises(CatalogError, match="несовместим"):
+        with pytest.raises(CatalogError, match="привязка 'sber-pattern': Выходу «Цели фигуры» .* «Флэт"):
             _migrate(_write(tmp_path, '[strategies.share.SBER]\n'
                                       'strategies = [{ id = "sber-pattern", name = "flat_triangle", management = "pattern_targets" }]\n'))
 
@@ -267,7 +267,7 @@ class TestTripleScreenHierarchy:
                                          ladder=("1m", "5m", "15m", "30m", "1h", "4h"), path="robot.toml")
 
     def test_incompatible_tf_raises(self):
-        with pytest.raises(CatalogError, match="несовместима с профилем triple_screen"):
+        with pytest.raises(CatalogError, match="Старшие ТФ"):
             validate_triple_screen_hierarchy(self._binding("1M"), multiplier=5, ladder=TIMEFRAMES, path="robot.toml")
 
     def test_migration_flow(self, tmp_path):
@@ -276,5 +276,5 @@ class TestTripleScreenHierarchy:
                  'management = "levels_rr", filter = "triple_screen", tf = "%s" }]\n')
         result = _migrate(_write(tmp_path / "ok", entry % "5m")).binding("sber-macd")
         assert (result.strategy, result.filter_profile, result.timeframe) == ("macd_rsi_stoch", "triple_screen", "5m")
-        with pytest.raises(CatalogError, match="несовместима с профилем triple_screen"):
+        with pytest.raises(CatalogError, match="Старшие ТФ"):
             _migrate(_write(tmp_path / "bad", entry % "1M"))

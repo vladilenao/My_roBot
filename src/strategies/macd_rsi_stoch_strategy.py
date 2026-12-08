@@ -7,6 +7,7 @@ from src.strategies.indicators.macd import MacdIndicator, MacdMode
 from src.strategies.indicators.rsi import RsiIndicator
 from src.strategies.indicators.stochastic import StochasticIndicator
 from src.strategies.registry import register
+from src.part_about import StrategyAbout
 from src.strategies.signals import get_last_signals
 from src.strategies.base_strategy import StrategyConfig
 from src.logging_setup import get_logger
@@ -41,6 +42,15 @@ class MacdRsiStochStrategy:
 
     NAME = "macd_rsi_stoch"
     STRATEGY_WINDOW = 5
+    ABOUT = StrategyAbout(
+        title="MACD + RSI + Стохастик",
+        style="trend",
+        summary=(
+            "Покупает, когда за 5 свечей MACD пересёк сигнальную линию снизу вверх, RSI поднялся выше 50, "
+            "а стохастик вышел вверх из зоны ниже 20; продаёт зеркально."
+        ),
+        details="Ловит продолжение движения после отката; в боковике сигналы чаще ложные.",
+    )
 
     def __init__(self, config: StrategyConfig) -> None:
         self._config = config

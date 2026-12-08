@@ -38,7 +38,7 @@ class FlatTriangleStrategy:
     )
 ```
 
-- `StrategyAbout` (`src/strategies/contracts.py`): `title`, `style` (`trend` / `mean_reversion` / `pattern`), `summary`, `details`, `window` (окно подтверждения в свечах; `None` — `strategy_window` конфигурации; у `ma_cloud_rsi_macd` — `ENTRY_WINDOW`; у `harmonic_abcd` окна нет — `0`, в API `null`), `capabilities` (`frozenset`, известные имена — `STRATEGY_CAPABILITIES`: `pattern_context` → «ориентиры фигуры A, B, C, D»).
+- `StrategyAbout` (`src/part_about.py` — модуль без зависимостей, общий для всех частей): `title`, `style` (`trend` / `mean_reversion` / `pattern`), `summary`, `details`, `window` (окно подтверждения в свечах; `None` — `strategy_window` конфигурации; у `ma_cloud_rsi_macd` — `ENTRY_WINDOW`; у `harmonic_abcd` окна нет — `0`, в API `null`), `capabilities` (`frozenset`, известные имена — `STRATEGY_CAPABILITIES`: `pattern_context` → «ориентиры фигуры A, B, C, D»).
 - `PartAbout(title, summary)` — у фильтров, профилей выхода и режимов кластеров (`CLUSTER_MODES_ABOUT` рядом с `MODES`). У фильтра ещё `requires` — фраза о требовании к ТФ (только `triple_screen`).
 - Индикаторы и параметры не пишутся в описании: берутся из `DEFAULT_CONFIG` стратегии (`Indicator.chart.key/title/params`) — то же, что видит график. Реестр стратегий запоминает модуль класса и отдаёт его `DEFAULT_CONFIG`.
 - **Проверка полноты.** `register()` отказывает (`ValueError`), если у класса нет `ABOUT`, пустые `title`/`summary`/`details`, неизвестный `style` или возможность. Реестр стратегий загружается при старте робота (`validate_assignments`) — робот не стартует. Реестр профилей выхода и `FILTER_TYPES` проверяют свои `ABOUT` при импорте модуля; режимы кластеров — что `CLUSTER_MODES_ABOUT` покрывает ровно `MODES`. Плюс тест: у каждой части полное описание, и `FILTER_TYPES` / `MANAGEMENT_KEYS` справочника совпадают с реестрами.
@@ -81,6 +81,7 @@ class FlatTriangleStrategy:
 
 **`GET /api/v1/catalog/parts/options`** — шаг конструктора. Параметры (все необязательны): `strategy`, `timeframe`, `instrument` (`share:SBER`, `future:SI`), `filter`, `management`, `clusters`. Ответ:
 
+- `choice` — заданные шаги (`null` — не выбран); отдельным объектом, потому что `clusters` и `management` в ответе — списки вариантов;
 - `filters` — именованные **активные** фильтры справочника: `name`, `type`, `title` типа, `available`, `reason` (правило «фильтр ↔ ТФ» при заданном `timeframe` с параметрами этого фильтра);
 - `management` — активные профили управления: `name`, `type`, `title` типа, `available`, `reason` (правило «выход ↔ стратегия» при заданной `strategy`);
 - `clusters` — три режима, все доступны (правила пока нет — поле есть, чтобы правило появилось без смены формы);
