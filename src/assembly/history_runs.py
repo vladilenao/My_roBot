@@ -35,6 +35,8 @@ HISTORY_KIND = "history"
 RUN_PREFIX = "history-"
 CONSOLE_LOG = "console.log"
 REPORT_JSON = "report.json"
+# Исходы сделок последних прогонов в памяти (add-run-binding-stats): журнал завершённого прогона не меняется.
+STATS_CACHE_RUNS = 8
 LIST_LIMIT_DEFAULT = 20
 LIST_LIMIT_MAX = 200
 OPERATOR_STOP = "остановлено оператором"
@@ -180,6 +182,25 @@ def _read_json(path: Path) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
+def _journal_name(report: dict) -> str:
+    """Имя журнала прогона в его папке: из ``report.json`` (``journal`` — путь на момент записи), иначе по
+    конфигурации. Папка — всегда папка прогона: путь отчёта мог устареть после переноса данных."""
+    from src.config import DATABASE_FILE
+
+    return Path(str(report.get("journal") or "")).name or DATABASE_FILE
+
+
+def _stats_bindings(bindings, journal_ids) -> dict[str, dict | None]:
+    """Связки статистики: из отчёта (или постановки) по порядку, затем привязки журнала без связки — по алфавиту."""
+    result: dict[str, dict | None] = {}
+    for row in bindings or ():
+        if isinstance(row, dict) and row.get("id"):
+            result.setdefault(str(row["id"]), dict(row))
+    for key in sorted(set(journal_ids) - set(result)):
+        result[key] = None
+    return result
+
+
 def _confirmed(status: dict | None, pid: int, timeout: float, now: datetime) -> bool:
     if not status or status.get("pid") != pid or status.get("exited_at") or not status.get("alive_at"):
         return False
@@ -234,6 +255,7 @@ class HistoryRuns:
         self._halt = threading.Event()
         self._processes: dict = {}
         self._thread: threading.Thread | None = None
+        self._outcomes: dict[str, tuple[tuple, object]] = {}
 
     # --- запуск и остановка робота -----------------------------------------
     def recover(self) -> None:
@@ -460,8 +482,79 @@ class HistoryRuns:
             "open_positions": list(summary.get("open_positions") or ()),
             # Связки, по которым шёл прогон; отчёт прежней версии — null (add-history-preflight-api).
             "bindings": report.get("bindings"),
-            "_links": views.links(run=views.run_href(run_id)),
+            "_links": views.links(run=views.run_href(run_id), stats=views.stats_href(run_id)),
         }
+
+    def stats(self, run_id: str, binding_id: str | None = None) -> tuple[int, dict]:
+        """Статистика завершённого прогона по связкам (add-run-binding-stats): сводка или одна связка целиком.
+
+        Считается из журнала прогона по запросу; журнал открывается только на чтение. Пока прогон идёт или
+        отчёт не записан — ``404 REPORT_NOT_READY``, как у итога.
+        """
+        from src.bot import control_views as views
+        from src.bot.trades_view import TradesError
+        from src.trade_journal.stats import MIN_TRADES, CURRENCY, trade_stats
+
+        run = self._store.history_run(RUN_PREFIX + run_id)
+        if run is None:
+            return 404, {"code": "NOT_FOUND", "message": f"Прогона {run_id!r} нет."}
+        directory = run_dir(self._data_dir, run.run_id)
+        report = None if run.active else _read_json(directory / REPORT_JSON)
+        if report is None:
+            return 404, {"code": "REPORT_NOT_READY", "message": "Прогон ещё не завершён или отчёт не записан."}
+        try:
+            outcomes = self._journal_outcomes(run_id, directory / _journal_name(report))
+        except TradesError as exc:
+            return int(exc.status), {"code": exc.code, "message": exc.detail}
+        closed = {} if outcomes is None else outcomes.closed
+        opened = {} if outcomes is None else outcomes.open
+        bindings = _stats_bindings(report.get("bindings") or run.bindings, (*closed, *opened))
+        if binding_id is not None:
+            if binding_id not in bindings:
+                return 404, {"code": "NOT_FOUND", "message": f"Связки {binding_id!r} в прогоне {run_id!r} нет."}
+            bindings = {binding_id: bindings[binding_id]}
+
+        def item(key: str, card: dict | None) -> dict:
+            computed = trade_stats(closed.get(key, ()))
+            return {"id": key, "binding": card, "open_at_end": opened.get(key, 0),
+                    **(computed.detail() if binding_id is not None else computed.summary()),
+                    "_links": views.links(self=views.stats_href(run_id, key))}
+
+        items = [item(key, card) for key, card in bindings.items()]
+        if binding_id is not None:
+            return 200, {**items[0], "_links": views.links(self=views.stats_href(run_id, binding_id),
+                                                            collection=views.stats_href(run_id),
+                                                            run=views.run_href(run_id))}
+        href = views.run_href(run_id)
+        return 200, {"run": run_id, "min_trades": MIN_TRADES, "currency": CURRENCY, "items": items,
+                     "_links": views.links(self=views.stats_href(run_id), run=href, report=href + "/report")}
+
+    def _journal_outcomes(self, run_id: str, path: Path):
+        """Исходы сделок журнала прогона; кэш на ``STATS_CACHE_RUNS`` последних прочитанных прогонов по времени
+        и размеру журнала и его WAL."""
+        from src.bot.trades_view import read_outcomes
+
+        try:
+            info = path.stat()
+        except OSError:
+            return None
+        # Пустой WAL создаёт само чтение — он ключ не меняет.
+        wal = path.with_name(path.name + "-wal")
+        wal_info = wal.stat() if wal.is_file() else None
+        key = (info.st_mtime_ns, info.st_size,
+               (wal_info.st_mtime_ns, wal_info.st_size) if wal_info is not None and wal_info.st_size else None)
+        with self._lock:
+            cached = self._outcomes.pop(run_id, None)
+            if cached is not None and cached[0] == key:
+                self._outcomes[run_id] = cached
+                return cached[1]
+        outcomes = read_outcomes(path)
+        with self._lock:
+            self._outcomes.pop(run_id, None)
+            self._outcomes[run_id] = (key, outcomes)
+            while len(self._outcomes) > STATS_CACHE_RUNS:
+                self._outcomes.pop(next(iter(self._outcomes)))
+        return outcomes
 
     def log_tail(self, run_id: str, count: int) -> str | None:
         from src.bot.launch_control import tail_lines
@@ -493,6 +586,7 @@ class HistoryRuns:
         links = views.links(self=href, log=href + "/log", collection=views.HISTORY)
         if not run.active and (directory / REPORT_JSON).is_file():
             links["report"] = {"href": href + "/report"}
+            links["stats"] = {"href": views.stats_href(run_id)}
         return {
             "id": run_id, "state": run.state, "request": run.request,
             "accepted_at": run.accepted_at, "started_at": run.started_at, "finished_at": run.finished_at,

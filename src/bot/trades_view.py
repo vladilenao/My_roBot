@@ -21,6 +21,7 @@ import hashlib
 import logging
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
@@ -32,6 +33,7 @@ from src.bot import control_views as views
 from src.data.market_store import SOURCE_TBANK
 from src.trade_journal.export import CsvExporter
 from src.trade_journal.reasons import reason_label
+from src.trade_journal.stats import TradeOutcome
 
 log = logging.getLogger(__name__)
 
@@ -274,6 +276,32 @@ class ContourTrades:
                 "_links": views.links(**links)}
 
 
+@dataclass(frozen=True)
+class JournalOutcomes:
+    """Закрытые и открытые сделки журнала по привязкам — для статистики (add-run-binding-stats)."""
+
+    closed: dict[str, list[TradeOutcome]]
+    open: dict[str, int]
+
+
+def read_outcomes(path: Path | None) -> JournalOutcomes | None:
+    """Исходы закрытых сделок журнала по ``assignment_id`` и число открытых позиций по привязкам.
+
+    Журнал открывается только на чтение одной транзакцией; ``None`` — журнала нет. Сбой чтения —
+    ``TradesError`` ``JOURNAL_UNAVAILABLE`` (в лог — только тип исключения).
+    """
+    with _Snapshot(path, _bare_binding) as journal:
+        if journal is None:
+            return None
+        return JournalOutcomes(closed=journal.outcomes(),
+                               open={key: value["open"] for key, value in journal.binding_trades().items()
+                                     if value["open"]})
+
+
+def _bare_binding(assignment_id: str, trade_id: str) -> dict:
+    return {"id": assignment_id}
+
+
 class _Snapshot:
     """Одна транзакция чтения журнала контура: ``None`` внутри ``with`` — журнала нет."""
 
@@ -440,6 +468,25 @@ class _Journal:
             "fees": _money(fees),
             "fees_source": _fees_source(tuple((sources or "unknown").split(","))),
         }
+
+    def outcomes(self) -> dict[str, list[TradeOutcome]]:
+        """Закрытые сделки по ``assignment_id`` для статистики (add-run-binding-stats): та же карточка, что
+        у ``…/trades`` и CSV «Позиции» — R, MAE/MFE, вид и подпись выхода."""
+        result: dict[str, list[TradeOutcome]] = {}
+        for row in self.closed():
+            trade = self.rows()[row["trade_id"]]
+            card = self._exporter.trade_card(trade)
+            last, summary = card["exits"][-1], card["summary"]
+            head = self._head(trade)
+            result.setdefault(str(trade["assignment_id"]), []).append(TradeOutcome(
+                ref=head["id"], instrument=head["instrument"], side=head["side"],
+                opened_at=row["opened_at"], closed_at=row["closed_at"],
+                result_r=_decimal(summary["result_r"]), mae_r=_decimal(summary["mae_r"]),
+                mfe_r=_decimal(summary["mfe_r"]), risk=_decimal(summary["initial_risk"]),
+                gross=row["gross"], fees=row["fees"], net=row["net"],
+                exit_kind=exit_kind(last["action_type"], last["code"]), exit_code=str(last["code"]),
+                exit_label=reason_label(last["reason"])))
+        return result
 
     def binding_trades(self) -> dict[str, dict[str, int]]:
         """Незакрытые сделки по ``assignment_id``: с позицией и без неё."""

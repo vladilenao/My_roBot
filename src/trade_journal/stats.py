@@ -1,0 +1,208 @@
+"""Статистика закрытых сделок одной привязки в рисках и рублях (add-run-binding-stats, ``trade-stats``).
+
+Общий расчёт: получает закрытые сделки одной привязки и не знает, откуда они —
+журнал прогона истории (П1) или журнал контура (П5). Чтение журнала — забота
+вызывающего (``src.bot.trades_view.read_outcomes``).
+
+R сделки, MAE и MFE берутся уже округлёнными до сотых, как в CSV «Позиции» и
+``…/trades`` контура: сумма R списка сделок равна ``total_r`` сводки. Сделка без
+известного R входит в рубли, причины выхода и список, но не в показатели в R.
+
+Числа наружу — строками, как деньги и ``result_r`` в API: R и рубли — две цифры
+после точки, доли — три.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal
+
+#: Меньше стольких сделок с известным R — «мало данных» (``low_sample``): решает робот, не UI.
+MIN_TRADES = 30
+CURRENCY = "RUB"
+
+_ZERO = Decimal("0")
+_CENT = Decimal("0.01")
+_MILLI = Decimal("0.001")
+_LONG, _SHORT = "long", "short"
+
+# Квантили t(0,975; df) распределения Стьюдента для df = 1…30; выше — разложение Корниша — Фишера.
+_T975 = (
+    12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228,
+    2.201, 2.179, 2.160, 2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086,
+    2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048, 2.045, 2.042,
+)
+_Z975 = 1.959963984540054
+
+
+@dataclass(frozen=True)
+class TradeOutcome:
+    """Закрытая сделка для статистики: без биржевого тикера, R уже округлены до сотых."""
+
+    ref: str
+    instrument: str | None
+    side: str                  # long | short
+    opened_at: datetime
+    closed_at: datetime
+    result_r: Decimal | None
+    mae_r: Decimal | None
+    mfe_r: Decimal | None
+    risk: Decimal | None
+    gross: Decimal
+    fees: Decimal
+    net: Decimal
+    exit_kind: str
+    exit_code: str
+    exit_label: str
+
+
+def t_quantile(df: int) -> float:
+    """Квантиль ``t(0,975; df)``: таблица для 1–30, выше — Корниш — Фишер (погрешность меньше 0,001)."""
+    if df < 1:
+        raise ValueError("df >= 1")
+    if df <= len(_T975):
+        return _T975[df - 1]
+    z = _Z975
+    return z + (z ** 3 + z) / (4 * df) + (5 * z ** 5 + 16 * z ** 3 + 3 * z) / (96 * df ** 2)
+
+
+class TradeStats:
+    """Статистика сделок одной привязки: ``summary()`` — сводка, ``detail()`` — с кривой и сделками."""
+
+    def __init__(self, outcomes: Iterable[TradeOutcome]) -> None:
+        self.trades = sorted(outcomes, key=lambda item: (item.closed_at, item.ref))
+        self._with_r = [item for item in self.trades if item.result_r is not None]
+
+    # --- сводка -------------------------------------------------------------
+    def summary(self) -> dict:
+        rs = [item.result_r for item in self._with_r]
+        winners = [r for r in rs if r > 0]
+        losers = [r for r in rs if r < 0]
+        drawdown, bottom = self._drawdown()
+        mean = _mean(rs)
+        return {
+            "trades": len(self.trades),
+            "trades_with_r": len(rs),
+            "min_trades": MIN_TRADES,
+            "low_sample": len(rs) < MIN_TRADES,
+            "mean_r": _r(mean),
+            "mean_r_interval": _interval(rs, mean),
+            "total_r": _r(sum(rs, _ZERO)),
+            "win_rate": _share(len(winners), len(rs)),
+            "average_win_r": _r(_mean(winners)),
+            "average_loss_r": _r(_mean(losers)),
+            "profit_factor": _r(sum(winners, _ZERO) / -sum(losers, _ZERO)) if losers else None,
+            "max_drawdown": {"r": _r(drawdown), "at": _iso(bottom)},
+            "longest_losing_streak": _streak(rs),
+            "average_mae_r": _r(_mean([item.mae_r for item in self._with_r if item.mae_r is not None])),
+            "average_mfe_r": _r(_mean([item.mfe_r for item in self._with_r if item.mfe_r is not None])),
+            "sides": {"long": self._side(_LONG), "short": self._side(_SHORT)},
+            "exits": self._exits(),
+            "money": self._money(),
+        }
+
+    def detail(self) -> dict:
+        """Сводка, кривая накопленного R по сделкам и сделки в порядке закрытия."""
+        return {**self.summary(), "curve": self._curve(), "closed_trades": [_trade(item) for item in self.trades]}
+
+    # --- части --------------------------------------------------------------
+    def _side(self, side: str) -> dict:
+        own = [item for item in self.trades if item.side == side]
+        rs = [item.result_r for item in own if item.result_r is not None]
+        return {"trades": len(own), "trades_with_r": len(rs), "mean_r": _r(_mean(rs)),
+                "win_rate": _share(sum(1 for r in rs if r > 0), len(rs)), "total_r": _r(sum(rs, _ZERO))}
+
+    def _exits(self) -> list[dict]:
+        groups: dict[str, list[TradeOutcome]] = {}
+        for item in self.trades:
+            groups.setdefault(item.exit_code, []).append(item)
+        rows = [{"code": code, "kind": items[-1].exit_kind, "label": items[-1].exit_label,
+                 "trades": len(items), "share": _share(len(items), len(self.trades))}
+                for code, items in groups.items()]
+        rows.sort(key=lambda row: (-row["trades"], row["code"]))
+        return rows
+
+    def _money(self) -> dict:
+        gross = sum((item.gross for item in self.trades), _ZERO)
+        fees = sum((item.fees for item in self.trades), _ZERO)
+        net = sum((item.net for item in self.trades), _ZERO)
+        fee_rs = [item.fees / item.risk for item in self.trades if item.risk is not None and item.risk > 0]
+        return {"currency": CURRENCY, "gross": _money(gross), "fees": _money(fees), "net": _money(net),
+                "fees_share": _ratio_share(fees, gross) if gross > 0 else None,
+                "average_fees_r": _r(_mean(fee_rs))}
+
+    def _points(self) -> list[tuple[datetime | None, Decimal]]:
+        points: list[tuple[datetime | None, Decimal]] = [(None, _ZERO)]
+        for item in self._with_r:
+            points.append((item.closed_at, points[-1][1] + item.result_r))
+        return points
+
+    def _curve(self) -> list[dict]:
+        return [{"n": index, "closed_at": _iso(at), "r": _r(total)} for index, (at, total) in enumerate(self._points())]
+
+    def _drawdown(self) -> tuple[Decimal, datetime | None]:
+        peak, worst, bottom = _ZERO, _ZERO, None
+        for at, total in self._points():
+            peak = max(peak, total)
+            if total - peak < worst:
+                worst, bottom = total - peak, at
+        return worst, bottom
+
+
+def trade_stats(outcomes: Iterable[TradeOutcome]) -> TradeStats:
+    """Статистика закрытых сделок одной привязки."""
+    return TradeStats(outcomes)
+
+
+# --- расчёт -------------------------------------------------------------------
+def _mean(values: list[Decimal]) -> Decimal | None:
+    return sum(values, _ZERO) / len(values) if values else None
+
+
+def _interval(rs: list[Decimal], mean: Decimal | None) -> dict | None:
+    """95 % доверительный интервал среднего по Стьюденту; ``None`` при n < 2."""
+    n = len(rs)
+    if mean is None or n < 2:
+        return None
+    variance = sum(((r - mean) ** 2 for r in rs), _ZERO) / (n - 1)
+    half = Decimal(repr(t_quantile(n - 1) * math.sqrt(float(variance)) / math.sqrt(n)))
+    return {"low": _r(mean - half), "high": _r(mean + half)}
+
+
+def _streak(rs: list[Decimal]) -> int:
+    best = current = 0
+    for r in rs:
+        current = current + 1 if r < 0 else 0
+        best = max(best, current)
+    return best
+
+
+# --- формат -------------------------------------------------------------------
+def _r(value: Decimal | None) -> str | None:
+    return None if value is None else format(value.quantize(_CENT, rounding=ROUND_HALF_UP), "f")
+
+
+_money = _r
+
+
+def _ratio_share(part: Decimal, whole: Decimal) -> str:
+    return format((part / whole).quantize(_MILLI, rounding=ROUND_HALF_UP), "f")
+
+
+def _share(part: int, whole: int) -> str | None:
+    return _ratio_share(Decimal(part), Decimal(whole)) if whole else None
+
+
+def _iso(moment: datetime | None) -> str | None:
+    return None if moment is None else moment.isoformat().replace("+00:00", "Z")
+
+
+def _trade(item: TradeOutcome) -> dict:
+    return {"id": item.ref, "instrument": item.instrument, "side": item.side,
+            "opened_at": _iso(item.opened_at), "closed_at": _iso(item.closed_at),
+            "result_r": _r(item.result_r), "mae_r": _r(item.mae_r), "mfe_r": _r(item.mfe_r),
+            "gross": _money(item.gross), "fees": _money(item.fees), "net": _money(item.net),
+            "exit": {"kind": item.exit_kind, "code": item.exit_code, "label": item.exit_label}}

@@ -35,8 +35,10 @@ _CONSUMER_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _CONTROL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 # Прежняя оболочка контуров (до rework-contour-api): все её маршруты отвечают 404.
 _CONTOURS = "/api/v1/contours"
-# /api/v1/history/{run_id}[/stop|/report|/log]; run_id — имя папки прогона.
-_RUN = re.compile(r"^/api/v1/history/([0-9]{8}-[0-9]{6}(?:-[0-9]+)?)(?:/(stop|report|log))?$")
+# /api/v1/history/{run_id}[/stop|/report|/log|/stats[/{binding_id}]]; run_id — имя папки прогона,
+# binding_id — по правилу ``id`` привязки справочника (add-run-binding-stats).
+_RUN = re.compile(r"^/api/v1/history/([0-9]{8}-[0-9]{6}(?:-[0-9]+)?)"
+                  r"(?:/(stop|report|log)|/(stats)(?:/([a-z0-9][a-z0-9_.-]{1,63}))?)?$")
 _CONTROL_PREFIXES = (_CONTOURS, views.CORE, views.EMULATION, views.HISTORY, views.SANDBOX, *views.LIVE_BASES,
                      views.CANDLES, views.CATALOG)
 
@@ -375,7 +377,7 @@ class _Handler(BaseHTTPRequestHandler):
         if run is None or run.group(2) == "stop":
             self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Эндпоинт не найден.")
             return
-        run_id, part = run.groups()
+        run_id, part, stats, binding_id = run.groups()
         if part == "log":
             tail = self._tail(query)
             if tail is None:
@@ -391,6 +393,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if part == "report":
             self._reply(*history.report(run_id))
+            return
+        if stats is not None:
+            # Статистика прогона по связкам (add-run-binding-stats).
+            self._reply(*history.stats(run_id, binding_id))
             return
         payload = history.run(run_id)
         if payload is None:

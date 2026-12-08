@@ -39,6 +39,7 @@ flowchart LR
     hist --> pre["/preflight — проверка прогона без очереди"]
     hist --> run["/{run_id}"] --> stop["/stop"]
     run --> report["/report"]
+    run --> rstats["/stats — статистика по связкам, /{binding_id} — связка с кривой и сделками"]
     run --> rlog["/log"]
     sbx --> starget["/target — on, no_entries, close_all"]
     sbx --> bindings["/bindings — состав из привязок, /remove — убрать"]
@@ -384,6 +385,29 @@ false`.
   журнале запись `import` «Загрузка справочника из файла: …» и запись на каждую
   изменённую сущность; контуры подхватывают её на границе тика.
 - Файл не того формата, версии или формы — `422 CATALOG_INVALID` с путём к полю.
+
+**Статистика прогона по связкам (2.21.0, add-run-binding-stats).** У
+завершённого прогона — статистика каждой связки в рисках (R) и рублях,
+посчитанная из журнала сделок прогона по запросу (есть и у прогонов прежних
+версий). `GET /api/v1/history/{run_id}/stats` — сводка по всем связкам для
+сравнения попыток; `GET …/stats/{binding_id}` — одна связка с кривой
+накопленного R (`curve`) и сделками (`closed_trades`). Ссылки — `stats` у
+прогона (когда записан отчёт) и у итога. Пока прогон идёт —
+`404 REPORT_NOT_READY`; журнал не читается — `503 JOURNAL_UNAVAILABLE`.
+
+- Показатели (`TradeStats`, общая схема — ей же ответит статистика привязки
+  по контурам): `trades`, `trades_with_r`, `mean_r` и `mean_r_interval` (95 %
+  по Стьюденту), `total_r`, `win_rate`, `average_win_r`, `average_loss_r`,
+  `profit_factor`, `max_drawdown {r, at}`, `longest_losing_streak`,
+  `average_mae_r`, `average_mfe_r`, `sides.long/short`, `exits` (доли по
+  причине последнего выхода), `money` (`gross`, `fees`, `net`, `fees_share`,
+  `average_fees_r`).
+- «Мало данных» решает робот: `low_sample = trades_with_r < min_trades`
+  (`min_trades = 30`). UI показывает, своего порога не держит.
+- R, MAE, MFE и причины — те же, что в `…/trades` и CSV «Позиции»; сделка без
+  известного риска — в рублях и списке, но не в R. Открытые на конце прогона
+  сделки не входят, их число — `open_at_end`.
+- Числа — строки: R и рубли с двумя знаками, доли с тремя (`"0.583"`).
 
 ## Форматы
 
