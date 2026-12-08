@@ -104,7 +104,7 @@ def test_commission_rate_reaches_trade_manager(tmp_path):
     ) as manager_cls, patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
         "src.assembly.contour.print_contract_metadata"
     ), patch("src.assembly.contour._risk_limits"):
-        contour._build_runtime([ED], MagicMock(), MagicMock(), tmp_path, broker_trading=trading)
+        contour._build_runtime([ED], MagicMock(), MagicMock(), tmp_path, broker_trading=trading, catalog=BindingCatalog())
     assert manager_cls.call_args.kwargs["commission_rate"] is rate
 
 
