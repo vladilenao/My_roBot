@@ -92,7 +92,7 @@ TradeStats.detail() -> dict      # + curve, trades
 
 ### 4. Связки в ответе
 
-Порядок и состав — связки из `report.json` (`bindings`, что торговал процесс), иначе `HistoryRun.bindings`; затем `assignment_id` журнала, которых там нет (прогоны до add-history-preflight-api), по алфавиту. Элемент: `id`, `binding` (`HistoryBinding` или `null`, если связки нет в отчёте), `open_at_end` — незакрытые к концу прогона сделки связки (в статистику не входят), показатели.
+Порядок и состав — связки из `report.json` (`bindings`, что торговал процесс), иначе `HistoryRun.bindings`; связка отчёта дополняется полями связки постановки с тем же `id` (`priority`, `clusters` — в `report.json` их нет; найдено на проверке 4.4); затем `assignment_id` журнала, которых там нет (прогоны до add-history-preflight-api), по алфавиту. Элемент: `id`, `binding` (`HistoryBinding` или `null`, если связки нет в отчёте), `open_at_end` — незакрытые к концу прогона сделки связки (в статистику не входят), показатели.
 
 `binding_id` в пути — по правилу `id` привязки справочника (`^[a-z0-9][a-z0-9_.-]{1,63}$`).
 

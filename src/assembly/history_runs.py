@@ -190,12 +190,18 @@ def _journal_name(report: dict) -> str:
     return Path(str(report.get("journal") or "")).name or DATABASE_FILE
 
 
-def _stats_bindings(bindings, journal_ids) -> dict[str, dict | None]:
-    """Связки статистики: из отчёта (или постановки) по порядку, затем привязки журнала без связки — по алфавиту."""
+def _stats_bindings(reported, queued, journal_ids) -> dict[str, dict | None]:
+    """Связки статистики: из отчёта (или постановки) по порядку, затем привязки журнала без связки — по алфавиту.
+
+    Связка отчёта дополняется полями связки постановки с тем же ``id``: в ``report.json`` нет ``priority`` и
+    ``clusters``, а попытки на одном инструменте различаются в том числе приоритетом.
+    """
+    extra = {str(row["id"]): row for row in queued or () if isinstance(row, dict) and row.get("id")}
     result: dict[str, dict | None] = {}
-    for row in bindings or ():
+    for row in reported or queued or ():
         if isinstance(row, dict) and row.get("id"):
-            result.setdefault(str(row["id"]), dict(row))
+            key = str(row["id"])
+            result.setdefault(key, {**extra.get(key, {}), **row})
     for key in sorted(set(journal_ids) - set(result)):
         result[key] = None
     return result
@@ -508,7 +514,7 @@ class HistoryRuns:
             return int(exc.status), {"code": exc.code, "message": exc.detail}
         closed = {} if outcomes is None else outcomes.closed
         opened = {} if outcomes is None else outcomes.open
-        bindings = _stats_bindings(report.get("bindings") or run.bindings, (*closed, *opened))
+        bindings = _stats_bindings(report.get("bindings"), run.bindings, (*closed, *opened))
         if binding_id is not None:
             if binding_id not in bindings:
                 return 404, {"code": "NOT_FOUND", "message": f"Связки {binding_id!r} в прогоне {run_id!r} нет."}

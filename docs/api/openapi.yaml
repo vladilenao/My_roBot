@@ -6684,7 +6684,7 @@ components:
             binding:
               allOf: [{$ref: '#/components/schemas/HistoryBinding'}]
               nullable: true
-              description: 'Связка из отчёта прогона (иначе — постановки); `null` — привязки нет среди связок прогона (прогоны прежних версий).'
+              description: 'Связка из отчёта прогона (иначе — постановки), с `priority` и `clusters` из связки постановки; `null` — привязки нет среди связок прогона (прогоны прежних версий).'
             open_at_end: {type: integer, minimum: 0, description: Незакрытые к концу прогона сделки связки; в статистику не входят.}
             _links: {$ref: '#/components/schemas/Links'}
         - {$ref: '#/components/schemas/TradeStats'}

@@ -147,6 +147,20 @@ class TestHistoryStatsApi:
         assert status == 200 and detail["closed_trades"] == [] and len(detail["curve"]) == 1
         _check(detail, {"$ref": "#/components/schemas/HistoryBindingStatsDetail"})
 
+    def test_report_binding_gets_priority_from_run(self, server):
+        """В ``report.json`` нет ``priority`` и ``clusters`` — берутся из связки постановки с тем же ``id``."""
+        srv, _, queue = server
+        run_id = _finish(queue, srv, journal=True, bindings=[NG_BINDING])
+        queue._store.update_history_run(RUN_PREFIX + run_id, bindings_json=json.dumps(
+            [{**NG_BINDING, "instrument": "старое имя", "priority": 20, "clusters": "shadow"}]))
+        status, payload, _ = _call(srv, "GET", f"/api/v1/history/{run_id}/stats", CONTROL_KEY)
+        assert status == 200
+        _check(payload, {"$ref": "#/components/schemas/HistoryRunStats"})
+        # Поля отчёта главнее: процесс торговал по ним.
+        assert payload["items"][0]["binding"] == {**NG_BINDING, "priority": 20, "clusters": "shadow"}
+        detail = _call(srv, "GET", f"/api/v1/history/{run_id}/stats/future-ng-macd", CONTROL_KEY)[1]
+        assert detail["binding"]["priority"] == 20
+
     def test_old_report_uses_run_bindings(self, server):
         """Отчёт без ``bindings`` (прежняя версия) — связки постановки прогона."""
         srv, _, queue = server
