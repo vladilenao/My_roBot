@@ -23,7 +23,7 @@
 1. В `robot.toml` тестового робота у **обоих** живых контуров `orders = true` и маленький риск: `[contours.account]` и `[contours.finam]`, `portfolio_pct` — как в Ф3.
 2. Остановить тестовый робот, переключить PyCharm на `feature/finam-compare`, запустить.
    - В логах ядра и контуров нет `ImportError`, `AttributeError`, `TypeError`.
-   - `GET /openapi.yaml` на 8102 — `version: 2.17.0`.
+   - `GET /openapi.yaml` на 8102 — `version: 2.17.0` на `feature/finam-compare`, `version: 2.22.0` на `feature/integration`.
 3. UI: в основной копии `git switch feature/ui-finam-compare`, затем `npm run build --prefix frontend`.
 
 ## 6.1 Одна привязка на двух брокерах — пара в сравнении

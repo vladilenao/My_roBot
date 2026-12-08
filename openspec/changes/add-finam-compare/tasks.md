@@ -28,7 +28,7 @@
 
 ## 3. API и документация
 
-- [x] 3.1 `docs/api/openapi.yaml` 2.17.0:
+- [x] 3.1 `docs/api/openapi.yaml` 2.17.0 (в `feature/integration` перенумеровано в 2.22.0):
   - `FinamComparison` и `BrokerMoney`;
   - поля итогов `account_fees`, `net_after_account_fees`;
   - маршрут `/api/v1/finam/comparison`;
@@ -65,7 +65,7 @@
 
   Изменённые проверки существующих тестов — только из-за изменённых требований:
   - `test_live_contours`: у `finam` сравнение «да» и расходы счёта (`account_fees`);
-  - `test_launch_control`: версия OpenAPI 2.17.0.
+  - `test_launch_control`: версия OpenAPI 2.17.0 (в `feature/integration` — 2.22.0).
 
   Фейк биржи Финама (`trading_fake.py`) получил `Transactions` — проверки прежних тестов не менялись.
   Сравнения в `export_api` — таблица `server.comparisons`; прежнее поле `account_comparison` осталось

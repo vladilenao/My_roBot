@@ -65,7 +65,7 @@
   - `src/broker_contour/finam/` — новый `account_fees.py`, правки `port.py` и `session.py`;
   - `src/broker_contour/` — `port.py` (`TradingLink.account_fees`), `process.py` (проход раз в 30 минут), `store.py` (таблица `account_fees`);
   - `src/bot/trades_view.py` — `account_fees` в итогах;
-  - `contours.py`, `run.py`, `src/data/export_api.py`, `docs/api/openapi.yaml` (2.17.0).
+  - `contours.py`, `run.py`, `src/data/export_api.py`, `docs/api/openapi.yaml` (2.17.0; после слияния в `feature/integration` — 2.22.0).
 - **«Счёт» и «Песочница»:** код торговли, их сравнения и итоги не меняются.
 - **Реальные деньги:** Ф4 ставит заявки так же, как Ф3. Новое у контура — только чтение `Transactions`. Ручные проверки запускает владелец.
 - **Ветки.** `feature/finam-compare` от `feature/finam-orders` без upstream, коммиты Ф3 вливаются merge-коммитом. UI — своя ветка от `feature/ui-finam-orders`. Push и PR делает владелец.
