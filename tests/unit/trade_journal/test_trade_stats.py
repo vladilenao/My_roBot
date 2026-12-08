@@ -195,3 +195,30 @@ class TestStudent:
     def test_df_below_one_rejected(self):
         with pytest.raises(ValueError):
             t_quantile(0)
+
+
+class TestBriefAndWindow:
+    """Короткая сводка и период (add-binding-stats-api)."""
+
+    def test_brief_is_summary_subset(self):
+        stats = _stats([2, -1, None, 1.5, -1])
+        summary, brief = stats.summary(), stats.brief()
+        assert set(brief) == {"trades", "trades_with_r", "low_sample", "mean_r", "mean_r_interval", "win_rate",
+                              "profit_factor", "max_drawdown", "net"}
+        assert all(brief[key] == summary[key] for key in brief if key != "net")
+        assert brief["net"] == summary["money"]["net"]
+
+    def test_curve_without_trades_list(self):
+        stats = _stats([1, None, -0.5])
+        assert stats.curve() == stats.detail()["curve"]
+        assert [point["r"] for point in stats.curve()] == ["0.00", "1.00", "0.50"]
+        assert trade_stats([]).curve() == [{"n": 0, "closed_at": None, "r": "0.00"}]
+
+    def test_within_is_half_open(self):
+        from src.trade_journal.stats import within
+
+        trades = [_trade(index, 1) for index in range(4)]   # закрыты в 07:30, 08:30, 09:30, 10:30
+        lower, upper = trades[1].closed_at, trades[3].closed_at
+        assert [item.ref for item in within(trades, lower, upper)] == ["t_0001", "t_0002"]
+        assert within(trades, None, None) == trades
+        assert [item.ref for item in within(trades, None, lower)] == ["t_0000"]

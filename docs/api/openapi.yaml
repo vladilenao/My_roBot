@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.23.0
+  version: 2.24.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -3306,6 +3306,77 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/CatalogNotReady'}
 
+  /api/v1/catalog/bindings/{binding_id}/stats:
+    parameters:
+      - $ref: '#/components/parameters/CatalogBindingId'
+    get:
+      tags: [Справочник]
+      summary: Статистика привязки по ступеням
+      description: |
+        2.24.0 (add-binding-stats-api). Паспорт привязки: ступени «История»,
+        «Эмуляция», «Песочница», затем контуры вида «счёт» робота («Счёт»,
+        «Счёт Финам») с одними показателями (`TradeStats`, как у статистики
+        прогона 2.21.0) и своей кривой накопленного R у каждой — с нуля, по
+        номеру сделки. «История» — один прогон: главный (больше всего сделок
+        с R в периоде, при равенстве — новее) или заданный `run`; все
+        прогоны привязки — в `runs`. Ступень без сделок — `status: empty` с
+        причиной `reason`, нечитаемый журнал — `unavailable` только у своей
+        ступени. `from`/`to` — период по времени закрытия сделки, одинаковый
+        для всех ступеней и выбора главного прогона. `304` не отдаётся.
+      operationId: getBindingStats
+      security:
+        - ControlToken: []
+      parameters:
+        - {name: from, in: query, required: false, description: 'Сделки, закрытые не раньше (ISO 8601 с зоной).',
+           schema: {type: string, format: date-time}}
+        - {name: to, in: query, required: false, description: 'Сделки, закрытые раньше.', schema: {type: string, format: date-time}}
+        - {name: run, in: query, required: false, description: '`id` прогона привязки, который показать вместо главного.',
+           schema: {type: string, example: 20261208-085523}}
+      responses:
+        '200':
+          description: Статистика по ступеням.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BindingStats'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
+  /api/v1/catalog/strategies/{name}/stats:
+    parameters:
+      - {name: name, in: path, required: true, description: 'Имя стратегии входа, как в `…/catalog/parts`.',
+         schema: {type: string, example: macd_rsi_stoch}}
+    get:
+      tags: [Справочник]
+      summary: Сводка стратегии по ступеням
+      description: |
+        2.24.0 (add-binding-stats-api). Для витрины: по каждой ступени —
+        сделки всех привязок стратегии вместе (любого статуса; у «Истории» —
+        главный прогон каждой привязки), те же показатели и кривая по
+        времени закрытия; `bindings` ступени — у скольких привязок есть
+        сделки. Ниже — привязки стратегии с короткими цифрами по ступеням.
+      operationId: getStrategyStats
+      security:
+        - ControlToken: []
+      parameters:
+        - {name: from, in: query, required: false, schema: {type: string, format: date-time}}
+        - {name: to, in: query, required: false, schema: {type: string, format: date-time}}
+      responses:
+        '200':
+          description: Сводка стратегии.
+          headers:
+            ETag: {$ref: '#/components/headers/CatalogETag'}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StrategyStats'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
   /api/v1/catalog/changes:
     get:
       tags: [Справочник]
@@ -5351,6 +5422,9 @@ components:
       additionalProperties: false
       required: [name, title, style, summary, details, window, indicators, capabilities, exits]
       properties:
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: '`stats` (2.24.0) — сводка стратегии по ступеням.'
         name: {type: string, example: flat_triangle}
         title: {type: string}
         style: {type: string, enum: [trend, mean_reversion, pattern]}
@@ -7079,6 +7153,192 @@ components:
             net: {type: string}
             fees_share: {type: string, nullable: true, description: '`fees / gross` при `gross > 0`: какую часть заработка до комиссий забрали комиссии.'}
             average_fees_r: {type: string, nullable: true, description: Средняя комиссия сделки в её начальных рисках.}
+    TradeStatsBrief:
+      type: object
+      additionalProperties: false
+      required: [trades, trades_with_r, low_sample, mean_r, mean_r_interval, win_rate, profit_factor, max_drawdown, net]
+      description: 'Короткая сводка для списков (2.24.0): поля `TradeStats` с теми же определениями, `net` — `money.net`.'
+      properties:
+        trades: {type: integer, minimum: 0}
+        trades_with_r: {type: integer, minimum: 0}
+        low_sample: {type: boolean}
+        mean_r: {type: string, nullable: true}
+        mean_r_interval:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [low, high]
+          properties:
+            low: {type: string}
+            high: {type: string}
+        win_rate: {type: string, nullable: true}
+        profit_factor: {type: string, nullable: true}
+        max_drawdown:
+          type: object
+          additionalProperties: false
+          required: [r, at]
+          properties:
+            r: {type: string}
+            at: {type: string, format: date-time, nullable: true}
+        net: {type: string, description: 'Нетто всех закрытых сделок, ₽.'}
+    StatsWindow:
+      type: object
+      additionalProperties: false
+      required: [from, to]
+      description: Период запроса по времени закрытия сделки; `null` — без границы.
+      properties:
+        from: {type: string, format: date-time, nullable: true}
+        to: {type: string, format: date-time, nullable: true}
+    StageReason:
+      type: object
+      additionalProperties: false
+      required: [code, text]
+      description: Почему ступень пуста или недоступна (2.24.0).
+      properties:
+        code:
+          type: string
+          enum: [NO_RUNS, RUN_ACTIVE, NO_JOURNAL, NOT_IN_CONTOUR, NO_TRADES, NO_TRADES_IN_PERIOD, NO_BINDINGS,
+                 JOURNAL_UNAVAILABLE]
+        text: {type: string, description: Текст для людей.}
+    StageStats:
+      type: object
+      additionalProperties: false
+      required: [stage, title, status, reason, period, run, member, open_trades, stats, curve, _links]
+      description: |
+        Ступень статистики (2.24.0): «История» или контур робота. `stats` —
+        показатели `TradeStats` без кривой и сделок; у `empty` — нулевые, у
+        `unavailable` — `null`. `curve` — накопленный R ступени с нуля.
+      properties:
+        stage: {type: string, enum: [history, emulation, sandbox, account, finam]}
+        title: {type: string, example: Счёт Финам}
+        status: {type: string, enum: [ok, empty, unavailable]}
+        reason:
+          allOf: [{$ref: '#/components/schemas/StageReason'}]
+          nullable: true
+        period:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [from, to]
+          description: 'История — диапазон показанного прогона (урезанный периодом запроса); контур — от входа первой учтённой сделки до выхода последней.'
+          properties:
+            from: {type: string, format: date-time, nullable: true}
+            to: {type: string, format: date-time, nullable: true}
+        run: {type: string, nullable: true, description: 'История — `id` показанного прогона; контур — `null`.'}
+        member:
+          type: string
+          nullable: true
+          enum: [active, removed, null]
+          description: Контур — участие привязки в составе сейчас; история и сводка стратегии — `null`.
+        open_trades: {type: integer, minimum: 0, nullable: true, description: 'Контур — незакрытые сделки (с позицией и без); история — незакрытые к концу прогона.'}
+        bindings: {type: integer, minimum: 0, description: Только у сводки стратегии — у скольких привязок есть сделки на ступени.}
+        stats:
+          allOf: [{$ref: '#/components/schemas/TradeStats'}]
+          nullable: true
+        curve:
+          type: array
+          nullable: true
+          items: {$ref: '#/components/schemas/TradeStatsCurvePoint'}
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: 'История — `stats` (статистика показанного прогона по привязке); контур — `trades`, `performance`.'
+    TradeStatsCurvePoint:
+      type: object
+      additionalProperties: false
+      required: [n, closed_at, r]
+      properties:
+        n: {type: integer, minimum: 0}
+        closed_at: {type: string, format: date-time, nullable: true}
+        r: {type: string}
+    BindingRun:
+      type: object
+      additionalProperties: false
+      required: [id, state, period, finished_at, main, selected, binding, open_at_end, brief, _links]
+      description: Завершённый прогон истории с привязкой (2.24.0).
+      properties:
+        id: {type: string}
+        state: {type: string}
+        period: {$ref: '#/components/schemas/StatsWindow'}
+        finished_at: {type: string, nullable: true}
+        main: {type: boolean, description: 'Главный по правилу: больше всего сделок с R в периоде, при равенстве — новее.'}
+        selected: {type: boolean, description: Показан в ступени «История».}
+        binding:
+          allOf: [{$ref: '#/components/schemas/HistoryBinding'}]
+          nullable: true
+          description: Связка, как её торговал прогон; `null` — привязка только в журнале (прогон до справочника).
+        open_at_end: {type: integer, minimum: 0}
+        brief:
+          allOf: [{$ref: '#/components/schemas/TradeStatsBrief'}]
+          nullable: true
+          description: Цифры привязки в прогоне за период; `null` — журнал прогона не читается.
+        _links: {$ref: '#/components/schemas/Links'}
+    BindingStats:
+      type: object
+      additionalProperties: false
+      required: [binding, window, min_trades, currency, stages, runs, _links]
+      description: Статистика привязки по ступеням (2.24.0, add-binding-stats-api).
+      properties:
+        binding: {$ref: '#/components/schemas/CatalogBinding'}
+        window: {$ref: '#/components/schemas/StatsWindow'}
+        min_trades: {type: integer}
+        currency: {type: string, enum: [RUB]}
+        stages:
+          type: array
+          items: {$ref: '#/components/schemas/StageStats'}
+        runs:
+          type: array
+          description: Прогоны привязки, новые первыми.
+          items: {$ref: '#/components/schemas/BindingRun'}
+        _links: {$ref: '#/components/schemas/Links'}
+    StrategyBindingStats:
+      type: object
+      additionalProperties: false
+      required: [id, instrument, timeframe, filter, management, status, stages, _links]
+      properties:
+        id: {type: string}
+        instrument: {$ref: '#/components/schemas/CatalogInstrumentRef'}
+        timeframe: {type: string}
+        filter: {type: string}
+        management: {type: string}
+        status: {type: string, enum: [draft, active, archived]}
+        stages:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [stage, status, run, brief]
+            properties:
+              stage: {type: string, enum: [history, emulation, sandbox, account, finam]}
+              status: {type: string, enum: [ok, empty, unavailable]}
+              run: {type: string, nullable: true}
+              brief:
+                allOf: [{$ref: '#/components/schemas/TradeStatsBrief'}]
+                nullable: true
+        _links: {$ref: '#/components/schemas/Links'}
+    StrategyStats:
+      type: object
+      additionalProperties: false
+      required: [strategy, window, min_trades, currency, stages, bindings, _links]
+      description: Сводка стратегии по ступеням (2.24.0, add-binding-stats-api).
+      properties:
+        strategy:
+          type: object
+          additionalProperties: false
+          required: [name, title, style]
+          properties:
+            name: {type: string}
+            title: {type: string}
+            style: {type: string, enum: [trend, mean_reversion, pattern]}
+        window: {$ref: '#/components/schemas/StatsWindow'}
+        min_trades: {type: integer}
+        currency: {type: string, enum: [RUB]}
+        stages:
+          type: array
+          items: {$ref: '#/components/schemas/StageStats'}
+        bindings:
+          type: array
+          items: {$ref: '#/components/schemas/StrategyBindingStats'}
+        _links: {$ref: '#/components/schemas/Links'}
     TradeStatsSide:
       type: object
       additionalProperties: false

@@ -19,6 +19,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Collection
 
 from src.assembly.contour_control import STATUS_FILE, read_status, write_status
 from src.assembly.core_state import (
@@ -35,8 +36,9 @@ HISTORY_KIND = "history"
 RUN_PREFIX = "history-"
 CONSOLE_LOG = "console.log"
 REPORT_JSON = "report.json"
-# Исходы сделок последних прогонов в памяти (add-run-binding-stats): журнал завершённого прогона не меняется.
-STATS_CACHE_RUNS = 8
+# Исходы сделок последних прогонов в памяти (add-run-binding-stats): журнал завершённого прогона не меняется;
+# сводке по стратегии (add-binding-stats-api) нужны главные прогоны всех её привязок.
+STATS_CACHE_RUNS = 32
 LIST_LIMIT_DEFAULT = 20
 LIST_LIMIT_MAX = 200
 OPERATOR_STOP = "остановлено оператором"
@@ -207,6 +209,48 @@ def _stats_bindings(reported, queued, journal_ids) -> dict[str, dict | None]:
     return result
 
 
+def _journal_key(path: Path) -> tuple | None:
+    """Ключ журнала для кэша: время и размер файла и непустого WAL; ``None`` — журнала нет."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    # Пустой WAL создаёт само чтение — он ключ не меняет.
+    wal = path.with_name(path.name + "-wal")
+    wal_info = wal.stat() if wal.is_file() else None
+    return (info.st_mtime_ns, info.st_size,
+            (wal_info.st_mtime_ns, wal_info.st_size) if wal_info is not None and wal_info.st_size else None)
+
+
+def _utc_stamp(text: object) -> datetime | None:
+    """Граница диапазона ``report.json`` (``YYYY-MM-DD HH:MM``, UTC без пояса) → время с поясом."""
+    try:
+        return datetime.strptime(str(text), "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class RunOutcomes:
+    """Завершённый прогон с привязками для статистики по ступеням (add-binding-stats-api)."""
+
+    run_id: str
+    state: str
+    start: datetime | None
+    end: datetime | None
+    finished_at: str | None
+    # Привязки прогона из запрошенных: ``id`` → связка (``HistoryBinding``) или ``None`` — только в журнале.
+    bindings: dict[str, dict | None]
+    outcomes: object | None          # ``JournalOutcomes`` или ``None`` — журнала нет
+    unavailable: bool = False        # журнал не читается
+
+
+@dataclass(frozen=True)
+class BindingRuns:
+    runs: list[RunOutcomes]
+    active: set[str]
+
+
 def _confirmed(status: dict | None, pid: int, timeout: float, now: datetime) -> bool:
     if not status or status.get("pid") != pid or status.get("exited_at") or not status.get("alive_at"):
         return False
@@ -262,6 +306,8 @@ class HistoryRuns:
         self._processes: dict = {}
         self._thread: threading.Thread | None = None
         self._outcomes: dict[str, tuple[tuple, object]] = {}
+        # Привязки журнала прогона (add-binding-stats-api): ``run_id`` → (ключ журнала, ``id``).
+        self._journal_ids: dict[str, tuple[tuple, frozenset[str]]] = {}
 
     # --- запуск и остановка робота -----------------------------------------
     def recover(self) -> None:
@@ -535,20 +581,69 @@ class HistoryRuns:
         return 200, {"run": run_id, "min_trades": MIN_TRADES, "currency": CURRENCY, "items": items,
                      "_links": views.links(self=views.stats_href(run_id), run=href, report=href + "/report")}
 
+    def binding_runs(self, binding_ids: Collection[str]) -> BindingRuns:
+        """Прогоны с этими привязками для статистики по ступеням (add-binding-stats-api), новые первыми.
+
+        Прогон входит, если он завершён, записал отчёт и привязка есть в связках отчёта, постановки или в
+        ``assignment_id`` журнала (указатель по ключу журнала, без повторного чтения). Исходы — тем же кэшем, что у ``…/stats``;
+        нечитаемый журнал — ``unavailable``, а не отказ. ``active`` — привязки прогонов в очереди и в работе.
+        """
+        from src.bot.trades_view import TradesError
+
+        wanted = set(binding_ids)
+        active = {str(row.get("id")) for run in self._store.history_runs(active=True)
+                  for row in run.bindings or () if isinstance(row, dict)} & wanted
+        result = []
+        for run in self._store.history_runs(active=False):
+            directory = run_dir(self._data_dir, run.run_id)
+            report = _read_json(directory / REPORT_JSON)
+            if report is None:
+                continue
+            run_id = run.run_id.removeprefix(RUN_PREFIX)
+            path = directory / _journal_name(report)
+            bindings = _stats_bindings(report.get("bindings"), run.bindings, ())
+            listed = set(bindings)
+            try:
+                if not wanted <= listed:   # привязка может быть только в журнале (прогоны до справочника)
+                    listed |= self._journal_assignments(run_id, path)
+                if not listed & wanted:
+                    continue
+                outcomes, unavailable = self._journal_outcomes(run_id, path), False
+            except TradesError:
+                if not listed & wanted:   # журнал не читается, а по спискам связок привязки в прогоне нет
+                    continue
+                outcomes, unavailable = None, True
+            span = report.get("range") or {}
+            result.append(RunOutcomes(
+                run_id=run_id, state=run.state, start=_utc_stamp(span.get("start")), end=_utc_stamp(span.get("end")),
+                finished_at=run.finished_at, bindings={key: bindings.get(key) for key in sorted(listed & wanted)},
+                outcomes=outcomes, unavailable=unavailable))
+        return BindingRuns(runs=result, active=active)
+
+    def _journal_assignments(self, run_id: str, path: Path) -> set[str]:
+        """``assignment_id`` журнала прогона; запоминаются по ключу журнала навсегда (журнал прогона не меняется)."""
+        key = _journal_key(path)
+        if key is None:
+            return set()
+        with self._lock:
+            known = self._journal_ids.get(run_id)
+        if known is not None and known[0] == key:
+            return set(known[1])
+        from src.bot.trades_view import journal_assignments
+
+        ids = frozenset(journal_assignments(path))
+        with self._lock:
+            self._journal_ids[run_id] = (key, ids)
+        return set(ids)
+
     def _journal_outcomes(self, run_id: str, path: Path):
         """Исходы сделок журнала прогона; кэш на ``STATS_CACHE_RUNS`` последних прочитанных прогонов по времени
         и размеру журнала и его WAL."""
         from src.bot.trades_view import read_outcomes
 
-        try:
-            info = path.stat()
-        except OSError:
+        key = _journal_key(path)
+        if key is None:
             return None
-        # Пустой WAL создаёт само чтение — он ключ не меняет.
-        wal = path.with_name(path.name + "-wal")
-        wal_info = wal.stat() if wal.is_file() else None
-        key = (info.st_mtime_ns, info.st_size,
-               (wal_info.st_mtime_ns, wal_info.st_size) if wal_info is not None and wal_info.st_size else None)
         with self._lock:
             cached = self._outcomes.pop(run_id, None)
             if cached is not None and cached[0] == key:

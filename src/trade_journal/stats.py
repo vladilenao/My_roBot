@@ -23,6 +23,9 @@ from decimal import ROUND_HALF_UP, Decimal
 #: Меньше стольких сделок с известным R — «мало данных» (``low_sample``): решает робот, не UI.
 MIN_TRADES = 30
 CURRENCY = "RUB"
+#: Поля короткой сводки (add-binding-stats-api) — подмножество ``summary()``; к ним ``net`` из ``money``.
+BRIEF_FIELDS = ("trades", "trades_with_r", "low_sample", "mean_r", "mean_r_interval", "win_rate", "profit_factor",
+                "max_drawdown")
 
 _ZERO = Decimal("0")
 _CENT = Decimal("0.01")
@@ -106,7 +109,16 @@ class TradeStats:
 
     def detail(self) -> dict:
         """Сводка, кривая накопленного R по сделкам и сделки в порядке закрытия."""
-        return {**self.summary(), "curve": self._curve(), "closed_trades": [_trade(item) for item in self.trades]}
+        return {**self.summary(), "curve": self.curve(), "closed_trades": [_trade(item) for item in self.trades]}
+
+    def brief(self) -> dict:
+        """Короткая сводка для списков (add-binding-stats-api): пять главных цифр и «мало данных»."""
+        summary = self.summary()
+        return {**{key: summary[key] for key in BRIEF_FIELDS}, "net": summary["money"]["net"]}
+
+    def curve(self) -> list[dict]:
+        """Кривая накопленного R: ноль, затем точка на каждую сделку с R."""
+        return [{"n": index, "closed_at": _iso(at), "r": _r(total)} for index, (at, total) in enumerate(self._points())]
 
     # --- части --------------------------------------------------------------
     def _side(self, side: str) -> dict:
@@ -140,9 +152,6 @@ class TradeStats:
             points.append((item.closed_at, points[-1][1] + item.result_r))
         return points
 
-    def _curve(self) -> list[dict]:
-        return [{"n": index, "closed_at": _iso(at), "r": _r(total)} for index, (at, total) in enumerate(self._points())]
-
     def _drawdown(self) -> tuple[Decimal, datetime | None]:
         peak, worst, bottom = _ZERO, _ZERO, None
         for at, total in self._points():
@@ -155,6 +164,12 @@ class TradeStats:
 def trade_stats(outcomes: Iterable[TradeOutcome]) -> TradeStats:
     """Статистика закрытых сделок одной привязки."""
     return TradeStats(outcomes)
+
+
+def within(outcomes: Iterable[TradeOutcome], lower: datetime | None, upper: datetime | None) -> list[TradeOutcome]:
+    """Сделки, закрытые в ``[lower, upper)``; ``None`` — без границы (add-binding-stats-api)."""
+    return [item for item in outcomes
+            if (lower is None or item.closed_at >= lower) and (upper is None or item.closed_at < upper)]
 
 
 # --- расчёт -------------------------------------------------------------------

@@ -63,6 +63,7 @@ CATALOG_EXPORT = CATALOG + "/export"       # выгрузка и загрузк�
 CATALOG_IMPORT = CATALOG + "/import"
 CATALOG_PARTS = CATALOG + "/parts"         # справочник составных частей (add-strategy-parts-api)
 CATALOG_PART_OPTIONS = CATALOG_PARTS + "/options"
+CATALOG_STRATEGIES = CATALOG + "/strategies"   # сводка стратегии по ступеням (add-binding-stats-api)
 
 MODE_ON = "on"
 NO_ENTRIES = "no_entries"

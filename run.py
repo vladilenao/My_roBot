@@ -709,7 +709,8 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
     server.comparison = _contour_comparison(server.trading, core_state)
     server.comparisons = _live_comparisons(server.trading, core_state)
     server.indicators = _indicators_view()
-    server.catalog = _catalog_view(state_dir, core_state, server.trading, lambda: core.catalog_info, core=core)
+    server.catalog = _catalog_view(state_dir, core_state, server.trading, lambda: core.catalog_info, core=core,
+                                   history=history)
     host, port = server.address
     _say(f"Робот запущен, API: http://{host}:{port}")
     history.start()
@@ -887,9 +888,10 @@ def _has_account_fees(contour_id: str) -> bool:
     return spec is not None and spec.account_fees
 
 
-def _catalog_view(state_dir, core_state, trading: dict, divergence, core=None):
+def _catalog_view(state_dir, core_state, trading: dict, divergence, core=None, history=None):
     """Справочник для API (add-binding-catalog-store): таблицы справочника, состав и журналы сделок контуров;
-    с текущим снимком робота — и команды правки (add-binding-catalog-edit)."""
+    с текущим снимком робота — и команды правки (add-binding-catalog-edit); ``history`` — прогоны истории для
+    статистики по ступеням (add-binding-stats-api)."""
     from src.assembly.core_state import members_in
     from src.bot.catalog_commands import CatalogCommands
     from src.bot.catalog_view import CatalogView
@@ -907,7 +909,8 @@ def _catalog_view(state_dir, core_state, trading: dict, divergence, core=None):
     view = CatalogView(store=store, trading=contours, members=members, divergence=divergence,
                        timeframes=tuple(TIMEFRAMES),
                        titles={spec.contour_id: spec.name for spec in LIVE_CONTOURS},
-                       confirm={spec.contour_id: spec.name for spec in LIVE_CONTOURS if spec.kind == ACCOUNT})
+                       confirm={spec.contour_id: spec.name for spec in LIVE_CONTOURS if spec.kind == ACCOUNT},
+                       history=history)
     if _LIVE is not None:
         CatalogCommands(store=store, live=_LIVE, view=view, timeframes=tuple(TIMEFRAMES), default_timeframe=TIMEFRAME, members_in=members_in,
                         check_instrument=None if core is None else _instrument_checker(core),

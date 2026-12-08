@@ -252,6 +252,8 @@ false`.
 | `GET /api/v1/catalog/instruments/{type}/{key}` | инструмент и все его привязки |
 | `GET /api/v1/catalog/bindings?type=&instrument=&status=&strategy=` | привязки: поля, статус `draft`/`active`/`archived`, ревизия, `trades_in`, `open_trades` |
 | `GET /api/v1/catalog/bindings/{id}` | привязка, `contours` — участие в составе и незакрытые сделки по каждому контуру, последние изменения |
+| `GET /api/v1/catalog/bindings/{id}/stats?from=&to=&run=` | статистика привязки по ступеням (2.24.0) |
+| `GET /api/v1/catalog/strategies/{name}/stats?from=&to=` | сводка стратегии по ступеням (2.24.0) |
 | `GET /api/v1/catalog/changes?binding=&instrument=&limit=&before=` | журнал изменений, новые первыми; `_links.earlier` — дальше |
 
 `ETag` — ревизия справочника (`If-Match` команд правки). `GET /api/v1/core` несёт `catalog` — ревизию,
@@ -395,8 +397,8 @@ false`.
 прогона (когда записан отчёт) и у итога. Пока прогон идёт —
 `404 REPORT_NOT_READY`; журнал не читается — `503 JOURNAL_UNAVAILABLE`.
 
-- Показатели (`TradeStats`, общая схема — ей же ответит статистика привязки
-  по контурам): `trades`, `trades_with_r`, `mean_r` и `mean_r_interval` (95 %
+- Показатели (`TradeStats`, общая схема — ей же отвечает статистика привязки
+  по ступеням, 2.24.0): `trades`, `trades_with_r`, `mean_r` и `mean_r_interval` (95 %
   по Стьюденту), `total_r`, `win_rate`, `average_win_r`, `average_loss_r`,
   `profit_factor`, `max_drawdown {r, at}`, `longest_losing_streak`,
   `average_mae_r`, `average_mfe_r`, `sides.long/short`, `exits` (доли по
@@ -431,6 +433,39 @@ false`.
 - Правила сейчас: «Цели фигуры» (`pattern_targets`) нужны ориентиры фигуры —
   их даёт только «Гармоника AB=CD»; «Старшие ТФ» (`triple_screen`) с
   множителем 5 работают на рабочем ТФ не крупнее 4h.
+
+**Статистика привязки по ступеням (2.24.0, add-binding-stats-api).** Для
+паспорта привязки и витрины стратегий: одни показатели (`TradeStats`, как у
+статистики прогона) по ступеням «История» → «Эмуляция» → «Песочница» →
+контуры вида «счёт» («Счёт», «Счёт Финам»). Ссылки — `_links.stats` у
+привязки справочника и у стратегии в `…/catalog/parts`.
+
+- `GET /api/v1/catalog/bindings/{id}/stats?from=&to=&run=` — паспорт:
+  `binding` (карточка, как в списке привязок), `stages` и `runs`.
+  - Ступень (`StageStats`): `status` — `ok`, `empty` (причина в
+    `reason {code, text}`: `NO_RUNS`, `RUN_ACTIVE`, `NO_JOURNAL`,
+    `NOT_IN_CONTOUR`, `NO_TRADES`, `NO_TRADES_IN_PERIOD`) или `unavailable`
+    (журнал не читается — только эта ступень, `stats` и `curve` — `null`);
+    `period`, `member` и `open_trades` (у контура), `stats`, `curve` — своя
+    кривая накопленного R с нуля, по номеру сделки: ступени накладываются.
+  - «История» — один прогон, а не сумма: главный (больше всего сделок с R в
+    периоде, при равенстве — новее) или заданный `run`. `runs` — все
+    завершённые прогоны привязки, новые первыми, с `main`, `selected`,
+    связкой прогона и короткими цифрами `brief`; `_links.stats` ведёт к
+    статистике прогона 2.21.0.
+- `GET /api/v1/catalog/strategies/{name}/stats?from=&to=` — витрина:
+  ступени по сделкам всех привязок стратегии вместе (у истории — главный
+  прогон каждой), `bindings` ступени — у скольких привязок есть сделки;
+  `bindings` ответа — привязки стратегии с `brief` по ступеням.
+- `from`/`to` — период по времени закрытия сделки (ISO 8601 с зоной), один
+  для всех ступеней и выбора главного прогона; «90 дней» —
+  `from = сейчас − 90 дней`.
+- `TradeStatsBrief` — короткая сводка для списков: `trades`,
+  `trades_with_r`, `low_sample`, `mean_r`, `mean_r_interval`, `win_rate`,
+  `profit_factor`, `max_drawdown`, `net`.
+- Сделки до правки привязки (`filter`, `management`…) остаются в её цифрах;
+  дневная комиссия Финама (`account_fees`) к привязке не относится и в
+  цифры не входит.
 
 ## Форматы
 

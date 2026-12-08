@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Collection
 from urllib.parse import urlencode
 
 from src.bot import control_views as views
@@ -233,6 +233,11 @@ class ContourTrades:
                 "updated_at": None if row is None else _iso(_utc(row["updated_at"])),
                 "_links": views.links(self=f"{self.base}/account", performance=f"{self.base}/performance")}
 
+    def outcomes(self, assignments: Collection[str] | None = None) -> JournalOutcomes | None:
+        """Исходы закрытых сделок привязок по журналу контура для статистики (add-binding-stats-api);
+        ``None`` — журнала нет. Сбой чтения — ``TradesError`` ``JOURNAL_UNAVAILABLE``."""
+        return read_outcomes(self._journal(), assignments)
+
     def binding_trades(self) -> dict[str, dict[str, int]] | None:
         """Незакрытые сделки по привязкам (add-binding-catalog-store): ``open`` — с позицией, ``pending`` — позиции
         ещё нет; ``None`` — журнала нет. Сбой чтения — ``TradesError`` ``JOURNAL_UNAVAILABLE``."""
@@ -284,18 +289,35 @@ class JournalOutcomes:
     open: dict[str, int]
 
 
-def read_outcomes(path: Path | None) -> JournalOutcomes | None:
+def read_outcomes(path: Path | None, assignments: Collection[str] | None = None) -> JournalOutcomes | None:
     """Исходы закрытых сделок журнала по ``assignment_id`` и число открытых позиций по привязкам.
 
+    ``assignments`` — только эти привязки (add-binding-stats-api): карточки других сделок не строятся.
     Журнал открывается только на чтение одной транзакцией; ``None`` — журнала нет. Сбой чтения —
     ``TradesError`` ``JOURNAL_UNAVAILABLE`` (в лог — только тип исключения).
     """
     with _Snapshot(path, _bare_binding) as journal:
         if journal is None:
             return None
-        return JournalOutcomes(closed=journal.outcomes(),
+        chosen = None if assignments is None else set(assignments)
+        return JournalOutcomes(closed=journal.outcomes(chosen),
                                open={key: value["open"] for key, value in journal.binding_trades().items()
-                                     if value["open"]})
+                                     if value["open"] and (chosen is None or key in chosen)})
+
+
+def journal_assignments(path: Path | None) -> set[str]:
+    """``assignment_id`` всех сделок журнала одним запросом, без карточек (add-binding-stats-api): пусто — журнала
+    нет. Сбой чтения — ``TradesError`` ``JOURNAL_UNAVAILABLE``."""
+    if path is None or not path.is_file():
+        return set()
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
+            if connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trades'").fetchone() is None:
+                return set()
+            return {str(row[0]) for row in connection.execute("SELECT DISTINCT assignment_id FROM trades")}
+    except sqlite3.Error as exc:
+        raise _unavailable(exc) from None
 
 
 def _bare_binding(assignment_id: str, trade_id: str) -> dict:
@@ -469,12 +491,14 @@ class _Journal:
             "fees_source": _fees_source(tuple((sources or "unknown").split(","))),
         }
 
-    def outcomes(self) -> dict[str, list[TradeOutcome]]:
+    def outcomes(self, assignments: set[str] | None = None) -> dict[str, list[TradeOutcome]]:
         """Закрытые сделки по ``assignment_id`` для статистики (add-run-binding-stats): та же карточка, что
-        у ``…/trades`` и CSV «Позиции» — R, MAE/MFE, вид и подпись выхода."""
+        у ``…/trades`` и CSV «Позиции» — R, MAE/MFE, вид и подпись выхода; ``assignments`` — только эти."""
         result: dict[str, list[TradeOutcome]] = {}
         for row in self.closed():
             trade = self.rows()[row["trade_id"]]
+            if assignments is not None and str(trade["assignment_id"]) not in assignments:
+                continue
             card = self._exporter.trade_card(trade)
             last, summary = card["exits"][-1], card["summary"]
             head = self._head(trade)

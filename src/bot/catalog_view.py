@@ -262,8 +262,11 @@ class CatalogView:
 
     def __init__(self, *, store, trading: Mapping, members: Callable[[str], tuple],
                  divergence: Callable[[], dict | None] = lambda: None, titles: Mapping[str, str] | None = None,
-                 confirm: Mapping[str, str] | None = None, timeframes: Sequence[str] | None = None) -> None:
+                 confirm: Mapping[str, str] | None = None, timeframes: Sequence[str] | None = None,
+                 history=None) -> None:
         self._store = store
+        # Очередь прогонов истории (``HistoryRuns``) — ступень «История» статистики (add-binding-stats-api).
+        self._history = history
         # Лестница ТФ робота для вариантов конструктора (add-strategy-parts-api); по умолчанию — ``TIMEFRAMES``.
         self._timeframes = tuple(timeframes) if timeframes is not None else None
         self._trading = trading
@@ -293,6 +296,10 @@ class CatalogView:
             return self.bindings(query, instruments, bindings), state.revision
         if parts[0] == "bindings" and len(parts) == 2:
             return self.binding(query, parts[1], instruments, bindings), state.revision
+        if parts[0] == "bindings" and len(parts) == 3 and parts[2] == "stats":
+            return self.binding_stats(query, parts[1], instruments, bindings), state.revision
+        if parts[0] == "strategies" and len(parts) == 3 and parts[2] == "stats":
+            return self.strategy_stats(query, parts[1], bindings), state.revision
         if parts == ["changes"]:
             return self.changes(query), state.revision
         if parts == ["export"]:
@@ -385,6 +392,33 @@ class CatalogView:
                 "contours": [{"contour": contour, **info} for contour, info in where.items()],
                 "changes": self._store.changes(entity="binding", entity_id=binding_id, limit=CARD_CHANGES)}
 
+    def binding_stats(self, query, binding_id: str, instruments, bindings) -> dict:
+        """Статистика привязки по ступеням (add-binding-stats-api): паспорт привязки."""
+        found = next((item for item in bindings if item.binding_id == binding_id), None)
+        if found is None:
+            raise _missing(f"Привязки {binding_id!r} нет в справочнике.")
+        where = self.where([found])[binding_id]
+        card = self._binding_view(found, where, _active(instruments))
+        return self.stats.binding(binding_id, card, where, query)
+
+    def strategy_stats(self, query, name: str, bindings) -> dict:
+        """Сводка стратегии по ступеням для витрины (add-binding-stats-api): сделки всех её привязок вместе."""
+        from src.catalog.parts import strategy_entry
+        from src.strategies.registry import strategy_names
+
+        if name not in strategy_names():
+            raise _missing(f"Стратегии {name!r} нет в роботе.")
+        own = [item for item in bindings if item.strategy == name]
+        entry = strategy_entry(name)
+        return self.stats.strategy({key: entry[key] for key in ("name", "title", "style")}, own, self.where(own),
+                                   query)
+
+    @property
+    def stats(self):
+        from src.bot.binding_stats import BindingStats
+
+        return BindingStats(trading=self._trading, titles=self.titles, history=self._history)
+
     def changes(self, query) -> dict:
         _known(query, ("binding", "instrument", "profile", "limit", "before"))
         binding = _one(query, "binding")
@@ -469,7 +503,12 @@ class CatalogView:
         from src.catalog.parts import parts_reference
 
         _known(query, ())
-        return {**parts_reference(), "_links": views.links(self=views.CATALOG_PARTS,
+        from src.bot.binding_stats import strategy_href
+
+        reference = parts_reference()
+        for entry in reference["strategies"]:
+            entry["_links"] = views.links(stats=strategy_href(entry["name"]))
+        return {**reference, "_links": views.links(self=views.CATALOG_PARTS,
                                                            options=views.CATALOG_PART_OPTIONS, catalog=views.CATALOG)}
 
     def part_options(self, query, bindings) -> dict:
@@ -534,7 +573,8 @@ class CatalogView:
                                       instrument=instrument_href(item.instrument_type, item.instrument_key),
                                       management=profile_href(MANAGEMENT, item.management),
                                       filter=profile_href(FILTER, item.filter_profile),
-                                      changes=_href(views.CATALOG_CHANGES, binding=item.binding_id)),
+                                      changes=_href(views.CATALOG_CHANGES, binding=item.binding_id),
+                                      stats=binding_href(item.binding_id) + "/stats"),
                 "_actions": actions, "_disabled": disabled}
 
     def where(self, bindings: list[StoredBinding]) -> dict[str, dict[str, dict]]:
