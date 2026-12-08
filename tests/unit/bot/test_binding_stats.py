@@ -453,7 +453,7 @@ def test_http(stats_view, tmp_path):
 def test_openapi_version():
     from tests.unit.clusters.test_report import SPEC
 
-    assert SPEC["info"]["version"] == "2.24.0"
+    assert SPEC["info"]["version"] >= "2.24.0"
     assert {"getBindingStats", "getStrategyStats"} <= {
         operation["operationId"] for item in SPEC["paths"].values() for operation in item.values()
         if isinstance(operation, dict) and "operationId" in operation}

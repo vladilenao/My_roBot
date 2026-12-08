@@ -139,7 +139,7 @@ class ContourTrades:
         instrument = _instrument_filter(query)
         with self._snapshot() as journal:
             items = [] if journal is None else journal.positions(_prices(store), self._broker_stops())
-        items = [item for item in items if _matches(item, instrument)]
+        items = [self._traced(item) for item in items if _matches(item, instrument)]
         unrealized, complete = _unrealized_total(items)
         return {"currency": CURRENCY, "as_of": _iso(self._clock()), "items": items,
                 "unrealized": _money(unrealized), "unrealized_complete": complete,
@@ -163,7 +163,7 @@ class ContourTrades:
                 edge = page[-1]["closed_at"]
                 page += [row for row in closed[limit:] if row["closed_at"] == edge]
             earlier = len(closed) > len(page)
-            items = [journal.closed_card(row) for row in page]
+            items = [self._traced(journal.closed_card(row)) for row in page]
             etag = f'"{journal.revision()}"'
         return self._page(items, earlier, lower, upper, limit, instrument, page[-1]["closed_at"] if page else None), etag
 
@@ -257,6 +257,10 @@ class ContourTrades:
         for row in rows:
             result.setdefault(row.trade_id, []).append(row)
         return result
+
+    def _traced(self, card: dict) -> dict:
+        """Карточка сделки со ссылкой на её расчёты и решения (add-decision-trace-api)."""
+        return {**card, "_links": views.links(trace=f"{self.base}/trades/{card['id']}/trace")}
 
     def _snapshot(self) -> _Snapshot:
         return _Snapshot(self._journal(), self._binding)

@@ -374,9 +374,19 @@ def test_server_needs_some_key(tmp_path):
         MarketDataExportServer(MarketDataStore(tmp_path / "market.sqlite3"), None)
 
 
+# Контракт add-decision-trace-api (2.25.0) утверждён раньше кода: маршруты появятся задачами 2.2–2.3 change,
+# тогда список опустеет и будет удалён.
+_PENDING_HANDLERS = frozenset({
+    *(f"/api/v1/{contour}/{part}" for contour in ("emulation", "sandbox", "account", "finam")
+      for part in ("signals/{signal}", "trades/{trade}/trace")),
+    "/api/v1/history/{run_id}/signals/{signal}", "/api/v1/history/{run_id}/trades/{trade}/trace",
+    "/api/v1/catalog/bindings/{binding_id}/signals",
+})
+
+
 class TestContract:
     def test_version_and_control_routes(self):
-        assert SPEC["info"]["version"] == "2.24.0"   # add-binding-stats-api
+        assert SPEC["info"]["version"] == "2.25.0"   # add-decision-trace-api
         put = SPEC["paths"]["/api/v1/emulation/target"]["put"]
         assert put["security"] == [{"ControlToken": []}]
         assert set(put["responses"]) >= {"200", "202", "400", "401", "403", "409", "412", "422"}
@@ -391,7 +401,7 @@ class TestContract:
                    "{type}": "future", "{key}": "NG", "{binding_id}": "future-ng-macd"}
         for path, item in SPEC["paths"].items():
             for method in ("get", "put", "post"):
-                if method not in item or path in ("/openapi.yaml", "/docs"):
+                if method not in item or path in ("/openapi.yaml", "/docs") or path in _PENDING_HANDLERS:
                     continue
                 concrete = path
                 for name, value in samples.items():
@@ -413,7 +423,7 @@ class TestContract:
         srv, _ = server
         address, port = srv.address
         with request.urlopen(f"http://{address}:{port}/openapi.yaml", timeout=5) as response:
-            assert "version: 2.24.0" in response.read().decode("utf-8")
+            assert "version: 2.25.0" in response.read().decode("utf-8")
 
     def test_schemas_use_only_openapi_keywords(self):
         """Запятая в описании без кавычек превращает хвост фразы в ключ схемы — такой контракт невалиден."""

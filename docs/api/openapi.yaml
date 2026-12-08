@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.24.0
+  version: 2.25.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -98,6 +98,15 @@ info:
       `…/parts/options` — варианты шагов конструктора привязки с
       доступностью и причиной, проверка «такая связка уже есть». UI не
       держит своего словаря стратегий и правил совместимости.
+    * «Расчёты и решения» (2.25.0, add-decision-trace-api) —
+      `/api/v1/catalog/bindings/{id}/signals` — сигналы привязки на ступени
+      с судьбой (сделка, отсеял фильтр, не пустили кластеры, не пустил
+      риск, другое); `…/{контур}/signals/{signal}`,
+      `…/{контур}/trades/{trade}/trace` и то же у прогона истории — шаги
+      расчёта по порядку (сигнал стратегии с условиями и свечами, допуск,
+      фильтр, кластеры, стоп и цели, цена входа, размер, издержки,
+      управление) с входными данными, правилом словами, округлением,
+      результатом и статусом. Без тикеров, внутренних id и секретов.
     Общие части (целевое и текущее состояние, процесс, участник
     состава, ошибки) — общие схемы. Будущий контур «Счёт» встанет рядом на
     них же.
@@ -672,6 +681,47 @@ paths:
         '403': {$ref: '#/components/responses/ForbiddenHost'}
         '503': {$ref: '#/components/responses/JournalUnavailable'}
 
+  /api/v1/emulation/signals/{signal}:
+    parameters:
+      - $ref: '#/components/parameters/SignalRef'
+    get:
+      tags: [Эмуляция]
+      summary: Расчёты и решения сигнала
+      description: |
+        2.25.0 (add-decision-trace-api). Шаги допуска сигнала по журналу
+        контура: сигнал стратегии, допуск, фильтр, кластеры, стоп и цели,
+        цена входа, размер, издержки — в порядке записи — и судьба сигнала.
+        Только чтение; ответ есть и у остановленного контура.
+      operationId: getEmulationSignalTrace
+      security:
+        - ControlToken: []
+      responses:
+        '200': {$ref: '#/components/responses/SignalTrace'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
+
+  /api/v1/emulation/trades/{trade}/trace:
+    parameters:
+      - $ref: '#/components/parameters/TradeRef'
+    get:
+      tags: [Эмуляция]
+      summary: Расчёты и решения сделки
+      description: |
+        2.25.0 (add-decision-trace-api). Шаги входного сигнала сделки и
+        все её расчёты управления (перенос стопа, частичные выходы, выход)
+        по журналу контура. Сделка — открытая или закрытая.
+      operationId: getEmulationTradeTrace
+      security:
+        - ControlToken: []
+      responses:
+        '200': {$ref: '#/components/responses/SignalTrace'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
+
   /api/v1/emulation/performance:
     get:
       tags: [Эмуляция]
@@ -1094,6 +1144,47 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
+
+  /api/v1/sandbox/signals/{signal}:
+    parameters:
+      - $ref: '#/components/parameters/SignalRef'
+    get:
+      tags: [Песочница]
+      summary: Расчёты и решения сигнала
+      description: |
+        2.25.0 (add-decision-trace-api). Шаги допуска сигнала по журналу
+        контура: сигнал стратегии, допуск, фильтр, кластеры, стоп и цели,
+        цена входа, размер, издержки — в порядке записи — и судьба сигнала.
+        Только чтение; ответ есть и у остановленного контура.
+      operationId: getSandboxSignalTrace
+      security:
+        - ControlToken: []
+      responses:
+        '200': {$ref: '#/components/responses/SignalTrace'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
+
+  /api/v1/sandbox/trades/{trade}/trace:
+    parameters:
+      - $ref: '#/components/parameters/TradeRef'
+    get:
+      tags: [Песочница]
+      summary: Расчёты и решения сделки
+      description: |
+        2.25.0 (add-decision-trace-api). Шаги входного сигнала сделки и
+        все её расчёты управления (перенос стопа, частичные выходы, выход)
+        по журналу контура. Сделка — открытая или закрытая.
+      operationId: getSandboxTradeTrace
+      security:
+        - ControlToken: []
+      responses:
+        '200': {$ref: '#/components/responses/SignalTrace'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/JournalUnavailable'}
 
   /api/v1/sandbox/performance:
@@ -1548,6 +1639,47 @@ paths:
         '403': {$ref: '#/components/responses/ForbiddenHost'}
         '503': {$ref: '#/components/responses/JournalUnavailable'}
 
+  /api/v1/account/signals/{signal}:
+    parameters:
+      - $ref: '#/components/parameters/SignalRef'
+    get:
+      tags: [Счёт]
+      summary: Расчёты и решения сигнала
+      description: |
+        2.25.0 (add-decision-trace-api). Шаги допуска сигнала по журналу
+        контура: сигнал стратегии, допуск, фильтр, кластеры, стоп и цели,
+        цена входа, размер, издержки — в порядке записи — и судьба сигнала.
+        Только чтение; ответ есть и у остановленного контура.
+      operationId: getAccountSignalTrace
+      security:
+        - ControlToken: []
+      responses:
+        '200': {$ref: '#/components/responses/SignalTrace'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
+
+  /api/v1/account/trades/{trade}/trace:
+    parameters:
+      - $ref: '#/components/parameters/TradeRef'
+    get:
+      tags: [Счёт]
+      summary: Расчёты и решения сделки
+      description: |
+        2.25.0 (add-decision-trace-api). Шаги входного сигнала сделки и
+        все её расчёты управления (перенос стопа, частичные выходы, выход)
+        по журналу контура. Сделка — открытая или закрытая.
+      operationId: getAccountTradeTrace
+      security:
+        - ControlToken: []
+      responses:
+        '200': {$ref: '#/components/responses/SignalTrace'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
+
   /api/v1/account/performance:
     get:
       tags: [Счёт]
@@ -1871,6 +2003,47 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
+
+  /api/v1/finam/signals/{signal}:
+    parameters:
+      - $ref: '#/components/parameters/SignalRef'
+    get:
+      tags: [Счёт Финам]
+      summary: Расчёты и решения сигнала
+      description: |
+        2.25.0 (add-decision-trace-api). Шаги допуска сигнала по журналу
+        контура: сигнал стратегии, допуск, фильтр, кластеры, стоп и цели,
+        цена входа, размер, издержки — в порядке записи — и судьба сигнала.
+        Только чтение; ответ есть и у остановленного контура.
+      operationId: getFinamSignalTrace
+      security:
+        - ControlToken: []
+      responses:
+        '200': {$ref: '#/components/responses/SignalTrace'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
+
+  /api/v1/finam/trades/{trade}/trace:
+    parameters:
+      - $ref: '#/components/parameters/TradeRef'
+    get:
+      tags: [Счёт Финам]
+      summary: Расчёты и решения сделки
+      description: |
+        2.25.0 (add-decision-trace-api). Шаги входного сигнала сделки и
+        все её расчёты управления (перенос стопа, частичные выходы, выход)
+        по журналу контура. Сделка — открытая или закрытая.
+      operationId: getFinamTradeTrace
+      security:
+        - ControlToken: []
+      responses:
+        '200': {$ref: '#/components/responses/SignalTrace'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/JournalUnavailable'}
 
   /api/v1/finam/performance:
@@ -2323,6 +2496,47 @@ paths:
           content:
             application/problem+json:
               schema: {$ref: '#/components/schemas/Problem'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
+
+  /api/v1/history/{run_id}/signals/{signal}:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+      - $ref: '#/components/parameters/SignalRef'
+    get:
+      tags: [История]
+      summary: Расчёты и решения сигнала прогона
+      description: |
+        2.25.0 (add-decision-trace-api). То же, что у контура, по журналу
+        прогона. Прогон может ещё идти: отдаётся записанное. У сигналов
+        прогонов до 2.25.0 нет шага «Сигнал стратегии» (`recorded: partial`).
+      operationId: getHistorySignalTrace
+      security:
+        - ControlToken: []
+      responses:
+        '200': {$ref: '#/components/responses/SignalTrace'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/JournalUnavailable'}
+
+  /api/v1/history/{run_id}/trades/{trade}/trace:
+    parameters:
+      - $ref: '#/components/parameters/RunId'
+      - $ref: '#/components/parameters/TradeRef'
+    get:
+      tags: [История]
+      summary: Расчёты и решения сделки прогона
+      description: |
+        2.25.0 (add-decision-trace-api). `trade` — `ref` сделки из
+        `closed_trades` статистики прогона (`t_…`).
+      operationId: getHistoryTradeTrace
+      security:
+        - ControlToken: []
+      responses:
+        '200': {$ref: '#/components/responses/SignalTrace'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/JournalUnavailable'}
 
   /api/v1/history/{run_id}/log:
@@ -3345,6 +3559,47 @@ paths:
         '403': {$ref: '#/components/responses/ForbiddenHost'}
         '404': {$ref: '#/components/responses/NotFound'}
         '503': {$ref: '#/components/responses/CatalogNotReady'}
+  /api/v1/catalog/bindings/{binding_id}/signals:
+    parameters:
+      - $ref: '#/components/parameters/CatalogBindingId'
+    get:
+      tags: [Справочник]
+      summary: Сигналы привязки и их судьба
+      description: |
+        2.25.0 (add-decision-trace-api). Для «Расчётов и решений» паспорта:
+        сигналы BUY/SELL привязки на одной ступени, новые первыми, у каждого —
+        судьба (`trade` «Сделка», `filter` «Отсеял фильтр», `clusters` «Не
+        пустили кластеры», `risk` «Не пустил риск», `other` «Другое») с
+        причиной словами и ссылкой на расчёты. «История» — главный прогон
+        (как в `…/stats`) или заданный `run`. `counts` — судьбы всех
+        сигналов окна, без учёта `outcome` и `limit`. Ступень без сигналов —
+        `status: empty` с причиной; нечитаемый журнал — `unavailable`.
+      operationId: getBindingSignals
+      security:
+        - ControlToken: []
+      parameters:
+        - {name: stage, in: query, required: false, description: 'Ступень; по умолчанию `history`. Только контуры, которые есть у робота.',
+           schema: {type: string, enum: [history, emulation, sandbox, account, finam], default: history}}
+        - {name: run, in: query, required: false, description: 'Только у `history`: `id` прогона привязки вместо главного.',
+           schema: {type: string, example: 20261123-090711}}
+        - {name: from, in: query, required: false, description: 'Сигналы со свечой, закрытой не раньше (ISO 8601 с зоной).',
+           schema: {type: string, format: date-time}}
+        - {name: to, in: query, required: false, description: 'Сигналы со свечой, закрытой раньше.', schema: {type: string, format: date-time}}
+        - {name: outcome, in: query, required: false, description: Только сигналы этой судьбы.,
+           schema: {$ref: '#/components/schemas/SignalOutcomeCode'}}
+        - {name: limit, in: query, required: false, description: Сколько сигналов отдать.,
+           schema: {type: integer, minimum: 1, maximum: 500, default: 50}}
+      responses:
+        '200':
+          description: Сигналы ступени.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/BindingSignals'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '503': {$ref: '#/components/responses/CatalogNotReady'}
   /api/v1/catalog/strategies/{name}/stats:
     parameters:
       - {name: name, in: path, required: true, description: 'Имя стратегии входа, как в `…/catalog/parts`.',
@@ -4223,6 +4478,18 @@ components:
         папки `data/contours/history/<run_id>/`. Префикс `history-` из 1.8
         не нужен: вид контура уже задан адресом.
       schema: {type: string, pattern: '^[0-9]{8}-[0-9]{6}(-[0-9]+)?$', example: '20261024-101500'}
+    SignalRef:
+      name: signal
+      in: path
+      required: true
+      description: 'Непрозрачный `id` сигнала: `s_` + 16 знаков SHA-256 от `signal_id` журнала (2.25.0).'
+      schema: {type: string, pattern: '^s_[0-9a-f]{16}$', example: s_3f0c2a9d81b4e675}
+    TradeRef:
+      name: trade
+      in: path
+      required: true
+      description: '`id` сделки, как в карточке `…/trades`: `t_` + 16 знаков SHA-256 от `trade_id` журнала.'
+      schema: {type: string, pattern: '^t_[0-9a-f]{16}$', example: t_9b1e04c7d2a35f86}
     Tail:
       name: tail
       in: query
@@ -4339,6 +4606,11 @@ components:
             status: 503
             code: JOURNAL_UNAVAILABLE
             detail: Журнал сделок контура не читается; подробности — в логе робота.
+    SignalTrace:
+      description: Расчёты и решения сигнала или сделки (2.25.0).
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/SignalTrace'}
     Positions:
       description: Открытые позиции.
       content:
@@ -5591,7 +5863,9 @@ components:
           description: Контуры, в составе которых привязка сейчас.
           items: {type: string, enum: [emulation, sandbox, account, finam]}
         open_trades: {type: integer, minimum: 0, description: Незакрытые сделки привязки (с позицией и ожидающие) во всех журналах контуров.}
-        _links: {$ref: '#/components/schemas/Links'}
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: '`self`, `stats` (2.24.0), `signals` — сигналы привязки и их судьба (2.25.0), …'
         _actions: {$ref: '#/components/schemas/Actions'}
         _disabled: {$ref: '#/components/schemas/DisabledActions'}
     CatalogBindingList:
@@ -7727,7 +8001,7 @@ components:
     OpenPosition:
       type: object
       additionalProperties: false
-      required: [id, binding, instrument, side, lots, entry_price, last_price, last_price_at, stop, stop_pending, broker_stop, targets, opened_at, entries, exits, phase, realized, fees, fees_source, unrealized]
+      required: [id, binding, instrument, side, lots, entry_price, last_price, last_price_at, stop, stop_pending, broker_stop, targets, opened_at, entries, exits, phase, realized, fees, fees_source, unrealized, _links]
       properties:
         id: {type: string, description: 'Непрозрачный идентификатор сделки: `t_` + 16 знаков SHA-256 от `trade_id` журнала.'}
         binding: {$ref: '#/components/schemas/TradeBinding'}
@@ -7774,6 +8048,9 @@ components:
         unrealized:
           allOf: [{$ref: '#/components/schemas/RubAmount'}]
           nullable: true
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: '`trace` — расчёты и решения сделки (2.25.0).'
     PositionList:
       type: object
       additionalProperties: false
@@ -7802,7 +8079,7 @@ components:
     ClosedTrade:
       type: object
       additionalProperties: false
-      required: [id, binding, instrument, side, lots, entry_price, exit_price, opened_at, closed_at, entries, exits, exit, gross, fees, fees_source, net, result_r]
+      required: [id, binding, instrument, side, lots, entry_price, exit_price, opened_at, closed_at, entries, exits, exit, gross, fees, fees_source, net, result_r, _links]
       properties:
         id: {type: string}
         binding: {$ref: '#/components/schemas/TradeBinding'}
@@ -7838,6 +8115,240 @@ components:
           type: string
           nullable: true
           description: Нетто в начальных рисках; `null`, если риск неизвестен.
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: '`trace` — расчёты и решения сделки (2.25.0).'
+    SignalOutcomeCode:
+      type: string
+      enum: [trade, filter, clusters, risk, other]
+      description: |
+        Судьба сигнала (2.25.0): `trade` «Сделка» — открыта сделка или ждёт
+        заявка входа; `filter` «Отсеял фильтр»; `clusters` «Не пустили
+        кластеры»; `risk` «Не пустил риск» — размер, бюджет риска и маржи,
+        издержки, отклонение цены входа; `other` «Другое» — сессия,
+        занятость инструмента, встречная позиция, остановка контура,
+        экспирация, стоп и цели не построены, сигнал своей открытой сделке,
+        вход не исполнен, дубль, ошибка.
+    TraceReason:
+      type: object
+      additionalProperties: false
+      required: [code, text]
+      description: Код причины робота и текст для людей (2.25.0); текста в словарях нет — `text` равен `code`.
+      properties:
+        code: {type: string, example: filter-rejected}
+        text: {type: string, example: сигнал отклонён фильтром привязки}
+    SignalOutcome:
+      type: object
+      additionalProperties: false
+      required: [code, title, reason, trade]
+      description: Судьба сигнала (2.25.0).
+      properties:
+        code: {$ref: '#/components/schemas/SignalOutcomeCode'}
+        title: {type: string, example: Отсеял фильтр}
+        reason:
+          allOf: [{$ref: '#/components/schemas/TraceReason'}]
+          nullable: true
+          description: 'Точная причина: код отказа (`intraday-session-closed`, `risk-budget`, …), `admitted`, `in-position`, `unknown`.'
+        trade:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [id, state, result_r]
+          description: Сделка сигнала — новая или своя открытая сделка привязки (`in-position`).
+          properties:
+            id: {type: string, description: '`t_…`, как в `…/trades`.'}
+            state: {type: string, enum: [pending, open, closed, cancelled]}
+            result_r: {type: string, nullable: true, description: 'R закрытой сделки, как `result_r` карточки `…/trades`.'}
+    SignalHead:
+      type: object
+      additionalProperties: false
+      required: [id, at, side, price, timeframe, strategy, binding, instrument]
+      description: Сигнал (2.25.0).
+      properties:
+        id: {type: string, pattern: '^s_[0-9a-f]{16}$'}
+        at: {type: string, format: date-time, description: Закрытие сигнальной свечи.}
+        side: {type: string, enum: [BUY, SELL]}
+        price:
+          allOf: [{$ref: '#/components/schemas/Decimal'}]
+          nullable: true
+          description: Цена события стратегии; у сигналов до 2.25.0 — `null`.
+        timeframe: {type: string, nullable: true}
+        strategy: {type: string, nullable: true}
+        binding: {$ref: '#/components/schemas/TradeBinding'}
+        instrument: {type: string, nullable: true, description: 'Короткое имя; `null` — имени нет в журнале (UI: «контракт не указан»).'}
+    SignalRecorded:
+      type: string
+      enum: [full, partial]
+      description: '`full` — есть шаг «Сигнал стратегии» и итог допуска; `partial` — сигнал записан до 2.25.0, судьба восстановлена по остальным шагам.'
+    TraceValue:
+      type: object
+      additionalProperties: false
+      required: [name, title, value, unit]
+      description: |
+        Значение трассы (2.25.0) как записано: десятичные — строками,
+        структуры — объектами. `unit` — единица робота (`RUB`, `price`,
+        `contracts`, `%`, `ratio`, `R`, `signal`, `flag`, `utc-time`,
+        `timeframe`, `trend-direction`, …). Тикеры заменены коротким именем,
+        секреты — `[скрыто]`.
+      properties:
+        name: {type: string, example: risk_budget}
+        title: {type: string, nullable: true, example: Лимит риска}
+        value: {description: Значение любого типа JSON или `null`.}
+        unit: {type: string, example: RUB}
+    TraceFormula:
+      type: object
+      additionalProperties: false
+      required: [formula, operands, result]
+      properties:
+        formula: {type: string, example: 'largest quantity satisfying risk, exposure, and margin limits'}
+        operands:
+          type: array
+          items: {$ref: '#/components/schemas/TraceValue'}
+        result: {$ref: '#/components/schemas/TraceValue'}
+    TraceRounding:
+      type: object
+      additionalProperties: false
+      required: [rule, unrounded, rounded]
+      properties:
+        rule: {type: string, example: 'ceil to 0.01'}
+        unrounded: {$ref: '#/components/schemas/TraceValue'}
+        rounded: {$ref: '#/components/schemas/TraceValue'}
+    SignalCondition:
+      type: object
+      additionalProperties: false
+      required: [name, title, met, at, values]
+      description: Условие стратегии входа (2.25.0).
+      properties:
+        name: {type: string, example: rsi}
+        title: {type: string, example: RSI пересёк 50 снизу вверх}
+        met: {type: boolean}
+        at: {type: string, format: date-time, nullable: true, description: 'Свеча, на которой условие сработало; `null` — проверяется на сигнальной.'}
+        values:
+          type: array
+          items: {$ref: '#/components/schemas/TraceValue'}
+    TraceStep:
+      type: object
+      additionalProperties: false
+      required: [n, kind, title, at, algorithm, version, status, reason, inputs, rule, formula, rounding, result]
+      description: |
+        Шаг «Расчётов и решений» (2.25.0) — одна трасса журнала.
+        Таблица шагов: `at` / `title` / `result` / `status`; раскрытый шаг:
+        `inputs` → `rule` (и `formula`) → `rounding` → `result`.
+      properties:
+        n: {type: integer, minimum: 1}
+        kind:
+          type: string
+          enum: [signal, admission, filter, clusters, plan, costs, price, size, economics, management, other]
+          description: |
+            `signal` — сигнал стратегии; `admission` — допуск (сессия,
+            занятость инструмента, встречная позиция, остановка контура,
+            риск портфеля); `filter`; `clusters`; `plan` — стоп и цели
+            профиля выхода; `costs` — комиссия; `price` — цена входа сейчас;
+            `size` — размер позиции; `economics` — издержки и выгода;
+            `management` — управление сделкой.
+        title: {type: string, example: Фильтр «По тренду»}
+        at: {type: string, format: date-time, description: Время записи трассы.}
+        algorithm: {type: string, example: filter.basic_levels}
+        version: {type: string}
+        status: {type: string, enum: [accepted, rejected]}
+        reason: {$ref: '#/components/schemas/TraceReason'}
+        inputs:
+          type: array
+          items: {$ref: '#/components/schemas/TraceValue'}
+        rule: {type: string, nullable: true, description: Правило словами; `null` — у алгоритма нет описания в словаре робота.}
+        formula:
+          type: array
+          items: {$ref: '#/components/schemas/TraceFormula'}
+        rounding:
+          type: array
+          description: Только настоящие округления; пусто — робот не округлял.
+          items: {$ref: '#/components/schemas/TraceRounding'}
+        result: {$ref: '#/components/schemas/TraceValue'}
+        conditions:
+          type: array
+          description: Только у `kind = signal` — условия стратегии и их свечи.
+          items: {$ref: '#/components/schemas/SignalCondition'}
+    SignalTrace:
+      type: object
+      additionalProperties: false
+      required: [signal, outcome, recorded, steps, _links]
+      description: |
+        Расчёты и решения сигнала или сделки (2.25.0). У сделки — шаги её
+        входного сигнала, затем управление по порядку записи.
+      properties:
+        signal: {$ref: '#/components/schemas/SignalHead'}
+        outcome: {$ref: '#/components/schemas/SignalOutcome'}
+        recorded: {$ref: '#/components/schemas/SignalRecorded'}
+        steps:
+          type: array
+          items: {$ref: '#/components/schemas/TraceStep'}
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: '`self`, `binding` (привязка в справочнике), `signals` (сигналы привязки на этой ступени), `trade` (расчёты сделки, если она есть).'
+    SignalSummary:
+      type: object
+      additionalProperties: false
+      required: [id, at, side, price, outcome, recorded, steps, _links]
+      properties:
+        id: {type: string, pattern: '^s_[0-9a-f]{16}$'}
+        at: {type: string, format: date-time}
+        side: {type: string, enum: [BUY, SELL]}
+        price:
+          allOf: [{$ref: '#/components/schemas/Decimal'}]
+          nullable: true
+        outcome: {$ref: '#/components/schemas/SignalOutcome'}
+        recorded: {$ref: '#/components/schemas/SignalRecorded'}
+        steps: {type: integer, minimum: 0, description: Число шагов расчёта.}
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: '`trace` — расчёты сигнала в журнале ступени.'
+    SignalCounts:
+      type: object
+      additionalProperties: false
+      required: [total, trade, filter, clusters, risk, other]
+      description: Судьбы всех сигналов окна; сумма судеб равна `total`.
+      properties:
+        total: {type: integer, minimum: 0}
+        trade: {type: integer, minimum: 0}
+        filter: {type: integer, minimum: 0}
+        clusters: {type: integer, minimum: 0}
+        risk: {type: integer, minimum: 0}
+        other: {type: integer, minimum: 0}
+    SignalStageReason:
+      type: object
+      additionalProperties: false
+      required: [code, text]
+      description: Почему у ступени нет сигналов или журнал не читается (2.25.0).
+      properties:
+        code:
+          type: string
+          enum: [NO_RUNS, RUN_ACTIVE, NO_JOURNAL, NOT_IN_CONTOUR, NO_SIGNALS, NO_SIGNALS_IN_PERIOD, JOURNAL_UNAVAILABLE]
+        text: {type: string}
+    BindingSignals:
+      type: object
+      additionalProperties: false
+      required: [binding, stage, title, status, reason, run, window, counts, items, _links]
+      description: Сигналы привязки на ступени (2.25.0).
+      properties:
+        binding: {$ref: '#/components/schemas/TradeBinding'}
+        stage: {type: string, enum: [history, emulation, sandbox, account, finam]}
+        title: {type: string, example: История}
+        status: {type: string, enum: [ok, empty, unavailable]}
+        reason:
+          allOf: [{$ref: '#/components/schemas/SignalStageReason'}]
+          nullable: true
+        run: {type: string, nullable: true, description: 'История — показанный прогон; контур — `null`.'}
+        window: {$ref: '#/components/schemas/StatsWindow'}
+        counts:
+          allOf: [{$ref: '#/components/schemas/SignalCounts'}]
+          nullable: true
+          description: '`null` у `unavailable`.'
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/SignalSummary'}
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: '`self`, `earlier` (следующая страница, если есть), `binding`, `stats`.'
     ComparisonSide:
       type: object
       additionalProperties: false
