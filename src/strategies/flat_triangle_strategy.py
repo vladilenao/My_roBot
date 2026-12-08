@@ -11,6 +11,7 @@ from src.strategies.registry import register
 from src.part_about import StrategyAbout
 from src.strategies.base_strategy import StrategyConfig
 from src.logging_setup import get_logger
+from src.strategies.evidence import SignalCondition, SignalEvidence, number, values
 
 log = get_logger(__name__)
 
@@ -120,6 +121,7 @@ class FlatTriangleStrategy:
                 timeframe=timeframe,
                 strategy_name=self.NAME,
                 indicator_values=indicators,
+                evidence=_evidence(buy, price, bb_lower, bb_upper, rsi, stoch_k, stoch_d, stoch_k_prev, stoch_d_prev),
             )
         if sell:
             return Decision(
@@ -131,8 +133,39 @@ class FlatTriangleStrategy:
                 timeframe=timeframe,
                 strategy_name=self.NAME,
                 indicator_values=indicators,
+                evidence=_evidence(buy, price, bb_lower, bb_upper, rsi, stoch_k, stoch_d, stoch_k_prev, stoch_d_prev),
             )
         return Decision(SignalType.HOLD, price, bar_time=bar_time, timeframe=timeframe, strategy_name=self.NAME)
 
     def required_history(self) -> int:
         return self._config.required_history
+
+
+def _evidence(buy: bool, price, bb_lower, bb_upper, rsi, k, d, k_prev, d_prev) -> SignalEvidence:
+    """Пять условий сигнальной свечи (add-decision-trace-api); ``buy`` — сторона сработавшего сигнала."""
+    if buy:
+        rows = (("band", "цена у нижней полосы Боллинджера или ниже", price <= bb_lower,
+                 values(close=(number(price), "price"), bb_lower=(number(bb_lower), "price"))),
+                ("rsi", "RSI 30 и ниже", rsi <= 30, values(rsi=(number(rsi), "index"))),
+                ("stoch_zone", "стохастик %K ниже 20", k < 20, values(stoch_k=(number(k), "%K"))),
+                ("stoch_cross", "%K выше %D", k > d, values(stoch_k=(number(k), "%K"), stoch_d=(number(d), "%K"))),
+                ("stoch_turn", "на прошлой свече %K был не выше %D — разворот вверх", k_prev <= d_prev,
+                 values(stoch_k_prev=(number(k_prev), "%K"), stoch_d_prev=(number(d_prev), "%K"))))
+        rule = ("Покупка на одной свече: цена у нижней полосы Боллинджера (20, 2) или ниже, RSI 30 и ниже, "
+                "стохастик ниже 20 и развернулся вверх (%K пересёк %D); вход по закрытию свечи.")
+    else:
+        rows = (("band", "цена у верхней полосы Боллинджера или выше", price >= bb_upper,
+                 values(close=(number(price), "price"), bb_upper=(number(bb_upper), "price"))),
+                ("rsi", "RSI 70 и выше", rsi >= 70, values(rsi=(number(rsi), "index"))),
+                ("stoch_zone", "стохастик %K выше 80", k > 80, values(stoch_k=(number(k), "%K"))),
+                ("stoch_cross", "%K ниже %D", k < d, values(stoch_k=(number(k), "%K"), stoch_d=(number(d), "%K"))),
+                ("stoch_turn", "на прошлой свече %K был не ниже %D — разворот вниз", k_prev >= d_prev,
+                 values(stoch_k_prev=(number(k_prev), "%K"), stoch_d_prev=(number(d_prev), "%K"))))
+        rule = ("Продажа на одной свече: цена у верхней полосы Боллинджера (20, 2) или выше, RSI 70 и выше, "
+                "стохастик выше 80 и развернулся вниз (%K пересёк %D); вход по закрытию свечи.")
+    return SignalEvidence(
+        rule=rule, window=1,
+        conditions=tuple(SignalCondition(name, title, bool(met), None, found) for name, title, met, found in rows),
+        values=values(price=(number(price), "price"), bb_lower=(number(bb_lower), "price"),
+                      bb_upper=(number(bb_upper), "price"), rsi=(number(rsi), "index"),
+                      stoch_k=(number(k), "%K"), stoch_d=(number(d), "%K")))

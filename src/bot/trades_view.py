@@ -238,6 +238,26 @@ class ContourTrades:
         ``None`` — журнала нет. Сбой чтения — ``TradesError`` ``JOURNAL_UNAVAILABLE``."""
         return read_outcomes(self._journal(), assignments)
 
+    @property
+    def stage(self) -> str:
+        """Ступень контура в «Расчётах и решениях»: ``emulation``, ``sandbox``, ``account``, ``finam``."""
+        return self.base.rsplit("/", 1)[-1]
+
+    def journal_path(self) -> Path | None:
+        return self._journal()
+
+    def trace(self, what: str, ref: str) -> dict:
+        """Расчёты и решения сигнала (``what = signal``) или сделки (``trade``) журнала контура
+        (add-decision-trace-api); нет — ``TradesError`` ``404``, журнал не читается — ``503``."""
+        from src.bot.decision_trace import read_trace
+
+        return read_trace(self._journal(), base=self.base, stage=self.stage, run=None, strategies=self.strategy_of,
+                          what=what, ref=ref)
+
+    def strategy_of(self, assignment_id: str) -> str | None:
+        card = self._catalog.get(assignment_id)
+        return None if card is None else card.get("strategy")
+
     def binding_trades(self) -> dict[str, dict[str, int]] | None:
         """Незакрытые сделки по привязкам (add-binding-catalog-store): ``open`` — с позицией, ``pending`` — позиции
         ещё нет; ``None`` — журнала нет. Сбой чтения — ``TradesError`` ``JOURNAL_UNAVAILABLE``."""

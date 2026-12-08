@@ -581,6 +581,41 @@ class HistoryRuns:
         return 200, {"run": run_id, "min_trades": MIN_TRADES, "currency": CURRENCY, "items": items,
                      "_links": views.links(self=views.stats_href(run_id), run=href, report=href + "/report")}
 
+    def journal_path(self, run_id: str) -> Path | None:
+        """Журнал прогона (идущего или завершённого) для «Расчётов и решений»; ``None`` — прогона нет."""
+        run = self._store.history_run(RUN_PREFIX + run_id)
+        if run is None:
+            return None
+        directory = run_dir(self._data_dir, run.run_id)
+        return directory / _journal_name(_read_json(directory / REPORT_JSON) or {})
+
+    def trace(self, run_id: str, what: str, ref: str) -> tuple[int, dict]:
+        """Расчёты и решения сигнала или сделки прогона (add-decision-trace-api): прогон может ещё идти."""
+        from src.bot import control_views as views
+        from src.bot.decision_trace import read_trace
+        from src.bot.trades_view import TradesError
+
+        path = self.journal_path(run_id)
+        if path is None:
+            return 404, {"code": "NOT_FOUND", "message": f"Прогона {run_id!r} нет."}
+        try:
+            return 200, read_trace(path, base=views.run_href(run_id), stage="history", run=run_id,
+                                   strategies=self._strategy_of(run_id), what=what, ref=ref)
+        except TradesError as exc:
+            return int(exc.status), {"code": exc.code, "message": exc.detail}
+
+    def _strategy_of(self, run_id: str):
+        """Стратегия привязки по связкам прогона (отчёт, затем постановка)."""
+        run = self._store.history_run(RUN_PREFIX + run_id)
+        report = _read_json(run_dir(self._data_dir, run.run_id) / REPORT_JSON) or {}
+        bindings = _stats_bindings(report.get("bindings"), run.bindings, ())
+
+        def strategy(assignment_id: str) -> str | None:
+            card = bindings.get(assignment_id)
+            return None if not isinstance(card, dict) else card.get("strategy")
+
+        return strategy
+
     def binding_runs(self, binding_ids: Collection[str]) -> BindingRuns:
         """Прогоны с этими привязками для статистики по ступеням (add-binding-stats-api), новые первыми.
 

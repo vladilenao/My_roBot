@@ -1277,9 +1277,62 @@ class TradeManager:
 
         Returns admitted actions plus the reasons why a tradable signal was not
         admitted. HOLD yields an empty admission without reasons (no signal).
+
+        BUY/SELL записывают трассу сигнала стратегии до допуска и итог допуска
+        ``signal.admission`` после (add-decision-trace-api); HOLD трасс не пишет.
         """
         if decision.signal_type is SignalType.HOLD:
             return SignalAdmission()
+        self._record_signal_trace(assignment, decision)
+        admission = self._admit_signal(assignment, decision, instrument, frame, context, timeframe=timeframe)
+        self._record_admission(assignment, decision, admission, timeframe or assignment.timeframe)
+        return admission
+
+    def _record_signal_trace(self, assignment, decision) -> None:
+        """Трасса ``strategy.<имя>.signal`` из доказательства стратегии; сбой записи допуск не останавливает."""
+        from src.strategies.evidence import signal_trace
+
+        try:
+            trace = signal_trace(decision, assignment_id=assignment.id, signal_id=decision.event_id)
+            if trace is not None:
+                self._traces.record(trace)
+        except Exception as exc:  # трасса — аудит, а не решение
+            log.warning("Трасса сигнала %s не записана: %s", assignment.id, type(exc).__name__)
+
+    def _record_admission(self, assignment, decision, admission: SignalAdmission, timeframe: str | None) -> None:
+        """Итог допуска ``signal.admission``: судьба есть у любого сигнала, включая отказы без своей трассы."""
+        codes = [reason.code for reason in admission.rejections]
+        trade_id = admission.plan.trade_id if admission.plan is not None else None
+        reason = codes[0] if codes else "admitted"
+        if not codes and admission.plan is None:
+            owned = next((action.trade_id for action in admission.actions), None)
+            trade_id = owned or self._owned_trade_id(assignment.id)
+            reason = "in-position"
+        try:
+            self._traces.record(calculation_trace(
+                "signal.admission",
+                inputs={"signal": MeasuredValue(decision.signal_type.value, "signal"),
+                        "timeframe": MeasuredValue(timeframe, "timeframe"),
+                        "rejections": MeasuredValue(codes, "codes"),
+                        "planned": MeasuredValue(admission.plan is not None, "flag")},
+                result=MeasuredValue(not codes, "admitted"),
+                reason=reason,
+                formula="first refusal stops admission; no refusal -> plan and entry order or management of the own trade",
+                links=TraceLinks(assignment_id=assignment.id, signal_id=decision.event_id, trade_id=trade_id),
+                outcome=TraceOutcome.REJECTED if codes else TraceOutcome.ACCEPTED,
+            ))
+        except Exception as exc:  # итог пересказывает уже принятое решение
+            log.warning("Итог допуска сигнала %s не записан: %s", assignment.id, type(exc).__name__)
+
+    def _owned_trade_id(self, assignment_id: str) -> str | None:
+        row = self._storage.connection.execute(
+            "SELECT trade_id FROM trades WHERE assignment_id=? AND phase NOT IN ('CLOSED','CANCELLED','REJECTED','ERROR') "
+            "ORDER BY created_at DESC LIMIT 1", (assignment_id,)).fetchone()
+        return None if row is None else str(row[0])
+
+    def _admit_signal(self, assignment, decision, instrument, frame, context=None, *,
+                      timeframe: str | None = None) -> SignalAdmission:
+        """Допуск сигнала BUY/SELL: сделка привязки, контракт, сессия, занятость, затем план входа."""
         timeframe = timeframe or assignment.timeframe
         self._session_instruments[instrument_key(instrument)] = instrument
         strategy = getattr(assignment, "strategy", None)

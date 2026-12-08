@@ -39,6 +39,9 @@ _CONTOURS = "/api/v1/contours"
 # binding_id — по правилу ``id`` привязки справочника (add-run-binding-stats).
 _RUN = re.compile(r"^/api/v1/history/([0-9]{8}-[0-9]{6}(?:-[0-9]+)?)"
                   r"(?:/(stop|report|log)|/(stats)(?:/([a-z0-9][a-z0-9_.-]{1,63}))?)?$")
+_RUN_TRACE = re.compile(r"^/api/v1/history/([0-9]{8}-[0-9]{6}(?:-[0-9]+)?)/(?:signals/([^/]+)|trades/([^/]+)/trace)$")
+# …/{контур}/signals/{signal} и …/{контур}/trades/{trade}/trace (add-decision-trace-api); id сверяет журнал.
+_TRACE = re.compile(r"^(/api/v1/[a-z]+)/(?:signals/([^/]+)|trades/([^/]+)/trace)$")
 _CONTROL_PREFIXES = (_CONTOURS, views.CORE, views.EMULATION, views.HISTORY, views.SANDBOX, *views.LIVE_BASES,
                      views.CANDLES, views.CATALOG)
 
@@ -373,6 +376,15 @@ class _Handler(BaseHTTPRequestHandler):
                 "items": history.runs(state, limit) if history is not None else [],
                 "_links": views.links(self=views.HISTORY, home=views.HOME)})
             return
+        traced = _RUN_TRACE.match(path)
+        if traced is not None:
+            # Расчёты и решения сигнала или сделки прогона истории (add-decision-trace-api).
+            run_id, signal, trade = traced.groups()
+            if history is None:
+                self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"Прогона {run_id!r} нет.")
+            else:
+                self._reply(*history.trace(run_id, "signal" if signal is not None else "trade", signal or trade))
+            return
         run = _RUN.match(path)
         if run is None or run.group(2) == "stop":
             self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Эндпоинт не найден.")
@@ -408,6 +420,15 @@ class _Handler(BaseHTTPRequestHandler):
         """Позиции, сделки, итоги и счёт контура по журналу (add-contour-trades-api); False — маршрут не этот."""
         from src.bot.trades_view import TradesError
 
+        traced = _TRACE.match(path)
+        if traced is not None and traced.group(1) in self.export_server.trading:
+            # Расчёты и решения сигнала или сделки журнала контура (add-decision-trace-api).
+            what, ref = ("signal", traced.group(2)) if traced.group(2) is not None else ("trade", traced.group(3))
+            try:
+                self._json(HTTPStatus.OK, self.export_server.trading[traced.group(1)].trace(what, ref))
+            except TradesError as exc:
+                self._problem(exc.status, exc.code, exc.detail)
+            return True
         base, _, part = path.rpartition("/")
         trading = self.export_server.trading.get(base)
         if trading is None or part not in trading.parts:

@@ -254,6 +254,7 @@ false`.
 | `GET /api/v1/catalog/bindings/{id}` | привязка, `contours` — участие в составе и незакрытые сделки по каждому контуру, последние изменения |
 | `GET /api/v1/catalog/bindings/{id}/stats?from=&to=&run=` | статистика привязки по ступеням (2.24.0) |
 | `GET /api/v1/catalog/strategies/{name}/stats?from=&to=` | сводка стратегии по ступеням (2.24.0) |
+| `GET /api/v1/catalog/bindings/{id}/signals?stage=&run=&from=&to=&outcome=&limit=` | сигналы привязки на ступени и их судьба (2.25.0) |
 | `GET /api/v1/catalog/changes?binding=&instrument=&limit=&before=` | журнал изменений, новые первыми; `_links.earlier` — дальше |
 
 `ETag` — ревизия справочника (`If-Match` команд правки). `GET /api/v1/core` несёт `catalog` — ревизию,
@@ -466,6 +467,31 @@ false`.
 - Сделки до правки привязки (`filter`, `management`…) остаются в её цифрах;
   дневная комиссия Финама (`account_fees`) к привязке не относится и в
   цифры не входит.
+
+**Расчёты и решения (2.25.0, add-decision-trace-api).** Почему робот вошёл или
+не вошёл: шаги допуска каждого сигнала по трассам журнала (`calculations`).
+Только чтение; тикеров, внутренних `signal_id`/`trade_id` и секретов в ответах нет.
+
+- `GET /api/v1/catalog/bindings/{id}/signals` — сигналы BUY/SELL привязки на
+  ступени (`stage` — `history` по умолчанию, главный прогон, как у `…/stats`,
+  или `run`; `emulation`, `sandbox`, `account`, `finam`), новые первыми;
+  `from`/`to` — по времени сигнальной свечи, `outcome`, `limit` (1–500, 50).
+  Судьба (`outcome.code`): `trade` «Сделка», `filter` «Отсеял фильтр»,
+  `clusters` «Не пустили кластеры», `risk` «Не пустил риск», `other`
+  «Другое» — и точная причина `outcome.reason`. `counts` — судьбы всех
+  сигналов окна; пустая ступень — `status: empty` с причиной (`NO_RUNS`,
+  `RUN_ACTIVE`, `NO_JOURNAL`, `NOT_IN_CONTOUR`, `NO_SIGNALS`,
+  `NO_SIGNALS_IN_PERIOD`).
+- `GET /api/v1/{контур}/signals/{signal}`, `GET /api/v1/{контур}/trades/{trade}/trace`
+  и то же у `/api/v1/history/{run_id}` — `SignalTrace`: сигнал, судьба и шаги по
+  порядку записи (сигнал стратегии с условиями и свечами, допуск, фильтр,
+  кластеры, стоп и цели, цена входа, размер, издержки; у сделки — управление).
+  У шага — входные данные, правило словами (`rule`) и формула как записана,
+  только настоящие округления, результат, статус и причина словами.
+- `recorded: partial` — сигнал записан до 2.25.0: шага «Сигнал стратегии» нет,
+  судьба восстановлена по остальным шагам и сделке.
+- Ссылки: `_links.signals` у привязки справочника, `_links.trace` у карточек
+  `…/trades` и `…/positions`.
 
 ## Форматы
 

@@ -298,6 +298,8 @@ class CatalogView:
             return self.binding(query, parts[1], instruments, bindings), state.revision
         if parts[0] == "bindings" and len(parts) == 3 and parts[2] == "stats":
             return self.binding_stats(query, parts[1], instruments, bindings), state.revision
+        if parts[0] == "bindings" and len(parts) == 3 and parts[2] == "signals":
+            return self.binding_signals(query, parts[1], instruments, bindings), state.revision
         if parts[0] == "strategies" and len(parts) == 3 and parts[2] == "stats":
             return self.strategy_stats(query, parts[1], bindings), state.revision
         if parts == ["changes"]:
@@ -400,6 +402,18 @@ class CatalogView:
         where = self.where([found])[binding_id]
         card = self._binding_view(found, where, _active(instruments))
         return self.stats.binding(binding_id, card, where, query)
+
+    def binding_signals(self, query, binding_id: str, instruments, bindings) -> dict:
+        """Сигналы привязки на ступени и их судьба (add-decision-trace-api): «Расчёты и решения» паспорта."""
+        from src.bot.binding_signals import binding_signals
+
+        found = next((item for item in bindings if item.binding_id == binding_id), None)
+        if found is None:
+            raise _missing(f"Привязки {binding_id!r} нет в справочнике.")
+        where = self.where([found])[binding_id]
+        return binding_signals(binding_id=binding_id, card={"strategy": found.strategy, "timeframe": found.timeframe},
+                               where=where, trading=self._trading, titles=self.titles,
+                               history=self._history, query=query)
 
     def strategy_stats(self, query, name: str, bindings) -> dict:
         """Сводка стратегии по ступеням для витрины (add-binding-stats-api): сделки всех её привязок вместе."""
@@ -574,7 +588,8 @@ class CatalogView:
                                       management=profile_href(MANAGEMENT, item.management),
                                       filter=profile_href(FILTER, item.filter_profile),
                                       changes=_href(views.CATALOG_CHANGES, binding=item.binding_id),
-                                      stats=binding_href(item.binding_id) + "/stats"),
+                                      stats=binding_href(item.binding_id) + "/stats",
+                                      signals=binding_href(item.binding_id) + "/signals"),
                 "_actions": actions, "_disabled": disabled}
 
     def where(self, bindings: list[StoredBinding]) -> dict[str, dict[str, dict]]:

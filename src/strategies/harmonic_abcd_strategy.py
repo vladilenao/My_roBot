@@ -19,6 +19,7 @@ from src.strategies.registry import register
 from src.part_about import StrategyAbout
 from src.strategies.base_strategy import StrategyConfig
 from src.logging_setup import get_logger
+from src.strategies.evidence import SignalCondition, SignalEvidence, bar_iso, number, values
 
 log = get_logger(__name__)
 
@@ -31,6 +32,9 @@ PATTERN_COLUMNS = (
     "harmonic_d",
     "harmonic_time_available",
 )
+
+# Точки фигуры для доказательства сигнала (add-decision-trace-api): цена X и времена X, A, B, C через «|».
+EVIDENCE_COLUMNS = ("harmonic_x", "harmonic_points")
 
 DEFAULT_CONFIG = StrategyConfig(
     name="harmonic_abcd",
@@ -70,7 +74,7 @@ class HarmonicAbcdStrategy:
     def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         data = df.copy()
         data[SIGNAL_COLUMN] = 0
-        for column in PATTERN_COLUMNS:
+        for column in (*PATTERN_COLUMNS, *EVIDENCE_COLUMNS):
             data[column] = None
         col = data.columns.get_loc(SIGNAL_COLUMN)
 
@@ -106,6 +110,10 @@ class HarmonicAbcdStrategy:
                 pattern.c.price,
                 pattern.d_target,
                 confirmation_time,
+            )
+            data.loc[data.index[bar], list(EVIDENCE_COLUMNS)] = (
+                pattern.x.price,
+                "|".join(bar_iso(self._bar_time(df, index)) or "" for index in pattern_points),
             )
         # при конфликте лонг/шорт на одном баре приоритет у лонга (детерминизм)
         for bar, direction in sorted(events.items()):
@@ -154,7 +162,30 @@ class HarmonicAbcdStrategy:
             timeframe=timeframe,
             strategy_name=self.NAME,
             idea_references=references,
+            evidence=self._evidence(signal_type, price, bar_time, row, references),
         )
+
+    def _evidence(self, signal_type: SignalType, price: float, bar_time, row: pd.Series, references) -> SignalEvidence:
+        """Точки фигуры, цель D и бар подтверждения (add-decision-trace-api)."""
+        buy = signal_type is SignalType.BUY
+        times = str(row.get("harmonic_points") or "").split("|")
+        times = (times + [""] * 4)[:4]
+        prices = (number(row.get("harmonic_x")), references["a"], references["b"], references["c"])
+        conditions = [SignalCondition(name=name.lower(), title=f"точка {name} фигуры", met=True,
+                                      bar_time=at or None, values=values(price=(number(value), "price")))
+                      for name, at, value in zip(("X", "A", "B", "C"), times, prices, strict=True)]
+        c, d = references["c"], references["d"]
+        between = (c <= price < d) if buy else (d < price <= c)
+        conditions.append(SignalCondition(
+            name="confirmation", title=("закрытие не ниже C и ещё не у цели D" if buy
+                                        else "закрытие не выше C и ещё не у цели D"),
+            met=between, bar_time=bar_iso(bar_time),
+            values=values(close=(number(price), "price"), c=(number(c), "price"), d=(number(d), "price"))))
+        rule = (f"{'Покупка' if buy else 'Продажа'} по фигуре AB=CD: точки X, A, B, C в пропорциях Фибоначчи, "
+                f"после подтверждения точки C ({self._detector.right} свечи справа) вход от C в сторону цели D.")
+        return SignalEvidence(rule=rule, window=None, conditions=tuple(conditions), values=values(
+            price=(number(price), "price"), d_target=(number(d), "price"),
+            pattern=(references["pattern_id"].split(":")[0], "pattern")))
 
     @staticmethod
     def _references(row: pd.Series) -> dict[str, float | str]:
