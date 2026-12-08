@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly import core as core_module
 from src.assembly import recovery
 from src.assembly.contour_control import write_status
@@ -142,6 +143,7 @@ class TestCore:
             item.ticker: ContractMeta(item.ticker, 0.01, 1.0, 100.0, 100.0)
             for item in instruments if item.ticker == "SBER"})
         live = core_module.LiveCore.__new__(core_module.LiveCore)
+        live.catalog = BINDING_CATALOG
         live.state_dir = tmp_path
         live.client_provider = live.request_budget = None
         return live
@@ -230,7 +232,7 @@ class TestCoreStart:
         calls = {}
 
         class FakeCore:
-            def __init__(self, state_dir, client_provider):
+            def __init__(self, state_dir, client_provider, *, catalog=None):
                 self.early = SimpleNamespace(request_budget=None)
                 self.export_server = None
                 self.pulse = self.starter = None

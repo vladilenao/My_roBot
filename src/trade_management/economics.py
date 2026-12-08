@@ -76,7 +76,7 @@ def plan_economics(
         allocations = (
             allocate_target_quantities(
                 quantity, plan.targets,
-                retain_remainder_for_trailing=plan.profile.name == "atr_trend",
+                retain_remainder_for_trailing=plan.profile.kind == "atr_trend",
             ) if plan.targets else None
         )
         quantities = {} if allocations is None else {a.target_id: a.quantity for a in allocations.targets}

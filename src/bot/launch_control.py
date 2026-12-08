@@ -22,7 +22,7 @@ from pathlib import Path
 
 from src.bot import control_views as views
 from src.bot.launch import (
-    HISTORY_DEFAULT_PAUSE, MODE_EMULATION, MODE_HISTORY, SOURCE_API, Chosen, LaunchError, LaunchRequest, Rejection,
+    ALL, HISTORY_DEFAULT_PAUSE, MODE_EMULATION, MODE_HISTORY, SOURCE_API, Chosen, LaunchError, LaunchRequest, Rejection,
     RunConfigurationError, parse_instrument_tokens, parse_moment, validate_range,
 )
 from src.broker_contour.bindings import binding_brief, binding_catalog, instrument_bindings
@@ -36,7 +36,7 @@ CONTOUR_ID = "emulation"
 REPLY_TIMEOUT_SECS = 60.0
 TARGET_MODES = (views.MODE_ON, views.NO_ENTRIES, views.CLOSE_ALL)
 STOP_MODES = (views.NO_ENTRIES, views.CLOSE_ALL)
-_HISTORY_FIELDS = {"from", "to", "pause", "instruments"}
+_HISTORY_FIELDS = {"from", "to", "pause", "instruments", "drafts"}
 LOG_TAIL_DEFAULT = 200
 LOG_TAIL_MAX = 1000
 
@@ -71,8 +71,13 @@ def parse_target(body, expected: int | None = None) -> tuple[str, LaunchRequest 
         raise BadCommand("INVALID_REQUEST", f"Неизвестные поля: {', '.join(sorted(unknown))}.")
     if mode != views.MODE_ON:
         return mode, None
-    return mode, LaunchRequest(MODE_EMULATION, SOURCE_API, _tokens(body.get("instruments")),
-                               expected_revision=expected)
+    tokens = _tokens(body.get("instruments"))
+    if tokens != (ALL,):
+        # Состав эмуляции — активные привязки справочника (add-binding-catalog-emulation, design.md решение 8).
+        raise BadCommand("INVALID_REQUEST", "Состав эмуляции задаётся справочником: запуск — {\"mode\": \"on\"}; "
+                                            "инструмент исключают и возвращают командами /api/v1/emulation/instruments, "
+                                            "привязки — в /api/v1/catalog.")
+    return mode, LaunchRequest(MODE_EMULATION, SOURCE_API, tokens, expected_revision=expected)
 
 
 def parse_history(body) -> LaunchRequest:
@@ -93,7 +98,11 @@ def parse_history(body) -> LaunchRequest:
         start, end, pause = validate_range(parse_moment(start), parse_moment(end), pause)
     except (ValueError, RunConfigurationError) as exc:
         raise BadCommand("INVALID_REQUEST", str(exc)) from None
-    return LaunchRequest(MODE_HISTORY, SOURCE_API, tokens, start=start, end=end, pause=pause)
+    drafts = body.get("drafts", [])
+    if not isinstance(drafts, list) or any(not isinstance(item, str) or not item.strip() for item in drafts):
+        raise BadCommand("INVALID_REQUEST", "drafts — список id черновиков привязок.")
+    return LaunchRequest(MODE_HISTORY, SOURCE_API, tokens, start=start, end=end, pause=pause,
+                         drafts=tuple(dict.fromkeys(item.strip() for item in drafts)))
 
 
 def _tokens(raw) -> tuple[str, ...]:
@@ -159,7 +168,11 @@ def launch_request(command: str | None) -> dict | None:
         payload = json.loads(command) if command else None
     except ValueError:
         return None
-    if not isinstance(payload, dict) or not isinstance(payload.get("instruments"), list):
+    if not isinstance(payload, dict):
+        return None
+    if "instruments" not in payload and payload.get("mode") == views.MODE_ON:
+        return {"mode": views.MODE_ON}          # запуск по справочнику (add-binding-catalog-emulation)
+    if not isinstance(payload.get("instruments"), list):
         return None
     return {"mode": views.MODE_ON, "instruments": [str(item) for item in payload["instruments"]]}
 
@@ -182,10 +195,17 @@ class LaunchControl:
 
     def __init__(self, *, reply_timeout: float = REPLY_TIMEOUT_SECS, clock=None, core_state=None,
                  contour_dir: Path | None = None, log_file: str = "bot_debug.log",
-                 share_strategies: dict | None = None, future_strategies: dict | None = None) -> None:
+                 share_strategies: dict | None = None, future_strategies: dict | None = None,
+                 catalog=None, all_catalog=None) -> None:
         self._lock = threading.Lock()
-        # Привязки конфигурации — для ``bindings`` участников эмуляции (add-binding-profiles-api).
-        self._catalog = binding_catalog(share_strategies or {}, future_strategies or {})
+        # Привязки — для ``bindings`` участников эмуляции (add-binding-profiles-api); ``catalog`` — карточки
+        # текущей ревизии справочника робота (add-binding-catalog-edit), иначе словари снимка.
+        self._catalog = catalog if catalog is not None else binding_catalog(share_strategies or {},
+                                                                            future_strategies or {})
+        # Карточки привязок любого статуса (доводимые сделки черновика) и сверщик справочника — неразрешённые
+        # инструменты (add-binding-catalog-emulation).
+        self._all_catalog = all_catalog if all_catalog is not None else self._catalog
+        self.composer = None
         self._queue: queue.Queue[_Pending] = queue.Queue()
         self._reply_timeout = reply_timeout
         self._clock = clock or (lambda: datetime.now(timezone.utc))
@@ -254,19 +274,30 @@ class LaunchControl:
         status = self._status() if launched else None
         current = None if status is None else {
             "state": status.get("state"), "applied_revision": status.get("applied_generation"),
+            "catalog_revision": status.get("catalog_revision"),
             "open_positions": status.get("open_positions"), "pending_entries": status.get("pending_entries"),
             "last_tick_at": status.get("last_tick_at"), "core_link": status.get("core_link")}
+        changeable = "add-instruments" in actions
+        exclusions = self._exclusions()
+        if not exclusions:
+            # Возвращать нечего: состав задаёт справочник (add-binding-catalog-emulation, design.md решение 9).
+            actions = tuple(name for name in actions if name != "add-instruments")
         return {
             "state": state,
             "target": self._target(desired),
             "current": current,
             "launch": launch,
             "process": process,
-            "instruments": self._member_views(desired, status, chosen, "add-instruments" in actions),
+            "instruments": self._member_views(desired, status, chosen, changeable, exclusions),
+            "bindings": self._binding_views(desired, status, exclusions),
+            "exclusions": [{"type": item.instrument_type, "key": item.instrument_key, "mode": item.remove_mode,
+                            "since": item.created_at,
+                            "_actions": views.exclusion_action_list(item.instrument_key, changeable)}
+                           for item in exclusions],
             "_links": views.links(self=views.EMULATION, target=views.EMULATION_TARGET,
                                   instruments=views.EMULATION_INSTRUMENTS, log=views.EMULATION_LOG,
                                   **views.trading_links(views.EMULATION), account=views.EMULATION_ACCOUNT),
-            "_actions": views.emulation_action_list(actions),
+            "_actions": views.emulation_action_list(actions, [item.instrument_key for item in exclusions]),
         }
 
     def _actions_with(self, desired, ready: bool) -> tuple[str, ...]:
@@ -296,9 +327,66 @@ class LaunchControl:
             return f"contours/{CONTOUR_ID}"
         return f"{self._contour_dir.parent.name}/{self._contour_dir.name}"
 
-    def _member_views(self, desired, status, chosen, changeable: bool) -> list[dict]:
+    def _exclusions(self) -> tuple:
+        if self._core_state is None or not hasattr(self._core_state, "exclusions"):
+            return ()
+        return tuple(self._core_state.exclusions(CONTOUR_ID))
+
+    def _catalog_of(self, card: dict) -> dict | None:
+        """Инструмент справочника участника: по привязкам любого статуса, как торговля ищет привязки."""
+        found = instrument_bindings(card, self._all_catalog)
+        if not found:
+            return None
+        return {"type": found[0]["instrument_type"], "key": found[0]["instrument"]}
+
+    def _binding_views(self, desired, status, exclusions) -> list[dict]:
+        """Привязки эмуляции (add-binding-catalog-emulation, design.md решение 9): активные и доводимые."""
         members = () if desired is None else desired.members
         current = {item.get("key"): item.get("state") for item in (status or {}).get("members") or ()}
+        draining = [str(item) for item in (status or {}).get("draining_bindings") or ()]
+        owner: dict[str, object] = {}
+        for member in sorted(members, key=lambda item: not item.active):
+            for card in instrument_bindings(member.instrument, self._all_catalog):
+                owner.setdefault(card["id"], member)
+        unresolved = {} if self.composer is None else self.composer.unresolved()
+        excluded = {(item.instrument_type, item.instrument_key.upper()) for item in exclusions}
+        cards = list(self._catalog.values())
+        known = {card["id"] for card in cards}
+        cards += [self._all_catalog[item] for item in draining if item not in known and item in self._all_catalog]
+        views_ = []
+        for card in cards:
+            member = owner.get(card["id"])
+            ref = (card["instrument_type"], str(card["instrument"]).upper())
+            reason = next((text for (kind, key), text in unresolved.items() if (kind, key.upper()) == ref), None)
+            if card["id"] in draining:
+                state = "draining"
+            elif ref in excluded:
+                state = "excluded"
+            elif member is not None and member.active:
+                state = current.get(member.key) or "pending"
+            elif reason is not None:
+                state = "unresolved"
+            else:
+                state = "pending"
+            item = {**binding_brief(card), "instrument": {"type": card["instrument_type"], "key": card["instrument"]},
+                    "status": "active" if card["id"] in known else self._status_of(card["id"]),
+                    "member": None if member is None else member.name, "state": state}
+            if state == "unresolved":
+                item["reason"] = reason
+            if member is not None:
+                item["_links"] = views.links(indicators=views.binding_indicators_href(
+                    member.name, card["timeframe"], card["id"]))
+            views_.append(item)
+        return views_
+
+    def _status_of(self, binding_id: str) -> str | None:
+        status = getattr(self._all_catalog, "status", None)
+        return status(binding_id) if status is not None else None
+
+    def _member_views(self, desired, status, chosen, changeable: bool, exclusions=()) -> list[dict]:
+        members = () if desired is None else desired.members
+        current = {item.get("key"): item.get("state") for item in (status or {}).get("members") or ()}
+        excluded = {(item.instrument_type, item.instrument_key.upper()) for item in exclusions}
         if members:
             # Текущий целевой состав (add-contour-membership), а не состав запуска.
             items = [(member.name, member.instrument.get("instrument_type"), (member.chosen or {}).get("days_to_expiry"),
@@ -308,23 +396,30 @@ class LaunchControl:
             items = [(item.name, item.instrument_type, item.days_to_expiry, True, None, None,
                       {"name": item.name, "instrument_type": item.instrument_type, "family": item.family})
                      for item in chosen]
-        return [{
-            "name": name, "instrument_type": kind, "days_to_expiry": days,
-            "target": "active" if active else "removed", "remove_mode": remove_mode, "current": state,
-            "bindings": [{**binding_brief(item), "_links": views.links(
-                indicators=views.binding_indicators_href(name, item["timeframe"], item["id"]))}
-                for item in instrument_bindings(card, self._catalog)],
-            "_links": views.links(self=views.member_href(name)),
-            "_actions": views.member_action_list(name, views.member_actions(
-                changeable=changeable, active=active, remove_mode=remove_mode)),
-        } for name, kind, days, active, remove_mode, state, card in items]
+        result = []
+        for name, kind, days, active, remove_mode, state, card in items:
+            catalog = self._catalog_of(card)
+            is_excluded = catalog is not None and (catalog["type"], str(catalog["key"]).upper()) in excluded
+            result.append({
+                "name": name, "instrument_type": kind, "days_to_expiry": days,
+                "target": "active" if active else "removed", "remove_mode": remove_mode, "current": state,
+                "catalog": catalog,
+                "bindings": [{**binding_brief(item), "_links": views.links(
+                    indicators=views.binding_indicators_href(name, item["timeframe"], item["id"]))}
+                    for item in instrument_bindings(card, self._catalog)],
+                "_links": views.links(self=views.member_href(name)),
+                "_actions": views.member_action_list(name, views.member_actions(
+                    changeable=changeable, active=active, remove_mode=remove_mode, excluded=is_excluded)),
+            })
+        return result
 
     def members(self, revision: int | None = -1) -> dict:
         """``GET /api/v1/emulation/instruments`` и ответ команд состава; ``revision=None`` — итог ещё не известен."""
         view = self.emulation()
         if revision == -1:
             revision = None if view["target"] is None else view["target"]["revision"]
-        return {"revision": revision, "items": view["instruments"],
+        return {"revision": revision, "items": view["instruments"], "bindings": view["bindings"],
+                "exclusions": view["exclusions"],
                 "_links": views.links(self=views.EMULATION_INSTRUMENTS, emulation=views.EMULATION),
                 "_actions": [action for action in view["_actions"] if action["name"] == "add-instruments"]}
 
@@ -472,8 +567,8 @@ class LaunchControl:
                              "message": "Эмуляция останавливается и доживает сделки; дождитесь остановки "
                                         "или передайте mode = close_all."}
             return 409, {"code": "ALREADY_RUNNING",
-                         "message": "Эмуляция уже запускается или торгует; состав меняется через "
-                                    "/api/v1/emulation/instruments."}
+                         "message": "Эмуляция уже запускается или торгует; состав задаёт справочник, "
+                                    "исключения — /api/v1/emulation/instruments."}
         self._queue.put(pending)
         if pending.done.wait(self._reply_timeout) and pending.status != 202:
             return pending.status, pending.payload

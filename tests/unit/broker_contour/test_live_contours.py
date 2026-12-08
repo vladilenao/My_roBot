@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly.broker_supervisor import BrokerContourSupervisor
 from src.assembly.core_state import CoreStateStore, Member
 from src.broker_contour.contours import ACCOUNT_CONTOUR, FINAM_CONTOUR, LIVE_CONTOURS, SANDBOX_CONTOUR, live_contour
@@ -62,7 +63,8 @@ def test_status_kind_from_description_not_from_number(tmp_path):
     settings = BrokerContourSettings(
         contour_id="second", kind="account", broker="second", directory=tmp_path / "contours" / "second",
         core_db=tmp_path / "core.sqlite3", version="9.9.9", token=None, token_env="T", bot_token=None, bot_env="B",
-        channel_id=None, channel_env="C", reconcile_every_secs=0)
+        channel_id=None, channel_env="C", reconcile_every_secs=0,
+        catalog=BINDING_CATALOG)
     contour = BrokerContour(settings, session_factory=lambda: None, bus=EventBus(), stop=Stop(), pid=1)
     assert contour.run() == 2                                # без токена контур не стартует
     status = json.loads((tmp_path / "contours/second/status.json").read_text(encoding="utf-8"))

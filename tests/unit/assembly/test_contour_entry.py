@@ -7,8 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 import run
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly.process import contour_dir, write_launch
 from src.bot.run_session import StoppableRunSession
+from src.catalog.store import CatalogStore
 from src.runtime_lock import acquire_runtime_lock
 
 
@@ -16,6 +18,8 @@ from src.runtime_lock import acquire_runtime_lock
 def data_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "runtime_dir", lambda: tmp_path)
     monkeypatch.setattr(run, "setup_logging", lambda **kw: None)
+    # Справочник привязок в базе ядра (add-binding-catalog-store): его импортирует робот до запуска контура.
+    CatalogStore(tmp_path / "core.sqlite3").import_catalog(BINDING_CATALOG, source="robot.toml")
     monkeypatch.setattr("sys.stdin", io.StringIO(""))
     handlers = []
     monkeypatch.setattr("signal.signal", lambda sig, handler: handlers.append(handler))
@@ -37,7 +41,7 @@ def test_contour_runs_on_feed_with_launch_file(data_dir, monkeypatch):
     seen = {}
 
     class FakeServices:
-        def __init__(self, store, *, contour_id, data_dir, tracks_obligations, poll_seconds):
+        def __init__(self, store, *, contour_id, data_dir, tracks_obligations, catalog, poll_seconds):
             seen.update(contour_id=contour_id, data_dir=data_dir, store=store.path.name)
 
         def serve(self, demand):

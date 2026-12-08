@@ -12,7 +12,9 @@ import pytest
 from src.assembly.contour import _strategy_map
 from src.bot import indicators_view
 from src.bot.indicators_view import IndicatorsView
-from src.config import TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
+from src.config import TIMEFRAMES
+from tests.unit.catalog.support import MANAGEMENT_PROFILES as TRADE_MANAGEMENT_PROFILES
+from tests.unit.catalog.support import TRIPLE_SCREEN as TRIPLE_SCREEN_PARAMS
 from src.data.analysis_window import analysis_window
 from src.data.market_store import SOURCE_TBANK, MarketDataStore
 from src.history.warmup import binding_requirements

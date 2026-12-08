@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from src.assembly.core_state import CoreStateStore
 from src.broker_contour.bindings import binding_member, resolved
-from src.broker_contour.control import BrokerControl, assignment_index
+from src.broker_contour.control import BrokerControl
+from src.catalog import BindingCatalog
 from src.instruments.model import instrument_key
 from src.strategies.contracts import Assignment
 
@@ -65,7 +66,7 @@ def _control(tmp_path, *, busy=False):
     store = CoreStateStore(tmp_path / "core.sqlite3")
     stops, statuses, strategies = [], [], ({}, {})
     control = BrokerControl(core_db=tmp_path / "core.sqlite3", contour_id="sandbox",
-                            index=assignment_index({}, CONFIG), strategies=strategies, request_stop=stops.append,
+                            index=BindingCatalog.from_mappings({}, CONFIG).index(), strategies=strategies, request_stop=stops.append,
                             status=lambda **fields: statuses.append(fields), broker_busy=lambda: busy)
     manager, roster = FakeManager(), FakeRoster()
     return store, control, manager, roster, stops, statuses, strategies

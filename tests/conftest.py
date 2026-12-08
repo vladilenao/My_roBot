@@ -81,3 +81,10 @@ def _bundle_resources_reset():
     from src import bundle_resources
 
     bundle_resources.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process_catalog(monkeypatch):
+    """Снимок справочника процесса ``run.py`` (add-binding-catalog-store) не переходит из теста в тест:
+    вход робота или контура ставит его глобально, а тесты зовут их в одном процессе."""
+    monkeypatch.setattr("run._CATALOG", None)

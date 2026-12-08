@@ -8,6 +8,11 @@
 Любая незнакомая секция, незнакомый ключ, неверный тип или недопустимое
 значение приводят к ``ConfigError`` с указанием файла, чтобы ошибки конфига
 всплывали сразу, а не в момент торговли.
+
+Исключение — старые секции привязок и профилей ``[strategies]`` и ``[trade_management]``
+(add-binding-catalog-export): их источник теперь справочник в ``core.sqlite3``. Загрузка их не
+проверяет и не падает, а запоминает файл и имена секций (``LEGACY_KEY``) для однократного
+переноса при пустом справочнике и предупреждения.
 """
 
 from __future__ import annotations
@@ -17,21 +22,22 @@ import re
 import sys
 import tomllib
 from datetime import datetime, timezone
-from decimal import Decimal
 from math import isfinite
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 from src.data.ingestion_settings import SettingError, setting_names, validate_combination, validate_setting
-from src.clusters.settings import ClusterSettings, check_mode
+from src.catalog.legacy import LEGACY_ROOTS, legacy_sections
+from src.clusters.settings import ClusterSettings
 from src.trade_management.intraday_settings import IntradaySettings
-from src.decision.filters.triple_screen import TripleScreenParams, tf_hierarchy
 from src.events.types import EVENT_TYPE_NAMES
 from src.logging_setup import get_logger
 from src.instruments.futures import FAMILIES
 from src.broker_contour.contours import LIVE_CONTOURS
 
 CONFIG_FILENAME = "robot.toml"
+# Старые секции привязок и профилей последнего файла, где они есть: ``(путь, имена секций)``.
+LEGACY_KEY = "legacy_config"
 BUNDLED_FILENAME = "default.toml"
 
 # Маппинг секций TOML и их ключей на «плоские» ключи конфигурации.
@@ -84,13 +90,6 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "channels": "notifier_channels",
         "channel": "notifier",
     },
-    "strategies": {
-        "share": "share_strategies",
-        "future": "future_strategies",
-    },
-    "strategies.filter": {
-        "triple_screen": "triple_screen_params",
-    },
     # Секция целиком — одна таблица параметров кластерного фильтра.
     "clusters": {},
     "logging": {
@@ -115,9 +114,6 @@ _SECTIONS: dict[str, dict[str, str]] = {
         "intraday": "intraday",
         "contract_expiry_block_days": "contract_expiry_block_days",
         "contract_expiry_close_before_end_min": "contract_expiry_close_before_end_min",
-    },
-    "trade_management": {
-        "profiles": "trade_management_profiles",
     },
 }
 
@@ -156,9 +152,6 @@ _EXPECTED_TYPES: dict[str, type] = {
     "notifier_telegram_events": list,
     "notifier_telegram_request_timeout": int,
     "notifier_telegram_max_transport_attempts": int,
-    "share_strategies": dict,
-    "future_strategies": dict,
-    "triple_screen_params": dict,
     "clusters_params": dict,
     "logging_service_uid": str,
     "logging_file": str,
@@ -177,7 +170,6 @@ _EXPECTED_TYPES: dict[str, type] = {
     "risk_limits": dict,
     "directions": dict,
     "intraday": dict,
-    "trade_management_profiles": dict,
     "contract_expiry_block_days": int,
     "contract_expiry_close_before_end_min": int,
     "historical_rollover": dict,
@@ -196,18 +188,6 @@ _NOTIFIER_EVENT_KEYS = {"console": "notifier_console_events", "telegram": "notif
 # Ключи пишутся в плоские имена notifier_telegram_<ключ>.
 _NOTIFIER_TELEGRAM_EXTRA_KEYS = {"request_timeout", "max_transport_attempts"}
 
-# Таблица тикера в [strategies.*]: явные инлайн-привязки с устойчивым ID.
-_STRATEGY_TABLE_KEYS = {"strategies", "timeframe"}
-_STRATEGY_ENTRY_KEYS = {"id", "name", "management", "filter", "tf", "priority", "clusters"}
-_STOP_GEOMETRY_KEYS = frozenset(
-    {"min_stop_atr", "min_stop_ticks", "stop_beyond_bar", "max_stop_atr"}
-)
-_PROFILE_KEYS = {
-    "levels_rr": {"type", "buffer_ticks", "target_R", "shares", "max_adds", "add_fraction", "min_be_r"} | _STOP_GEOMETRY_KEYS,
-    "atr_trend": {"type", "atr_period", "initial_k", "trail_k", "target_R", "shares", "max_adds", "add_fraction", "advance_R"} | _STOP_GEOMETRY_KEYS,
-    "ma_cloud": {"type", "ma_fast_period", "ma_slow_period", "buffer_ticks", "max_adds", "add_fraction"} | _STOP_GEOMETRY_KEYS,
-    "pattern_targets": {"type", "buffer_ticks", "fractions_to_D", "shares", "max_adds", "add_fraction", "min_be_r"} | _STOP_GEOMETRY_KEYS,
-}
 _LEGACY_RISK_KEYS = frozenset({"trade_pct", "instrument_pct", "groups"})
 _RISK_DEFAULTS = {
     "portfolio_pct": 2.0,
@@ -221,7 +201,6 @@ _RISK_DEFAULTS = {
 }
 _RISK_LIMIT_KEYS = set(_RISK_DEFAULTS) | {"max_qty", "slippage_tolerance", "commission_pct"}
 _ALLOWED_DIRECTIONS = frozenset({"long", "short"})
-_PATTERN_STRATEGIES = {"harmonic_abcd"}
 
 
 class ConfigError(RuntimeError):
@@ -252,86 +231,6 @@ def _type_name(expected: type | tuple) -> str:
     )
 
 
-def _validate_strategy_entry(item: Any, ticker: str, path: Path) -> None:
-    """Проверка одной явной привязки стратегии."""
-    if isinstance(item, str):
-        raise ConfigError(f"{path}: привязка стратегии для {ticker!r} должна быть инлайн-таблицей с id и management")
-    if not isinstance(item, dict):
-        raise ConfigError(
-            f"{path}: элемент strategies для {ticker!r} должен быть инлайн-таблицей, получено {type(item).__name__}"
-        )
-    unknown = set(item) - _STRATEGY_ENTRY_KEYS
-    if unknown:
-        raise ConfigError(
-            f"{path}: привязка стратегии для {ticker!r}: незнакомые ключи "
-            f"{sorted(unknown)}; допустимые: {sorted(_STRATEGY_ENTRY_KEYS)}"
-        )
-    for required in ("id", "name", "management"):
-        if not isinstance(item.get(required), str) or not item[required]:
-            raise ConfigError(
-                f"{path}: привязка стратегии для {ticker!r} требует непустой строковый ключ {required!r}"
-            )
-    if "priority" in item and (not isinstance(item["priority"], int) or isinstance(item["priority"], bool)):
-        raise ConfigError(
-            f"{path}: привязка стратегии для {ticker!r}: ключ 'priority' должен быть целым числом"
-        )
-    if "filter" in item and not isinstance(item["filter"], str):
-        raise ConfigError(
-            f"{path}: привязка стратегии для {ticker!r}: ключ 'filter' "
-            f"должен быть строкой"
-        )
-    if "tf" in item and not isinstance(item["tf"], str):
-        raise ConfigError(
-            f"{path}: привязка стратегии для {ticker!r}: ключ 'tf' "
-            f"должен быть строкой"
-        )
-    if "clusters" in item:
-        try:
-            check_mode(item["clusters"])
-        except ValueError as exc:
-            raise ConfigError(f"{path}: привязка {item['id']!r}: {exc}") from None
-
-
-def _validate_strategies(value: dict, key: str, path: Path) -> dict[str, dict]:
-    """Проверка словаря привязок и нормализация таблиц тикеров.
-
-    Возвращает ``{тикер: {"strategies": [...], "timeframe": str | None}}``.
-    Допустимость значений таймфрейма проверяется доменом (``src.config``)
-    по словарю TIMEFRAMES — загрузчик отвечает только за форму.
-    """
-    unwrapped: dict[str, dict] = {}
-    for ticker, table in value.items():
-        if not isinstance(table, dict):
-            raise ConfigError(
-                f"{path}: [{key}] привязка для {ticker!r} должна быть таблицей "
-                f"с ключом 'strategies'; плоский список более не поддерживается"
-            )
-        unknown = set(table) - _STRATEGY_TABLE_KEYS
-        if unknown:
-            raise ConfigError(
-                f"{path}: [{key}.{ticker}] незнакомые ключи {sorted(unknown)}; "
-                f"допустимые: {sorted(_STRATEGY_TABLE_KEYS)}"
-            )
-        strategies = table.get("strategies")
-        if strategies is None:
-            raise ConfigError(
-                f"{path}: [{key}.{ticker}] отсутствует обязательный ключ 'strategies'"
-            )
-        if not isinstance(strategies, list):
-            raise ConfigError(
-                f"{path}: [{key}.{ticker}] strategies должен быть массивом"
-            )
-        timeframe = table.get("timeframe")
-        if timeframe is not None and not isinstance(timeframe, str):
-            raise ConfigError(
-                f"{path}: [{key}.{ticker}] timeframe должен быть строкой"
-            )
-        for item in strategies:
-            _validate_strategy_entry(item, ticker, path)
-        unwrapped[ticker] = {"strategies": strategies, "timeframe": timeframe}
-    return unwrapped
-
-
 def _finite_number(value: Any, key: str, path: Path, *, positive: bool = False, non_negative: bool = False) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
         raise ConfigError(f"{path}: {key} должен быть конечным числом")
@@ -339,101 +238,6 @@ def _finite_number(value: Any, key: str, path: Path, *, positive: bool = False, 
         raise ConfigError(f"{path}: {key} должен быть > 0")
     if non_negative and value < 0:
         raise ConfigError(f"{path}: {key} должен быть >= 0")
-
-
-def _validate_shares(value: Any, key: str, path: Path, count: int | None = None) -> None:
-    if not isinstance(value, list) or not value or (count is not None and len(value) != count):
-        raise ConfigError(f"{path}: {key} должен быть непустым списком корректной длины")
-    for share in value:
-        _finite_number(share, key, path, positive=True)
-        if share > 1:
-            raise ConfigError(f"{path}: {key} должен содержать доли в (0, 1]")
-    if sum((Decimal(str(item)) for item in value), Decimal(0)) > 1:
-        raise ConfigError(f"{path}: {key} не должен давать сумму больше 1")
-
-
-def _validate_profile_parameters(name: str, value: dict[str, Any], path: Path) -> None:
-    allowed = _PROFILE_KEYS.get(name)
-    if allowed is None:
-        raise ConfigError(f"{path}: неизвестный профиль управления {name!r}")
-    unknown = set(value) - allowed
-    if unknown:
-        raise ConfigError(f"{path}: [trade_management.profiles.{name}] незнакомые ключи {sorted(unknown)}")
-    if value.get("type") != name:
-        raise ConfigError(f"{path}: [trade_management.profiles.{name}] ключ 'type' должен быть {name!r}")
-    for key in ("buffer_ticks", "max_adds", "atr_period", "ma_fast_period", "ma_slow_period"):
-        if key in value and (isinstance(value[key], bool) or not isinstance(value[key], int) or value[key] < (1 if key.endswith("period") else 0)):
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] {key} должен быть корректным целым числом")
-    for key in ("initial_k", "trail_k", "tp1_R", "add_fraction", "advance_R", "tp1_share"):
-        if key in value:
-            _finite_number(value[key], f"[trade_management.profiles.{name}] {key}", path, positive=True)
-            if key.endswith("share") or key == "add_fraction":
-                if value[key] > 1:
-                    raise ConfigError(f"{path}: [trade_management.profiles.{name}] {key} должен быть в (0, 1]")
-    if name in {"levels_rr", "pattern_targets"}:
-        value.setdefault("min_be_r", 1.5)
-        _finite_number(value["min_be_r"], f"[trade_management.profiles.{name}] min_be_r", path, non_negative=True)
-    if name in {"levels_rr", "atr_trend"}:
-        targets = value.get("target_R")
-        if not isinstance(targets, list) or not targets:
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] target_R должен быть непустым списком")
-        for target in targets:
-            _finite_number(target, f"[trade_management.profiles.{name}] target_R", path, positive=True)
-        if any(right <= left for left, right in zip(targets, targets[1:])):
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] target_R должен возрастать")
-        _validate_shares(value.get("shares"), f"[trade_management.profiles.{name}] shares", path, len(targets))
-        if name == "atr_trend" and sum((Decimal(str(x)) for x in value["shares"]), Decimal(0)) >= 1:
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] shares должна оставлять остаток под трейлинг (сумма < 1)")
-    if name == "pattern_targets":
-        fractions = value.get("fractions_to_D")
-        if not isinstance(fractions, list) or len(fractions) != 2:
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] fractions_to_D должен содержать две доли")
-        for fraction in fractions:
-            _finite_number(fraction, f"[trade_management.profiles.{name}] fractions_to_D", path, positive=True)
-            if fraction > 1:
-                raise ConfigError(f"{path}: [trade_management.profiles.{name}] fractions_to_D должен быть в (0, 1]")
-        if fractions[0] >= fractions[1]:
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] fractions_to_D должен возрастать")
-        _validate_shares(value.get("shares"), f"[trade_management.profiles.{name}] shares", path, 2)
-    if name == "atr_trend" and "atr_period" not in value:
-        raise ConfigError(f"{path}: [trade_management.profiles.{name}] atr_period задаёт необходимый прогрев")
-    if name == "ma_cloud":
-        fast, slow = value.get("ma_fast_period"), value.get("ma_slow_period")
-        if fast is None or slow is None or fast >= slow:
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] требует ma_fast_period < ma_slow_period для прогрева")
-    _validate_stop_geometry(name, value, path)
-
-
-def _validate_stop_geometry(name: str, value: dict[str, Any], path: Path) -> None:
-    """Общие границы стоп-геометрии: неотрицательные числа, целые тики, согласованный потолок.
-
-    Потолок уже пола быть не может: иначе правило применяло бы две несовместимые
-    границы и итоговое расстояние зависело бы от порядка их применения.
-    """
-    where = f"[trade_management.profiles.{name}]"
-    for key in ("min_stop_atr", "stop_beyond_bar", "max_stop_atr"):
-        if key in value:
-            _finite_number(value[key], f"{where} {key}", path, non_negative=True)
-    if "min_stop_ticks" in value:
-        ticks = value["min_stop_ticks"]
-        if isinstance(ticks, bool) or not isinstance(ticks, int) or ticks < 0:
-            raise ConfigError(f"{path}: {where} min_stop_ticks должен быть целым числом >= 0")
-    min_stop_atr, max_stop_atr = value.get("min_stop_atr"), value.get("max_stop_atr")
-    if max_stop_atr is not None and min_stop_atr is not None and max_stop_atr < min_stop_atr:
-        raise ConfigError(
-            f"{path}: {where} max_stop_atr ({max_stop_atr}) не может быть меньше "
-            f"min_stop_atr ({min_stop_atr})"
-        )
-
-
-def _validate_trade_management_profiles(value: dict, path: Path) -> dict[str, dict]:
-    if not isinstance(value, dict):
-        raise ConfigError(f"{path}: [trade_management.profiles] должна быть таблицей")
-    for name, parameters in value.items():
-        if not isinstance(parameters, dict):
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] должна быть таблицей")
-        _validate_profile_parameters(name, parameters, path)
-    return value
 
 
 def _commission_pct(value: Any, where: str, path: Path) -> None:
@@ -498,36 +302,12 @@ def _reject_legacy_risk_keys(value: Mapping[str, Any], path: Path) -> None:
         )
 
 
-def _merge_management_tables(flat: dict[str, Any], inherited: Mapping[str, Any], path: Path) -> None:
-    """Нормализовать явную форму целей до наложения дефолтов предыдущего слоя."""
+def _merge_risk_limits(flat: dict[str, Any], inherited: Mapping[str, Any], path: Path) -> None:
+    """``[trading.risk_limits]`` сливается по ключам с предыдущим слоем (вшитые дефолты)."""
     risk = flat.get("risk_limits")
     if isinstance(risk, dict):
         _reject_legacy_risk_keys(risk, path)
         flat["risk_limits"] = {**inherited.get("risk_limits", {}), **risk}
-    profiles = flat.get("trade_management_profiles")
-    if not isinstance(profiles, dict):
-        return
-    merged = dict(inherited.get("trade_management_profiles", {}))
-    for name, supplied in profiles.items():
-        if not isinstance(supplied, dict):
-            raise ConfigError(f"{path}: [trade_management.profiles.{name}] должна быть таблицей")
-        supplied = dict(supplied)
-        if name == "atr_trend":
-            old_keys = set(supplied) & {"tp1_R", "tp1_share"}
-            new_keys = set(supplied) & {"target_R", "shares"}
-            if old_keys and new_keys:
-                raise ConfigError(f"{path}: [trade_management.profiles.{name}] конфликт target_R/shares и tp1_R/tp1_share")
-            if old_keys:
-                if len(old_keys) != 2:
-                    raise ConfigError(f"{path}: [trade_management.profiles.{name}] задайте полную пару tp1_R и tp1_share")
-                supplied["target_R"] = [supplied.pop("tp1_R")]
-                supplied["shares"] = [supplied.pop("tp1_share")]
-        parameters = {**merged.get(name, {}), **supplied}
-        if name == "atr_trend":
-            parameters.setdefault("target_R", [1.0, 2.0])
-            parameters.setdefault("shares", [0.25, 0.25])
-        merged[name] = parameters
-    flat["trade_management_profiles"] = merged
 
 
 def _validate_notifier_key(key: str, value: Any, path: Path) -> list[str]:
@@ -645,18 +425,12 @@ def _validate(flat: dict[str, Any], path: Path) -> dict[str, Any]:
                 f"{path}: [market_structure] redis_db должен быть целым числом >= 0, "
                 f"получено {value!r}"
             )
-        if key == "triple_screen_params":
-            cleaned[key] = _validate_triple_screen_params(value, path)
-            continue
         if key == "clusters_params":
             try:
                 ClusterSettings.from_config(value)
             except (TypeError, ValueError) as exc:
                 raise ConfigError(f"{path}: [clusters] {exc}") from None
             cleaned[key] = dict(value)
-            continue
-        if key == "trade_management_profiles":
-            cleaned[key] = _validate_trade_management_profiles(value, path)
             continue
         if key == "risk_limits":
             cleaned[key] = _validate_risk_limits(value, path)
@@ -722,8 +496,6 @@ def _validate(flat: dict[str, Any], path: Path) -> dict[str, Any]:
             raise ConfigError(
                 f"{path}: [trading] contract_expiry_close_before_end_min должен быть неотрицательным целым числом"
             )
-        if expected is dict:
-            value = _validate_strategies(value, key, path)
         cleaned[key] = value
     return cleaned
 
@@ -848,57 +620,6 @@ def _validate_clearing_times(value: Any, path: Path) -> None:
             )
 
 
-def _validate_triple_screen_params(value: Any, path: Path) -> dict[str, Any]:
-    """Проверка секции `[strategies.filter.triple_screen]`: строгие ключи и типы."""
-    if not isinstance(value, dict):
-        raise ConfigError(
-            f"{path}: [strategies.filter.triple_screen] должна быть таблицей"
-        )
-    non_int = {
-        key: val
-        for key, val in value.items()
-        if isinstance(val, bool) or not isinstance(val, int)
-    }
-    if non_int:
-        raise ConfigError(
-            f"{path}: [strategies.filter.triple_screen] ключи "
-            f"{sorted(non_int)} должны быть целыми числами"
-        )
-    try:
-        TripleScreenParams.from_config(dict(value))
-    except ValueError as exc:
-        raise ConfigError(
-            f"{path}: [strategies.filter.triple_screen] {exc}"
-        ) from exc
-    return dict(value)
-
-
-def validate_triple_screen_hierarchy(
-    bindings: Mapping[str, list[Any]],
-    multiplier: int,
-    ladder: Sequence[str],
-    path: Path,
-) -> None:
-    """Проверка иерархии ТФ привязок с профилем `triple_screen` (дефолты Элдера).
-
-    Для каждой привязки ``filter = "triple_screen"`` вычисляется ``tf_hierarchy``;
-    при выходе шага множителя за пределы лестницы ``TIMEFRAMES`` — ``ConfigError``
-    с указанием привязки.
-    """
-    for ticker, items in bindings.items():
-        for item in items:
-            if getattr(item, "filter_profile", None) != "triple_screen":
-                continue
-            try:
-                tf_hierarchy(item.timeframe, multiplier, ladder)
-            except ValueError as exc:
-                raise ConfigError(
-                    f"{path}: привязка {ticker!r} (стратегия {item.strategy}, "
-                    f"таймфрейм {item.timeframe!r}) несовместима с профилем "
-                    f"triple_screen: {exc}"
-                ) from exc
-
-
 def _parse_notifier_subsection(
     name: str, value: Any, path: Path
 ) -> tuple[str, dict[str, Any]]:
@@ -968,7 +689,12 @@ def _parse(path: Path, inherited: Mapping[str, Any] | None = None) -> dict[str, 
         raise ConfigError(f"{path}: ошибка синтаксиса TOML: {exc}") from exc
 
     flat: dict[str, Any] = {}
+    # Привязки и профили — справочник в core.sqlite3 (add-binding-catalog-export): старые секции не проверяются
+    # и не роняют загрузку, их имена — для однократного переноса и предупреждения.
+    legacy = legacy_sections(data)
     for section, mapping in data.items():
+        if section in LEGACY_ROOTS:
+            continue
         if section not in _SECTIONS:
             raise ConfigError(
                 f"{path}: незнакомая секция [{section}]; "
@@ -997,9 +723,6 @@ def _parse(path: Path, inherited: Mapping[str, Any] | None = None) -> dict[str, 
                 flat[target] = value.get("events")
                 flat.update(extra)
                 continue
-            if key == "filter" and section == "strategies":
-                flat["triple_screen_params"] = _parse_triple_screen_section(value, path)
-                continue
             target = allowed_keys.get(key)
             if target is None:
                 raise ConfigError(
@@ -1008,8 +731,11 @@ def _parse(path: Path, inherited: Mapping[str, Any] | None = None) -> dict[str, 
                 )
             flat[target] = value
     _normalize_notifier_channels(flat, path)
-    _merge_management_tables(flat, inherited or {}, path)
-    return _validate(flat, path)
+    _merge_risk_limits(flat, inherited or {}, path)
+    cleaned = _validate(flat, path)
+    if legacy:
+        cleaned[LEGACY_KEY] = (path, tuple(legacy))
+    return cleaned
 
 
 def _validate_combined_config(config: Mapping[str, Any], path: Path) -> None:
@@ -1028,33 +754,10 @@ def _validate_combined_config(config: Mapping[str, Any], path: Path) -> None:
     if timeout <= beat:
         raise ConfigError(f"{path}: [contours] heartbeat_timeout_secs ({timeout}) должен быть больше "
                           f"heartbeat_secs ({beat})")
-    assignment_ids: set[str] = set()
     floor = config.get("contract_expiry_block_days", 2)
     for family, settings in config.get("historical_rollover", {}).get("families", {}).items():
         if settings.get("lead_days", floor) < floor:
             raise ConfigError(f"{path}: [historical.rollover.families.{family}] lead_days не может быть меньше contract_expiry_block_days ({floor})")
-    assignments: list[dict[str, Any]] = []
-    for source in ("share_strategies", "future_strategies"):
-        for table in config.get(source, {}).values():
-            if not isinstance(table, dict) or not isinstance(table.get("strategies"), list):
-                continue
-            for assignment in table["strategies"]:
-                if not isinstance(assignment, dict):
-                    continue
-                assignment_id = assignment["id"]
-                if assignment_id in assignment_ids:
-                    raise ConfigError(f"{path}: повторяющийся id привязки {assignment_id!r}")
-                assignment_ids.add(assignment_id)
-                assignments.append(assignment)
-
-    profiles = config.get("trade_management_profiles")
-    if profiles is not None:
-        for assignment in assignments:
-            management = assignment["management"]
-            if management not in profiles:
-                raise ConfigError(f"{path}: привязка {assignment['id']!r} ссылается на неизвестный management {management!r}")
-            if profiles[management]["type"] == "pattern_targets" and assignment["name"] not in _PATTERN_STRATEGIES:
-                raise ConfigError(f"{path}: привязка {assignment['id']!r}: pattern_targets несовместим со стратегией {assignment['name']!r}")
 
     database_file = config.get("database_file")
     if database_file is not None:
@@ -1158,28 +861,6 @@ def _parse_contour_section(kind: str, value: Any, path: Path) -> dict[str, Any]:
     return {f"contours_{kind}_{key}": item for key, item in value.items()}
 
 
-def _parse_triple_screen_section(value: Any, path: Path) -> dict[str, Any]:
-    """Извлечение таблицы `[strategies.filter.triple_screen]` из вложенной секции."""
-    if not isinstance(value, dict):
-        raise ConfigError(
-            f"{path}: [strategies.filter] должна быть таблицей с секцией triple_screen"
-        )
-    unknown = set(value) - {"triple_screen"}
-    if unknown:
-        raise ConfigError(
-            f"{path}: [strategies.filter] незнакомые секции {sorted(unknown)}; "
-            f"допустимые: ['triple_screen']"
-        )
-    params = value.get("triple_screen")
-    if params is None:
-        return {}
-    if not isinstance(params, dict):
-        raise ConfigError(
-            f"{path}: [strategies.filter.triple_screen] должна быть таблицей"
-        )
-    return dict(params)
-
-
 def _candidate_files(
     config_file: str | os.PathLike | None = None,
     bundled_file: str | os.PathLike | None = None,
@@ -1220,6 +901,7 @@ def load_config(
     """
     result: dict[str, Any] = dict(defaults or {})
     explicit: set[str] = set()
+    result.pop(LEGACY_KEY, None)
     for path in _candidate_files(config_file, bundled_file):
         if not path.is_file():
             continue

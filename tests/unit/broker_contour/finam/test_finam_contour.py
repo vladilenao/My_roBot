@@ -12,6 +12,7 @@ import threading
 from contextlib import contextmanager
 from decimal import Decimal
 
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.broker_contour.finam.session import adapter
 from src.broker_contour.finam.transport import FinamTransport
 from src.broker_contour.fingerprint import fingerprint_of
@@ -36,7 +37,7 @@ def _settings(tmp_path) -> BrokerContourSettings:
         directory=tmp_path / "contours" / "finam", core_db=tmp_path / "core.sqlite3", version="9.9.9", token=SECRET,
         token_env="FINAM_SECRET_TOKEN", account_id=ACCOUNT_ID, account_id_env="FINAM_ACCOUNT_ID", bot_token=BOT_TOKEN,
         bot_env="TELEGRAM_FINAM_BOT_TOKEN", channel_id=CHANNEL, channel_env="TELEGRAM_FINAM_CHANNEL_ID",
-        reconcile_every_secs=0, step_secs=0.02)
+        reconcile_every_secs=0, catalog=BINDING_CATALOG, step_secs=0.02)
 
 
 def _factory(fake):

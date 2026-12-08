@@ -9,6 +9,7 @@ import pytest
 
 import run
 from src.assembly import contour, core
+from src.catalog import BindingCatalog
 from src.bot import TradingBot
 from src.bot.live_analysis import LiveAnalysis
 from src.data.cache import MarketDataCache
@@ -66,7 +67,8 @@ def test_draining_obligation_keeps_old_uid_and_new_warmup_does_not_move_executio
         execution_bar_boundaries=lambda: {"old": (datetime(2026, 10, 12, 11, 0, tzinfo=timezone.utc), False)})
     monkeypatch.setattr(core.LiveMarketDataPoller, "start", lambda self: None)
     runtime = SimpleNamespace(storage=storage, contract_lifecycle=lifecycle)
-    core._start_live_ingestion(cache, contour.build_demand(runtime, [new], cache), None)
+    core._start_live_ingestion(cache, contour.build_demand(runtime, [new], cache, BindingCatalog()), None,
+                               timeframes=["1m"])
     needs = {(key[0], key[2]) for key, _, _ in cache.live_needs()}
     assert needs == {("old", "15m"), ("old", "1m")}  # старая 1m остаётся до terminal obligations
     assert set(cache._pending_execution_lower) == {"old"}  # новый UID не получает исполнения
@@ -129,8 +131,10 @@ def test_notify_only_live_uses_same_ingestion_and_stream_without_factory_falls_b
     started = []
     monkeypatch.setattr(core.LiveMarketDataPoller, "start", lambda self: started.append(self))
     monkeypatch.setattr(core, "MARKET_DATA_SETTINGS", MarketDataSettings(live_transport="stream"))
-    demand = contour.build_demand(contour._Runtime(), [Instrument("SBER", "SBER", "share", "SBER", "u")], cache)
-    poller, _ = core._start_live_ingestion(cache, demand, SimpleNamespace(client_context=lambda token=None: None))
+    demand = contour.build_demand(contour._Runtime(), [Instrument("SBER", "SBER", "share", "SBER", "u")], cache,
+                                  BindingCatalog())
+    poller, _ = core._start_live_ingestion(cache, demand, SimpleNamespace(client_context=lambda token=None: None),
+                                           timeframes=["1m"])
     assert started == [poller]
     assert poller._stream is None and poller._worker is not None
     assert "используется polling" in caplog.text

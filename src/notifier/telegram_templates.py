@@ -198,6 +198,15 @@ def _money(value) -> str:
     return text.replace(",", " ") + " ₽"
 
 
+def catalog_change_text(event) -> str:
+    """Правка привязки состава в справочнике (add-binding-catalog-edit): ревизия и изменённые поля."""
+    before, after = event.get("revision_before"), event.get("revision_after")
+    revision = f" — ревизия {before} → {after}" if before is not None and after is not None else \
+        f" — ревизия справочника {event.get('catalog_revision')}"
+    changes = "; ".join(str(item) for item in event.get("changes") or ()) or "настройки изменены"
+    return f"Справочник: привязка {event.get('binding')}{revision}: {changes}"
+
+
 def render_broker_account(event) -> str:
     """Сообщение контура на брокере (add-sandbox-contour): старт, сверка, остановка."""
     title = CONTOUR_TITLES.get(event.get("contour"), escape(str(event.get("contour"))).upper())
@@ -266,6 +275,9 @@ def render_broker_account(event) -> str:
         why = "новый торговый день" if event.get("reason") == "new-day" else "командой сброса"
         lines = [f"<b>{title} · Предохранитель снят: {GUARD_TITLES.get(guard, escape(str(guard)))}</b>",
                  f"Причина: {why}. Новые входы разрешены."]
+    elif kind == "catalog_changed":
+        lines = [f"<b>{title} · Правка привязки</b>", escape(catalog_change_text(event)),
+                 "Действует на новые входы; открытые сделки идут по своему плану."]
     elif kind == "reconcile_cleared":
         lines = [f"<b>{title} · Расхождение устранено</b>", f"Счёт {account} совпадает с журналом контура."]
         if event.get("unfrozen"):

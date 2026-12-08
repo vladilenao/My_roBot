@@ -24,8 +24,13 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from src.catalog.store import ensure_schema as ensure_catalog_schema
+
 CORE_DATABASE_FILE = "core.sqlite3"
-SCHEMA_VERSION = 1
+# 2 — справочник инструментов и привязок (add-binding-catalog-store): таблицы catalog_* и history_runs.catalog_json.
+# 3 — исключения состава эмуляции (add-binding-catalog-emulation): таблица contour_exclusions.
+# 4 — профили управления и фильтры (add-binding-catalog-profiles): catalog_profiles, сущности журнала профилей.
+SCHEMA_VERSION = 4
 NO_ENTRIES = "no_entries"
 CLOSE_ALL = "close_all"
 STOP_MODES = (NO_ENTRIES, CLOSE_ALL)
@@ -136,6 +141,8 @@ class HistoryRun:
     market_data_sync: dict | None = None
     # Связки прогона на момент постановки (add-history-preflight-api); у прежних строк — None.
     bindings: list | None = None
+    # Снимок справочника на момент постановки (add-binding-catalog-store, ``catalog_payload``); у прежних — None.
+    catalog: dict | None = None
 
     @property
     def active(self) -> bool:
@@ -149,7 +156,7 @@ def _history_run(row) -> HistoryRun | None:
                       row["accepted_at"], row["started_at"], row["finished_at"], row["pid"], row["exit_code"],
                       row["reason"], bool(row["stop_requested"]),
                       None if row["sync_json"] is None else json.loads(row["sync_json"]),
-                      _json_or_none(row, "bindings_json"))
+                      _json_or_none(row, "bindings_json"), _json_or_none(row, "catalog_json"))
 
 
 def _json_or_none(row, column: str):
@@ -194,6 +201,24 @@ class Member:
         if self.chosen and self.chosen.get("name"):
             return self.chosen["name"]
         return self.instrument.get("short_name") or self.instrument.get("ticker") or self.key
+
+
+@dataclass(frozen=True)
+class Exclusion:
+    """Инструмент справочника, исключённый из состава контура (add-binding-catalog-emulation, design.md решение 5).
+
+    ``instrument_type`` и ``instrument_key`` — как в справочнике (акция — тикер, фьючерс — семейство);
+    ``remove_mode`` — режим, с которым снят его участник.
+    """
+
+    instrument_type: str
+    instrument_key: str
+    remove_mode: str = NO_ENTRIES
+    created_at: str | None = None
+
+    @property
+    def ref(self) -> tuple[str, str]:
+        return self.instrument_type, self.instrument_key
 
 
 @dataclass(frozen=True)
@@ -262,6 +287,16 @@ def _members(conn, contour_id) -> tuple:
     return tuple(_member(row) for row in rows)
 
 
+def _exclusions(conn, contour_id) -> tuple:
+    try:
+        rows = conn.execute("SELECT * FROM contour_exclusions WHERE contour_id=? ORDER BY rowid",
+                            (contour_id,)).fetchall()
+    except sqlite3.OperationalError:
+        return ()  # база ядра до add-binding-catalog-emulation
+    return tuple(Exclusion(row["instrument_type"], row["instrument_key"], row["remove_mode"], row["created_at"])
+                 for row in rows)
+
+
 def _desired(conn, row) -> Desired | None:
     if row is None:
         return None
@@ -279,6 +314,43 @@ def read_desired(path: Path, contour_id: str) -> Desired | None:
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as conn:
         conn.row_factory = sqlite3.Row
         return _desired(conn, conn.execute("SELECT * FROM contours WHERE contour_id=?", (contour_id,)).fetchone())
+
+
+class CatalogStatusRefused(Exception):
+    """Привязки состава — черновик или в архиве справочника (add-binding-catalog-edit): состав не меняется."""
+
+    def __init__(self, refused: list[tuple[str, str]]) -> None:
+        super().__init__("; ".join(f"{key}: {reason}" for key, reason in refused))
+        self.refused = refused
+
+
+_STATUS_REASONS = {"draft": "Привязка — черновик: в состав контура на брокере входят только активные.",
+                   "archived": "Привязка в архиве справочника."}
+
+
+def _catalog_refusals(conn, keys) -> list[tuple[str, str]]:
+    """Добавляемые привязки не в статусе ``active`` справочника — в той же транзакции, что состав.
+
+    Строки справочника нет (справочника нет, тестовая база) — решает снимок управления, как до К2.
+    """
+    refused = []
+    for key in keys:
+        try:
+            row = conn.execute("SELECT status FROM catalog_bindings WHERE binding_id=?", (key,)).fetchone()
+        except sqlite3.OperationalError:
+            return []
+        if row is not None and row[0] != "active":
+            refused.append((key, _STATUS_REASONS.get(row[0], f"Привязка в статусе {row[0]}.")))
+    return refused
+
+
+def members_in(conn) -> dict[str, tuple]:
+    """Составы всех контуров тем же соединением (add-binding-catalog-edit): проверка справочника в транзакции."""
+    try:
+        ids = [row[0] for row in conn.execute("SELECT contour_id FROM contours ORDER BY contour_id").fetchall()]
+    except sqlite3.OperationalError:
+        return {}
+    return {contour_id: _members(conn, contour_id) for contour_id in ids}
 
 
 class CoreStateStore:
@@ -326,6 +398,14 @@ class CoreStateStore:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (contour_id, instrument_key)
                 );
+                CREATE TABLE IF NOT EXISTS contour_exclusions (
+                    contour_id TEXT NOT NULL,
+                    instrument_type TEXT NOT NULL,
+                    instrument_key TEXT NOT NULL,
+                    remove_mode TEXT NOT NULL CHECK(remove_mode IN ('no_entries', 'close_all')),
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (contour_id, instrument_type, instrument_key)
+                );
                 CREATE TABLE IF NOT EXISTS heartbeat (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
                     core_pid INTEGER NOT NULL,
@@ -347,15 +427,19 @@ class CoreStateStore:
                     reason TEXT,
                     stop_requested INTEGER NOT NULL DEFAULT 0,
                     sync_json TEXT,
-                    bindings_json TEXT
+                    bindings_json TEXT,
+                    catalog_json TEXT
                 );
             """)
+            ensure_catalog_schema(conn)        # справочник привязок (add-binding-catalog-store)
             columns = {row[1] for row in conn.execute("PRAGMA table_info(contours)")}
             if "guards_reset" not in columns:      # база ядра до add-account-guards
                 conn.execute("ALTER TABLE contours ADD COLUMN guards_reset INTEGER NOT NULL DEFAULT 0")
             runs = {row[1] for row in conn.execute("PRAGMA table_info(history_runs)")}
             if "bindings_json" not in runs:        # база ядра до add-history-preflight-api
                 conn.execute("ALTER TABLE history_runs ADD COLUMN bindings_json TEXT")
+            if "catalog_json" not in runs:         # база ядра до add-binding-catalog-store
+                conn.execute("ALTER TABLE history_runs ADD COLUMN catalog_json TEXT")
             conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('schema_version', ?)",
                          (str(SCHEMA_VERSION),))
 
@@ -378,6 +462,11 @@ class CoreStateStore:
     def desired(self, contour_id: str) -> Desired | None:
         with self._connect() as conn:
             return _desired(conn, conn.execute("SELECT * FROM contours WHERE contour_id=?", (contour_id,)).fetchone())
+
+    def exclusions(self, contour_id: str) -> tuple:
+        """Исключённые инструменты справочника контура (add-binding-catalog-emulation) в порядке исключения."""
+        with self._connect() as conn:
+            return _exclusions(conn, contour_id)
 
     # ── Пульс ядра (add-contour-recovery) ──
 
@@ -402,16 +491,19 @@ class CoreStateStore:
 
     # ── Прогоны истории (add-history-contour) ──
 
-    def add_history_run(self, run_id: str, directory: str, request: dict, bindings: list | None = None) -> HistoryRun:
-        """Новый прогон в очереди; ``run_id`` уникален — его подбирает очередь; ``bindings`` — связки при постановке."""
+    def add_history_run(self, run_id: str, directory: str, request: dict, bindings: list | None = None,
+                        catalog: dict | None = None) -> HistoryRun:
+        """Новый прогон в очереди; ``run_id`` уникален — его подбирает очередь; ``bindings`` — связки при постановке,
+        ``catalog`` — снимок справочника при постановке (add-binding-catalog-store)."""
         now = _now()
         stored = None if bindings is None else json.dumps(bindings, ensure_ascii=False)
+        snapshot = None if catalog is None else json.dumps(catalog, ensure_ascii=False)
         with self._lock, self._connect() as conn:
-            conn.execute("""INSERT INTO history_runs(run_id,directory,request_json,state,accepted_at,bindings_json)
-                VALUES(?,?,?,?,?,?)""", (run_id, directory, json.dumps(request, ensure_ascii=False), RUN_QUEUED, now,
-                                         stored))
+            conn.execute("""INSERT INTO history_runs(run_id,directory,request_json,state,accepted_at,bindings_json,
+                catalog_json) VALUES(?,?,?,?,?,?,?)""", (run_id, directory, json.dumps(request, ensure_ascii=False),
+                                                     RUN_QUEUED, now, stored, snapshot))
         return HistoryRun(run_id, directory, dict(request), RUN_QUEUED, now,
-                          bindings=None if bindings is None else list(bindings))
+                          bindings=None if bindings is None else list(bindings), catalog=catalog)
 
     def update_history_run(self, run_id: str, **fields) -> HistoryRun | None:
         """Поля прогона: ``state``, времена, ``pid``, ``exit_code``, ``reason``, ``stop_requested``, ``market_data_sync``."""
@@ -462,6 +554,9 @@ class CoreStateStore:
                 now = _now()
                 self._expect(conn, contour_id, "launch", payload if payload is not None else {"instruments": instruments},
                              expected, now)
+                refused = _catalog_refusals(conn, [member.key for member in members])
+                if refused:
+                    raise CatalogStatusRefused(refused)
                 generation = self._generation(conn, contour_id) + 1
                 conn.execute("""INSERT INTO contours(contour_id,kind,desired,stop_mode,generation,instruments_json,
                     source,command,updated_at) VALUES(?,?,'running',NULL,?,?,?,?,?)
@@ -531,26 +626,31 @@ class CoreStateStore:
         return generation
 
     def record_membership(self, contour_id: str, *, add=(), remove=(), mode: str = NO_ENTRIES,
-                          payload: dict | None = None, expected: int | None = None) -> MembershipOutcome:
+                          payload: dict | None = None, expected: int | None = None, exclude=(), include=(),
+                          action: str | None = None) -> MembershipOutcome:
         """Изменение состава одной транзакцией с одним поколением.
 
         ``add`` — участники ``Member``: новые или возвращаемые из снятия;
         ``remove`` — ключи участников. Ничего не меняется — ``ignored``;
         ``no_entries`` поверх ``close_all`` — ``conflict`` для всей команды.
+        ``exclude`` — ``(вид, ключ)`` инструментов справочника, исключаемых с режимом ``mode``; ``include`` —
+        снимаемые исключения (add-binding-catalog-emulation). ``action`` — имя строки журнала команд.
         """
         if mode not in STOP_MODES:
             raise ValueError(f"Неизвестный режим снятия: {mode!r}")
         add, remove = list(add), list(remove)
+        exclude, include = [tuple(item) for item in exclude], [tuple(item) for item in include]
         payload = payload if payload is not None else {"add": [m.key for m in add], "remove": remove, "mode": mode}
+        action = action or ("remove" if remove else "add")
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 now = _now()
-                self._expect(conn, contour_id, "remove" if remove else "add", payload, expected, now)
+                self._expect(conn, contour_id, action, payload, expected, now)
                 current = _desired(conn, conn.execute("SELECT * FROM contours WHERE contour_id=?",
                                                       (contour_id,)).fetchone())
-                outcome = self._membership(conn, contour_id, current, add, remove, mode, now)
-                self._log(conn, contour_id, "remove" if remove else "add", payload, outcome.generation or None,
+                outcome = self._membership(conn, contour_id, current, add, remove, mode, now, exclude, include)
+                self._log(conn, contour_id, action, payload, outcome.generation or None,
                           outcome.outcome, outcome.reason or None, now)
                 conn.commit()
             except BaseException:
@@ -558,7 +658,30 @@ class CoreStateStore:
                 raise
         return outcome
 
-    def _membership(self, conn, contour_id, current, add, remove, mode, now) -> MembershipOutcome:
+    @staticmethod
+    def _exclusion_changes(conn, contour_id, exclude, include, mode, now) -> int:
+        """Исключения в транзакции состава: новые и со сменой режима записываются, снятые удаляются."""
+        if not exclude and not include:
+            return 0
+        current = {item.ref: item for item in _exclusions(conn, contour_id)}
+        changed = 0
+        for ref in exclude:
+            old = current.get(ref)
+            if old is not None and old.remove_mode == mode:
+                continue
+            conn.execute("""INSERT INTO contour_exclusions(contour_id,instrument_type,instrument_key,remove_mode,
+                created_at) VALUES(?,?,?,?,?) ON CONFLICT(contour_id,instrument_type,instrument_key)
+                DO UPDATE SET remove_mode=excluded.remove_mode""", (contour_id, ref[0], ref[1], mode, now))
+            changed += 1
+        for ref in include:
+            if ref in current:
+                conn.execute("DELETE FROM contour_exclusions WHERE contour_id=? AND instrument_type=? "
+                             "AND instrument_key=?", (contour_id, ref[0], ref[1]))
+                changed += 1
+        return changed
+
+    def _membership(self, conn, contour_id, current, add, remove, mode, now, exclude=(), include=()
+                    ) -> MembershipOutcome:
         if current is None or not current.running:
             return MembershipOutcome(CONFLICT, 0 if current is None else current.generation,
                                      "контур не работает" if current is None else "контур останавливается")
@@ -584,7 +707,8 @@ class CoreStateStore:
             elif old.remove_mode == CLOSE_ALL and mode == NO_ENTRIES:
                 return MembershipOutcome(CONFLICT, current.generation,
                                          f"{old.name} уже закрывается, режим без входов не вернуть")
-        if not changes:
+        excluded = self._exclusion_changes(conn, contour_id, exclude, include, mode, now)
+        if not changes and not excluded:
             return MembershipOutcome(IGNORED, current.generation)
         generation = current.generation + 1
         for member in changes:
@@ -618,6 +742,16 @@ class CoreStateStore:
                 current = _desired(conn, row)
                 members = {member.key: member for member in current.members}
                 changes, outcome = [], None
+                # Черновик и архив справочника — не в состав (add-binding-catalog-edit), в той же транзакции.
+                refused = _catalog_refusals(conn, [member.key for member in add
+                                                   if members.get(member.key) is None
+                                                   or not members[member.key].active])
+                if refused:
+                    error = CatalogStatusRefused(refused)
+                    self._log(conn, contour_id, action, payload, current.generation or None, REJECTED, str(error),
+                              now)
+                    conn.commit()
+                    raise error
                 for member in add:
                     old = members.get(member.key)
                     if old is None or not old.active:

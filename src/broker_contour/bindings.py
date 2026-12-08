@@ -8,19 +8,13 @@
 from __future__ import annotations
 
 from src.assembly.core_state import Member
+from src.catalog.model import binding_cards
 from src.instruments.futures import FAMILIES, assignment_family, family_for
 
 
 def binding_catalog(share_strategies: dict, future_strategies: dict) -> dict[str, dict]:
     """Все привязки конфигурации: ``id`` → карточка, в порядке конфигурации."""
-    catalog: dict[str, dict] = {}
-    for instrument_type, strategies in (("share", share_strategies), ("future", future_strategies)):
-        for instrument, assignments in strategies.items():
-            for item in assignments:
-                catalog[item.id] = {"id": item.id, "instrument": instrument, "instrument_type": instrument_type,
-                                    "strategy": str(item.strategy), "management": item.management,
-                                    "filter": item.filter_profile, "timeframe": item.timeframe}
-    return catalog
+    return binding_cards(share_strategies, future_strategies)
 
 
 def binding_brief(card: dict) -> dict:
@@ -61,9 +55,12 @@ def resolved(member: Member) -> bool:
     return instrument.get("instrument_type") != "future" or bool(member.contract)
 
 
-def unknown_bindings(ids, catalog: dict) -> list[tuple[str, str]]:
-    """Отказы ``(id, причина)`` для привязок, которых нет в конфигурации."""
-    return [(item, "Привязки нет в конфигурации.") for item in ids if item not in catalog]
+def unknown_bindings(ids, catalog) -> list[tuple[str, str]]:
+    """Отказы ``(id, причина)`` для привязок, которых нет среди активных; у карточек текущей ревизии справочника
+    (``LiveCards``) — причина по статусу: черновик, архив, нет в справочнике (add-binding-catalog-edit)."""
+    why = getattr(catalog, "reason", None)
+    return [(item, (why(item) if why is not None else None) or "Привязки нет в конфигурации.")
+            for item in ids if item not in catalog]
 
 
 def emulation_traded(card: dict, emulation_members) -> bool:

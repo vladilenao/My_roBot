@@ -38,7 +38,7 @@ _CONTOURS = "/api/v1/contours"
 # /api/v1/history/{run_id}[/stop|/report|/log]; run_id — имя папки прогона.
 _RUN = re.compile(r"^/api/v1/history/([0-9]{8}-[0-9]{6}(?:-[0-9]+)?)(?:/(stop|report|log))?$")
 _CONTROL_PREFIXES = (_CONTOURS, views.CORE, views.EMULATION, views.HISTORY, views.SANDBOX, *views.LIVE_BASES,
-                     views.CANDLES)
+                     views.CANDLES, views.CATALOG)
 
 
 def _live_path(path: str) -> bool:
@@ -103,6 +103,9 @@ class MarketDataExportServer:
         # Индикаторы стратегий привязок на свечах базы (src.bot.indicators_view.IndicatorsView, add-indicators-api)
         # или None — ресурс отвечает 404.
         self.indicators = None
+        # Справочник инструментов и привязок (src.bot.catalog_view.CatalogView, add-binding-catalog-store)
+        # или None — ресурс отвечает 404.
+        self.catalog = None
         self.host = host
         self.port = port
         self._server: ThreadingHTTPServer | None = None
@@ -275,6 +278,8 @@ class _Handler(BaseHTTPRequestHandler):
                 found["sandbox"] = views.SANDBOX
             found.update({resource.kind: base for base, resource in server.live.items()})
             found["candles"] = views.CANDLES
+            if server.catalog is not None:
+                found["catalog"] = views.CATALOG
         if export:
             found.update({"market-data": "/api/v1/market-data/source", "clusters-report": "/api/v1/clusters/report"})
         found["docs"] = "/docs"
@@ -321,6 +326,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == views.CANDLES or path.startswith(views.CANDLES + "/"):
             self._candles_get(path, query)
+            return
+        if path == views.CATALOG or path.startswith(views.CATALOG + "/"):
+            self._catalog_get(path, query)
             return
         if path == views.EMULATION:
             view = control.emulation()
@@ -426,6 +434,48 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, (comparison or self.export_server.comparison).report(query))
         except TradesError as exc:
             self._problem(exc.status, exc.code, exc.detail)
+
+    def _catalog_get(self, path: str, query: dict[str, list[str]]) -> None:
+        """Справочник инструментов и привязок (add-binding-catalog-store): только чтение, ``ETag`` — ревизия."""
+        from src.bot.catalog_view import CatalogViewError
+
+        catalog = self.export_server.catalog
+        if catalog is None:
+            self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Справочник недоступен в этом процессе.")
+            return
+        try:
+            payload, revision = catalog.get(path, query)
+        except CatalogViewError as exc:
+            self._problem(exc.status, exc.code, exc.detail, exc.extra)
+            return
+        headers = views.etag(revision)
+        if path.rstrip("/") == views.CATALOG_EXPORT:
+            # Файл выгрузки справочника (add-binding-catalog-export): имя — ревизия и дата выгрузки.
+            day = str(payload.get("exported_at") or "")[:10].replace("-", "")
+            headers["Content-Disposition"] = f'attachment; filename="catalog-r{revision}-{day}.json"'
+        self._json(HTTPStatus.OK, payload, headers=headers)
+
+    def _catalog_command(self, path: str) -> None:
+        """Команды справочника (add-binding-catalog-edit): ``If-Match`` — ревизия, ответ — ресурс с ``ETag``."""
+        from src.bot.catalog_view import CatalogViewError
+
+        catalog = self.export_server.catalog
+        commands = None if catalog is None else catalog.commands
+        if commands is None:
+            self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Правка справочника недоступна в этом процессе.")
+            return
+        expected = _if_match(self.headers.get("If-Match"))
+        try:
+            body = self._read_json()
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            self._problem(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST", "Тело команды — JSON-объект.")
+            return
+        try:
+            status, payload, headers = commands.handle(self.command, path, body, expected)
+        except CatalogViewError as exc:
+            self._problem(exc.status, exc.code, exc.detail, exc.extra)
+            return
+        self._json(HTTPStatus(status), payload, headers=headers)
 
     def _candles_get(self, path: str, query: dict[str, list[str]]) -> None:
         """Свечи рыночной базы ядра (add-candles-api): только чтение, без брокера."""
@@ -584,6 +634,12 @@ class _Handler(BaseHTTPRequestHandler):
         from src.bot.launch_control import BadCommand, parse_add, parse_history, parse_remove, parse_target
 
         control = self.export_server.control
+        if path == views.CATALOG or path.startswith(views.CATALOG + "/"):
+            self._catalog_command(path)
+            return
+        if self.command == "PATCH":
+            self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Эндпоинт не найден.")
+            return
         if path == views.SANDBOX or path.startswith(views.SANDBOX + "/"):
             self._sandbox_command(path)
             return
@@ -723,6 +779,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if self._control_allowed():
             self._control_command(parsed.path)
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        """Правка справочника (add-binding-catalog-edit); других маршрутов ``PATCH`` нет."""
+        self.do_POST()
 
     def _authorised(self) -> bool:
         return _bearer_matches(self.headers.get("Authorization", ""), self.export_server.token)

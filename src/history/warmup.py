@@ -1,5 +1,7 @@
 """Требования прогрева конкретного семейства, включая старшие фильтры."""
 
+from collections.abc import Mapping
+
 from src.decision.filters.triple_screen import tf_hierarchy
 from src.instruments.futures import FAMILIES
 from src.market_context.trend import TrendAnalyzer
@@ -42,13 +44,22 @@ def obligation_requirements(trades, depth=0):
     return requirements
 
 
+def screen_params(triple_screen, filter_name):
+    """Параметры фильтра типа ``triple_screen`` привязки: ``triple_screen`` — параметры одного фильтра
+    ``triple_screen`` (конфигурация) или имя фильтра → параметры (справочник, add-binding-catalog-profiles)."""
+    if isinstance(triple_screen, Mapping):
+        return triple_screen.get(filter_name)
+    return triple_screen if filter_name == "triple_screen" else None
+
+
 def binding_requirements(binding, strategy, profiles, triple_screen, ladder):
     trend, sr = TrendAnalyzer(), SRLevelsCalculator()
     profile = profiles.get(binding.management, {})
     management = management_requirement(profile)
     required = {binding.timeframe: max(strategy.required_history(), management,
         trend.ema_long, trend.adx_period*2, sr.fractal_bars)}
-    if binding.filter_profile == "triple_screen":
+    triple_screen = screen_params(triple_screen, binding.filter_profile)
+    if triple_screen is not None:
         middle, higher = tf_hierarchy(binding.timeframe, triple_screen.multiplier, ladder)
         macd = MacdIndicator(fast=triple_screen.macd_fast, slow=triple_screen.macd_slow, signal=triple_screen.macd_signal)
         stoch = StochasticIndicator(k=triple_screen.stoch_k, d=triple_screen.stoch_d, smooth_k=triple_screen.stoch_smooth_k)

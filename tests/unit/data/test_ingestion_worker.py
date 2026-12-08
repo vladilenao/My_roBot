@@ -14,6 +14,7 @@ from src.data.request_budget import RequestBudget
 from src.instruments import Instrument
 from src.scheduler.timing import CandleScheduler, MultiTimeframeScheduler
 from src.assembly import contour, core
+from src.catalog import BindingCatalog
 
 # Прежняя общая очередь — откат при independent_lanes = false.
 LEGACY_QUEUE = MarketDataSettings(independent_lanes=False)
@@ -310,7 +311,8 @@ def test_saved_obligations_register_management_timeframe_and_execution_lower(tmp
         execution_bar_boundaries=lambda: {UID: (datetime(2026, 10, 12, 11, 0, tzinfo=timezone.utc), False)})
     started = []
     monkeypatch.setattr(core.LiveMarketDataPoller, "start", lambda self: started.append(self))
-    core._start_live_ingestion(cache, contour.build_demand(SimpleNamespace(storage=storage), [ITEM], cache), None)
+    core._start_live_ingestion(cache, contour.build_demand(SimpleNamespace(storage=storage), [ITEM], cache, BindingCatalog()),
+                               None, timeframes=["1m"])
     needs = {key[2]: count for key, _, count in cache.live_needs()}
     # Сопровождение не зависит от удалённой привязки; прогрев — до глубины расчёта.
     assert needs == {"1h": contour.ANALYSIS_DEPTH, "1m": 1}

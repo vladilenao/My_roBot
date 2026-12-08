@@ -29,6 +29,7 @@ from src.broker_contour.orders import ACCEPTED, PARTIAL
 from src.broker_contour.port import AccountSnapshot, BrokerCallError, BrokerOutage, BrokerSession, TradingSession
 from src.broker_contour.reconcile import JournalView, Reconciler
 from src.broker_contour.store import BROKER_DATABASE_FILE, BrokerStore
+from src.catalog import BindingCatalog
 from src.logging_setup import get_logger, register_secrets
 
 log = get_logger(__name__)
@@ -76,7 +77,11 @@ class BrokerContourSettings:
     channel_id: str | None
     channel_env: str
     reconcile_every_secs: float
+    # Снимок справочника привязок (refactor-binding-catalog): индекс ``id → привязка`` для состава.
+    catalog: BindingCatalog
     step_secs: float = STEP_SECS
+    # Перечитать справочник с проверкой (add-binding-catalog-edit): ревизии на ходу; None — снимок старта навсегда.
+    catalog_load: Callable[[], BindingCatalog] | None = None
     orders: bool = False
     exit_policy: object = None
     max_daily_loss_pct: float = 3.0       # предохранители (add-account-guards)
@@ -295,13 +300,12 @@ class BrokerContour:
     def _serve_trading(self, session: TradingSession, store: BrokerStore, admitted) -> int:
         from src.assembly.contour import BrokerTrading
         from src.broker_contour.broker import ExitPolicy, LiveBroker
-        from src.broker_contour.control import BrokerControl, assignment_index
+        from src.broker_contour.control import BrokerControl
         from src.broker_contour.guards import Guards, GuardStore
         from src.broker_contour.orders import OrderLedger
         from src.broker_contour.prices import PriceBook
         from src.broker_contour.stops import StopLedger
         from src.broker_contour.stream import OrderStream
-        from src.config import FUTURE_STRATEGIES, SHARE_STRATEGIES
         from src.trade_management.manager import _entry_ttl_seconds
 
         settings = self.settings
@@ -349,10 +353,18 @@ class BrokerContour:
                                          else link.commission_rate(lambda: storage.connection))
             return broker
 
+        # Свои изменяемые словари стратегий: в них управление кладёт привязки состава контура.
         strategies: tuple[dict, dict] = ({}, {})
+        follower = None
+        if settings.catalog_load is not None:
+            from src.catalog.live import CatalogFollower
+
+            follower = CatalogFollower(settings.core_db, catalog=settings.catalog, load=settings.catalog_load,
+                                       contour_id=settings.contour_id)
         control = BrokerControl(
             core_db=settings.core_db, contour_id=settings.contour_id,
-            index=assignment_index(SHARE_STRATEGIES, FUTURE_STRATEGIES), strategies=strategies,
+            index=settings.catalog.index(), strategies=strategies, catalog=follower,
+            on_catalog=self._catalog_changed,
             request_stop=self._stop.request, status=self._write, poll=lambda: self._poll(holder, session, account,
                                                                                          reconciler),
             broker_busy=lambda: holder["broker"].busy() if "broker" in holder else False,
@@ -437,6 +449,15 @@ class BrokerContour:
         """Знаковые лоты счёта по UID: снимок хранит короткие имена, ``names`` — их UID."""
         by_name = {short: uid for uid, short in snapshot.names.items()}
         return {by_name.get(name, name): lots for name, lots in snapshot.holdings}
+
+    def _catalog_changed(self, update, bindings: list[str]) -> None:
+        """Привязки состава изменились в новой ревизии справочника: сообщение в канал контура (design.md решение 7)."""
+        from src.catalog.live import journal_lines
+
+        for binding_id in bindings:
+            before, after, lines = journal_lines(update, binding_id)
+            self.notifier.catalog_changed(binding_id, before=before, after=after, changes=lines,
+                                          catalog_revision=update.catalog.revision)
 
     def _execution_alarm(self, raised, resumed, holds) -> None:
         """Сторож исполнения 1m: тревога и возобновление — в канал, текущие удержания — в ``status.json``."""

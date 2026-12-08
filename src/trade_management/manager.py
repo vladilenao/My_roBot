@@ -275,6 +275,7 @@ class TradeManager:
         budget_observer: Callable[[Mapping[str, object]], None] | None = None,
         execution_observer: Callable[[ExecutionEvent, Mapping[str, object]], None] | None = None,
         profiles_config: Mapping[str, Mapping[str, object]] | None = None,
+        profile_versions: Mapping[str, int] | None = None,
         risk_limits: RiskLimits | None = None,
         max_qty: int | None = None,
         commission: Decimal | float | str | None = None,
@@ -317,6 +318,8 @@ class TradeManager:
         self._minute_source = None   # (инструмент, с, по) → закрытые минутки для незакрытой свечи графика
         self._last_budget_alert = None
         self._profiles_config = dict(profiles_config or {})
+        # Ревизии профилей справочника (add-binding-catalog-profiles): версия профиля в плане новой сделки.
+        self._profile_versions = dict(profile_versions or {})
         self._risk_limits = risk_limits or _DEFAULT_RISK_LIMITS
         self._max_qty = max_qty if isinstance(max_qty, int) and max_qty > 0 else 10
         self._commission = Decimal(str(commission)) if commission is not None else Decimal("0")
@@ -1389,7 +1392,7 @@ class TradeManager:
                 continue
             if self._open_order(plan.trade_id, "CLOSE", reason=session_guard.SESSION_END):
                 continue
-            profile_cls = PROFILE_CLASSES.get(plan.profile.name)
+            profile_cls = PROFILE_CLASSES.get(plan.profile.kind)
             if profile_cls is None:
                 continue
             if not _known_timeframe(plan.timeframe):
@@ -1586,6 +1589,13 @@ class TradeManager:
     def contour_stop(self) -> str | None:
         return self._contour_stop
 
+    def set_profiles(self, profiles: Mapping[str, Mapping[str, object]],
+                     versions: Mapping[str, int] | None = None) -> None:
+        """Профили новой ревизии справочника (add-binding-catalog-profiles): действуют на новые входы и доборы;
+        открытые сделки ведёт снимок профиля в их плане."""
+        self._profiles_config = dict(profiles)
+        self._profile_versions = dict(versions or {})
+
     def stop_contour(self, mode: str | None) -> tuple[TradeAction, ...]:
         """Режим остановки контура: запрет входов и доборов, снятие входов, при ``close_all`` — закрытие.
 
@@ -1739,6 +1749,16 @@ class TradeManager:
             elif state.phase in _MANAGEABLE and state.quantity > 0:
                 positions += 1
         return positions, entries
+
+    def open_assignments(self) -> set[str]:
+        """``id`` привязок с открытой позицией или неисполненным входом (add-binding-catalog-emulation)."""
+        found = set()
+        for recovered in self.restore():
+            state = recovered.state
+            if state.phase is TradePhase.ENTRY_PENDING or (state.phase in _MANAGEABLE and state.quantity > 0):
+                if recovered.plan.assignment_id:
+                    found.add(str(recovered.plan.assignment_id))
+        return found
 
     def _entry_block(self, key: str, assignment_id: str | None = None) -> str | None:
         """Причина отказа новому входу или добору: остановка контура, снятие инструмента или привязки,
@@ -2024,7 +2044,7 @@ class TradeManager:
 
     def _manage_owned(self, owned, assignment, decision, instrument, frame, context, meta, timeframe) -> tuple[TradeAction, ...]:
         plan, state = owned.plan, owned.state
-        profile_cls = PROFILE_CLASSES.get(plan.profile.name)
+        profile_cls = PROFILE_CLASSES.get(plan.profile.kind)
         if profile_cls is None:
             return ()
         if plan.timeframe != timeframe:
@@ -2183,14 +2203,15 @@ class TradeManager:
                 return SignalAdmission(
                     rejections=(rejection_reason("direction-not-allowed"),),
                 )
-        profile_cls = PROFILE_CLASSES.get(assignment.management)
+        profile_parameters = self._profiles_config.get(assignment.management, {})
+        profile_cls = PROFILE_CLASSES.get(str(profile_parameters.get("type") or assignment.management))
         if profile_cls is None:
             log.warning("Неизвестный профиль управления %r", assignment.management)
             return SignalAdmission(
                 rejections=(rejection_reason("unknown-profile", message=f"Неизвестный профиль управления {assignment.management!r}"),),
             )
         snapshot = build_profile_snapshot(
-            assignment.management, self._profiles_config.get(assignment.management, {})
+            assignment.management, profile_parameters, self._profile_versions.get(assignment.management, 1)
         )
         commission_pct, commission_source = self._commission_percent(instrument)
         market = build_management_market(

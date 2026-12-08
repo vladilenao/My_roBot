@@ -10,6 +10,7 @@ from decimal import Decimal
 import pytest
 from t_tech.invest import schemas as s
 
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly.core_state import CoreStateStore, Member
 from src.broker_contour.port import AccountSnapshot
 from src.broker_contour.admission import AdmissionError, admit_account, check_settings
@@ -77,7 +78,7 @@ def _settings(tmp_path, **overrides):
                   core_db=tmp_path / "core.sqlite3", version="9.9.9", token=TOKEN, token_env="TINKOFF_SANDBOX_TOKEN",
                   bot_token="123456:fake-bot-token-abcdef", bot_env="TELEGRAM_ACCOUNT_BOT_TOKEN",
                   channel_id="-100500", channel_env="TELEGRAM_SANDBOX_CHANNEL_ID", reconcile_every_secs=0,
-                  step_secs=0.02)
+                  catalog=BINDING_CATALOG, step_secs=0.02)
     values.update(overrides)
     return BrokerContourSettings(**values)
 

@@ -76,6 +76,10 @@ T-Invest Python SDK `t-tech-investments` публикуется только н�
   из домашнего каталога пользователя включать запрещено.
 - `robot.toml.example` создаётся из безопасных публичных значений `default.toml`.
   Пользователь копирует его в `robot.toml` и настраивает локально.
+- Стартовый набор справочника `default-catalog.json` (инструменты, привязки,
+  профили — без секретов) вшивается в binary рядом с `default.toml`
+  (`run.spec`, одна спецификация для macOS и Windows): его импортирует первый
+  старт с пустым `core.sqlite3`. Отдельным файлом в ZIP он не кладётся.
 - `VERSION.txt` содержит только `X.Y.Z`; notes — понятные пользователю тезисы
   из соответствующей секции `CHANGELOG.md`.
 
@@ -107,7 +111,7 @@ T-Invest Python SDK `t-tech-investments` публикуется только н�
    ```
 
    Минимальные smoke-проверки: запуск `--version`, загрузка bundled
-   `default.toml` и `--telegram-chart-smoke`.
+   `default.toml` и `default-catalog.json` и `--telegram-chart-smoke`.
 6. Создать коммит релиза, тег `vX.Y.Z` и отправить ветку с тегом.
 7. CI обязан нативно собрать и проверить macOS arm64 и Windows x64. Windows
    binary получает GitHub Actions на `windows-latest`; собирать его на macOS

@@ -11,6 +11,7 @@ from functools import partial
 import pytest
 from t_tech.invest import schemas as s
 
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.broker_contour.tinvest.account import account_by_id
 from src.broker_contour.tinvest.admission import NO_DERIVATIVES, read_facts
 from src.account.fee_probes import FeeProbes, read_fee_probes
@@ -155,7 +156,7 @@ def _settings(tmp_path):
         core_db=tmp_path / "core.sqlite3", version="9.9.9", token=TOKEN, token_env="TINKOFF_TRADE_TOKEN",
         account_id=ACCOUNT_ID, account_id_env="TINKOFF_ACCOUNT_ID", bot_token="123456:fake-bot-token-abcdef",
         bot_env="TELEGRAM_ACCOUNT_BOT_TOKEN", channel_id="-100700", channel_env="TELEGRAM_ACCOUNT_CHANNEL_ID",
-        reconcile_every_secs=0, step_secs=0.02)
+        reconcile_every_secs=0, catalog=BINDING_CATALOG, step_secs=0.02)
 
 
 def _run(tmp_path, broker, steps=3):
