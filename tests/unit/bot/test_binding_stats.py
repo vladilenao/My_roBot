@@ -158,6 +158,22 @@ class TestMainRun:
         assert _stage(payload, "history")["run"] == "20261101-000000"
         assert payload["runs"][0]["brief"] is None and payload["runs"][0]["main"] is False
 
+    def test_holdout_is_not_main_while_tuning_runs_exist(self):
+        """add-history-series: отложенная проверка с бóльшим числом сделок главной не становится."""
+        from dataclasses import replace
+
+        holdout = replace(_run("20261209-072232", {BINDING: [_t("a", "1", 2), _t("b", "1", 3), _t("c", "1", 4)]}),
+                          holdout=True)
+        history = _History([holdout, _run("20261208-085523", {BINDING: [_t("d", "1", 2)]})])
+        payload = _stats(history)
+        assert _stage(payload, "history")["run"] == "20261208-085523"
+        assert {run["id"]: (run["main"], run["holdout"]) for run in payload["runs"]} == {
+            "20261209-072232": (False, True), "20261208-085523": (True, False)}
+        # Только отложенные проверки — главная среди них, ступень не пустая.
+        assert _stage(_stats(_History([holdout])), "history")["run"] == "20261209-072232"
+        # Показать проверку можно явно.
+        assert _stage(_stats(history, run="20261209-072232"), "history")["run"] == "20261209-072232"
+
     def test_all_runs_unreadable(self):
         stage = _stage(_stats(_History([_run("20261201-000000", {}, unavailable=True)])), "history")
         assert (stage["status"], stage["reason"]["code"], stage["stats"], stage["curve"]) == (

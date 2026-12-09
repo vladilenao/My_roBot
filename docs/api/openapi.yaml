@@ -7815,10 +7815,10 @@ components:
         state: {type: string}
         period: {$ref: '#/components/schemas/StatsWindow'}
         finished_at: {type: string, nullable: true}
-        main: {type: boolean, description: 'Главный по правилу: больше всего сделок с R в периоде, при равенстве — новее.'}
+        main: {type: boolean, description: 'Главный по правилу: больше всего сделок с R в периоде, при равенстве — новее; отложенная проверка (2.26.0) — только если прогонов подбора нет.'}
         selected: {type: boolean, description: Показан в ступени «История».}
         series: {type: string, nullable: true, description: '`id` серии прогона (2.26.0).'}
-        holdout: {type: boolean, description: 'Прогон — отложенная проверка (2.26.0); правило главного прогона не меняет.'}
+        holdout: {type: boolean, description: 'Прогон — отложенная проверка (2.26.0); главной не выбирается, пока у привязки есть прогон подбора.'}
         binding:
           allOf: [{$ref: '#/components/schemas/HistoryBinding'}]
           nullable: true
