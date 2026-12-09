@@ -12,7 +12,7 @@ import pytest
 
 from src.bot import control_views as views
 from src.bot.catalog_view import CatalogViewError
-from src.bot.decision_trace import parse_signal_id, read_trace, signal_ref, step_kind, step_rule
+from src.bot.decision_trace import _MSK as MSK, parse_signal_id, read_trace, signal_ref, step_kind, step_rule
 from src.bot.trades_view import TradesError, trade_ref
 from src.logging_setup import register_secrets
 from src.strategies.contracts import Decision, SignalType
@@ -47,7 +47,9 @@ EVIDENCE = SignalEvidence(
 
 def _decision(signal_id: str) -> Decision:
     side = SignalType(signal_id.rsplit(":", 1)[1])
-    return Decision(side, 64.38, bar_time=pd.Timestamp("2026-11-02T13:00:00"), event_id=signal_id,
+    # Живой контур пишет в signal_id закрытие бара по UTC; bar_time решения — то же закрытие.
+    bar_close = pd.Timestamp(":".join(signal_id.split(":")[-4:-1]))
+    return Decision(side, 64.38, bar_time=bar_close, event_id=signal_id,
                     timeframe="4h", strategy_name="macd_rsi_stoch", evidence=EVIDENCE)
 
 
@@ -150,7 +152,7 @@ class TestSignalTrace:
                                       "reason": {"code": "admitted", "text": "вход принят"},
                                       "trade": {"id": trade_ref(TRADE), "state": "open", "result_r": None}}
         assert payload["recorded"] == "full"
-        assert payload["signal"]["at"] == "2026-11-02T13:00:00Z" and payload["signal"]["price"] == "64.38"
+        assert payload["signal"]["at"] == "2026-11-02T16:00:00Z" and payload["signal"]["price"] == "64.38"
         assert payload["signal"]["instrument"] == "BR-12.26"
         assert payload["_links"]["trade"]["href"] == f"/api/v1/emulation/trades/{trade_ref(TRADE)}/trace"
         assert payload["_links"]["signals"]["href"] == "/api/v1/catalog/bindings/future-br-macd/signals?stage=emulation"
@@ -200,10 +202,25 @@ class TestSignalTrace:
         assert caught.value.code == "JOURNAL_UNAVAILABLE"
 
 
-def test_parse_signal_id_is_utc():
-    key = parse_signal_id("future-br-macd:c8968ffd-db1c-4a35-9f6f-7013a2b7c35a:5m:2026-09-11T16:10:00:SELL")
+def test_parse_signal_id_zone():
+    """Контуры пишут закрытие бара в signal_id по UTC, прогон истории — по МСК (найдено на проверке 4.2)."""
+    signal_id = "future-br-macd:c8968ffd-db1c-4a35-9f6f-7013a2b7c35a:5m:2026-09-11T16:10:00:SELL"
+    key = parse_signal_id(signal_id)
     assert (key.assignment_id, key.timeframe, key.side) == ("future-br-macd", "5m", "SELL")
-    assert key.at.isoformat() == "2026-09-11T13:10:00+00:00"
+    assert key.at.isoformat() == "2026-09-11T16:10:00+00:00"
+    assert parse_signal_id(signal_id, MSK).at.isoformat() == "2026-09-11T13:10:00+00:00"
+
+
+def test_old_signal_time_by_journal_zone(journal):
+    """Сигнал до 2.25.0 (без трассы стратегии): время из signal_id — UTC у контура, МСК у истории."""
+    payload = _read(journal, "signal", signal_ref(OLD))
+    assert payload["signal"]["at"] == "2026-10-20T12:00:00Z"
+    history = read_trace(journal, base="/api/v1/history/20261101-000000", stage="history", run="20261101-000000",
+                         strategies=None, what="signal", ref=signal_ref(OLD))
+    assert history["signal"]["at"] == "2026-10-20T09:00:00Z"
+    # У нового сигнала время — закрытие свечи из трассы стратегии, не из signal_id.
+    assert read_trace(journal, base="/api/v1/history/20261101-000000", stage="history", run="20261101-000000",
+                      strategies=None, what="signal", ref=signal_ref(TRADE))["signal"]["at"] == "2026-11-02T16:00:00Z"
 
 
 def test_every_algorithm_of_the_robot_has_a_rule():
@@ -254,7 +271,7 @@ def test_binding_signals_filter_window_and_pages(signals_view):
     page = _signals(signals_view, stage="emulation", limit="2")
     assert len(page["items"]) == 2 and "earlier" in page["_links"]
     earlier = page["_links"]["earlier"]["href"]
-    assert "to=2026-11-04T05%3A00%3A00Z" in earlier or "to=2026-11-04T05:00:00Z" in earlier
+    assert "to=2026-11-04T08%3A00%3A00Z" in earlier or "to=2026-11-04T08:00:00Z" in earlier
     window = _signals(signals_view, stage="emulation", **{"from": "2026-11-01T00:00:00Z"})
     assert window["counts"]["total"] == 5
     empty = _signals(signals_view, stage="emulation", **{"from": "2026-12-01T00:00:00Z"})
