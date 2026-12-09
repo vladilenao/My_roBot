@@ -243,6 +243,8 @@ class RunOutcomes:
     bindings: dict[str, dict | None]
     outcomes: object | None          # ``JournalOutcomes`` или ``None`` — журнала нет
     unavailable: bool = False        # журнал не читается
+    series: str | None = None        # серия прогона (add-history-series)
+    holdout: bool = False            # прогон — отложенная проверка
 
 
 @dataclass(frozen=True)
@@ -463,7 +465,7 @@ class HistoryRuns:
             "pairs": [_pair_payload(item) for item in getattr(report, "pairs", ()) or ()],
             "problems": outcome.problems(), "notes": outcome.all_notes(),
             "rejections": [{"instrument": item.token, "reason": item.reason} for item in outcome.rejections],
-            "reason": outcome.reason, "bindings": list(outcome.bindings),
+            "reason": outcome.reason, "bindings": list(outcome.bindings), "holdout": None,
             "_links": views.links(history=views.HISTORY),
             "_actions": [views.history_start_action(body)] if ok else [],
         }
@@ -732,6 +734,7 @@ class HistoryRuns:
             "progress": progress, "process": process, "bindings": run.bindings,
             "catalog_revision": None if run.catalog is None else run.catalog.get("revision"),
             "drafts": list((run.request or {}).get("drafts") or []),
+            "series": None, "holdout": None,
             "_links": links, "_actions": views.run_action_list(run_id, views.run_actions(run.state)),
         }
 

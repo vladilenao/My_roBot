@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.25.0
+  version: 2.26.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -107,6 +107,14 @@ info:
       фильтр, кластеры, стоп и цели, цена входа, размер, издержки,
       управление) с входными данными, правилом словами, округлением,
       результатом и статусом. Без тикеров, внутренних id и секретов.
+    * Серия прогонов и отложенная проверка (2.26.0, add-history-series) —
+      `bindings` у `POST /api/v1/history` и `…/preflight` (прогон только
+      этих привязок, без соседей по инструменту);
+      `/api/v1/history/series` — несколько вариантов с общим периодом
+      одним запросом, по прогону на вариант в общей очереди; `holdout` —
+      отметка «отложенная проверка» у прогона одной привязки: чиста ли
+      она или период уже тронут; `/api/v1/history/periods` — попытки на
+      инструменте, тронутые и нетронутые отрезки времени.
     Общие части (целевое и текущее состояние, процесс, участник
     состава, ошибки) — общие схемы. Будущий контур «Счёт» встанет рядом на
     них же.
@@ -2155,6 +2163,15 @@ paths:
         Инструмент, названный и в истории, и в эмуляции, торгуется по одним
         привязкам `robot.toml`. `bindings` прогона — связки на момент
         постановки (2.13.0).
+
+        2.26.0: `bindings` в теле — прогон торгует только эти привязки
+        (`active` или `draft`, по одной на инструмент), без остальных
+        привязок их инструментов; `instruments` робот выводит сам, с
+        `instruments` и `drafts` вместе — `400`. `holdout: true` — отметка
+        «отложенная проверка» (только с одной привязкой): робот сразу
+        проверяет, тронут ли период прогонами этого инструмента, и пишет
+        `holdout` прогона; тронутый период постановке не мешает.
+        Несколько вариантов с общим периодом — `POST /api/v1/history/series`.
       operationId: createHistoryRun
       security:
         - ControlToken: []
@@ -2163,7 +2180,13 @@ paths:
         content:
           application/json:
             schema: {$ref: '#/components/schemas/HistoryRunRequest'}
-            example: {from: '2026-06-01 00:00', to: '2026-06-05 00:00', pause: 0, instruments: [BR]}
+            examples:
+              instruments:
+                summary: Инструменты — все их активные привязки
+                value: {from: '2026-06-01 00:00', to: '2026-06-05 00:00', pause: 0, instruments: [BR]}
+              holdout:
+                summary: Отложенная проверка одной привязки (2.26.0)
+                value: {from: '2026-01-01 00:00', to: '2026-07-01 00:00', pause: 0, bindings: [future-br-macd-wide], holdout: true}
       responses:
         '202':
           description: Прогон в очереди; `Location` — его адрес.
@@ -2193,7 +2216,229 @@ paths:
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/ForbiddenHost'}
-        '422': {$ref: '#/components/responses/InstrumentsRejected'}
+        '422':
+          description: '`INSTRUMENTS_REJECTED` — инструмент отклонён; `BINDINGS_REJECTED` — черновик или привязка из `bindings` отклонены (`rejections[{binding, reason}]`). Ничего не поставлено.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+
+  /api/v1/history/series:
+    get:
+      tags: [История]
+      summary: Серии прогонов
+      description: 2.26.0. Серии, новые первыми, с прогонами и итогом каждой.
+      operationId: listHistorySeries
+      security:
+        - ControlToken: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 200, default: 20}
+      responses:
+        '200':
+          description: Серии.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HistorySeriesList'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+    post:
+      tags: [История]
+      summary: Поставить серию прогонов
+      description: |
+        2.26.0 (add-history-series). Общий период и список вариантов —
+        привязок (`active` или `draft`); на каждую — свой прогон только этой
+        привязки (как `bindings` у `POST /api/v1/history`) в порядке списка.
+        Прогоны — обычные прогоны общей очереди: тот же предел
+        `max_history_runs`, свой отчёт, статистика и стоп; сбой одного
+        другие не трогает. Постановка — всё или ничего: хоть один неверный
+        вариант — `422` с причиной по каждому, ничего не поставлено.
+        Отложенной проверки в серии нет (`holdout` — `400`).
+      operationId: createHistorySeries
+      security:
+        - ControlToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/HistorySeriesRequest'}
+            example:
+              from: '2025-01-01 00:00'
+              to: '2026-01-01 00:00'
+              pause: 0
+              bindings: [future-br-macd, future-br-macd-wide, future-br-macd-p1atr]
+              title: 'macd BR: ширина стопа'
+      responses:
+        '202':
+          description: Серия принята, все прогоны в очереди; `Location` — адрес серии.
+          headers:
+            Location:
+              schema: {type: string, example: /api/v1/history/series/series-20261208-153000}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HistorySeries'}
+              example:
+                id: series-20261208-153000
+                title: 'macd BR: ширина стопа'
+                request:
+                  from: '2025-01-01 00:00'
+                  to: '2026-01-01 00:00'
+                  pause: 0
+                  bindings: [future-br-macd, future-br-macd-wide, future-br-macd-p1atr]
+                accepted_at: '2026-12-08T15:30:00Z'
+                state: active
+                counts: {total: 3, queued: 3}
+                runs:
+                  - id: '20261208-153000'
+                    binding: {id: future-br-macd, instrument: BR, strategy: macd, timeframe: 1h, filter: triple_screen, management: levels_rr}
+                    state: queued
+                    reason: null
+                    queue_position: 1
+                    fraction: null
+                    _links: {self: {href: /api/v1/history/20261208-153000}}
+                  - id: '20261208-153000-2'
+                    binding: {id: future-br-macd-wide, instrument: BR, strategy: macd, timeframe: 1h, filter: triple_screen, management: levels_rr_wide}
+                    state: queued
+                    reason: null
+                    queue_position: 2
+                    fraction: null
+                    _links: {self: {href: /api/v1/history/20261208-153000-2}}
+                  - id: '20261208-153000-3'
+                    binding: {id: future-br-macd-p1atr, instrument: BR, strategy: macd, timeframe: 1h, filter: triple_screen, management: levels_rr_p1atr}
+                    state: queued
+                    reason: null
+                    queue_position: 3
+                    fraction: null
+                    _links: {self: {href: /api/v1/history/20261208-153000-3}}
+                _links:
+                  self: {href: /api/v1/history/series/series-20261208-153000}
+                  collection: {href: /api/v1/history/series}
+                _actions:
+                  - {name: stop, title: 'Остановить серию', method: POST, href: /api/v1/history/series/series-20261208-153000/stop}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '422': {$ref: '#/components/responses/BindingsRejected'}
+
+  /api/v1/history/series/{series_id}:
+    parameters:
+      - $ref: '#/components/parameters/SeriesId'
+    get:
+      tags: [История]
+      summary: Одна серия
+      description: 2.26.0. Прогоны серии в порядке вариантов, их состояния и итог серии.
+      operationId: getHistorySeries
+      security:
+        - ControlToken: []
+      responses:
+        '200':
+          description: Серия.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HistorySeries'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+
+  /api/v1/history/series/{series_id}/stop:
+    parameters:
+      - $ref: '#/components/parameters/SeriesId'
+    post:
+      tags: [История]
+      summary: Остановить серию
+      description: |
+        2.26.0. Тела нет. Ждущие прогоны серии — `cancelled` («серия
+        остановлена»), идущие останавливаются после тика с отчётом, как
+        `POST /api/v1/history/{run_id}/stop`. Завершённые не меняются.
+      operationId: stopHistorySeries
+      security:
+        - ControlToken: []
+      responses:
+        '202':
+          description: Остановка принята.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HistorySeries'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
+        '404': {$ref: '#/components/responses/NotFound'}
+        '409':
+          description: '`NOT_RUNNING` — у серии нет ждущих и идущих прогонов.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+
+  /api/v1/history/periods:
+    get:
+      tags: [История]
+      summary: Тронутые периоды инструмента
+      description: |
+        2.26.0 (add-history-series). Попытки на инструменте — пары «прогон ×
+        привязка» с периодом прогона — и какие отрезки времени ими уже
+        тронуты. Период тронут, если хоть один прогон на этом инструменте
+        (ждущий, идущий, завершённый или остановленный с отчётом; не
+        `failed`, `cancelled`, `interrupted`) захватил хоть часть его —
+        независимо от стратегии и состава привязки. Фиксированный контракт
+        засчитывается своему семейству. Связки прогона — из постановки,
+        иначе из отчёта; у прогонов до 2.13.0 — инструменты запроса
+        (`binding: null`). Считается без журналов сделок. Робот не знает, за какие годы есть свечи, поэтому
+        края `untouched` открыты.
+      operationId: getHistoryPeriods
+      security:
+        - ControlToken: []
+      parameters:
+        - name: instrument
+          in: query
+          required: true
+          description: Код семейства фьючерса или тикер акции, без учёта регистра.
+          schema: {type: string, minLength: 1, example: BR}
+        - name: from
+          in: query
+          required: false
+          description: 'Начало проверяемого периода — только вместе с `to`; `ГГГГ-ММ-ДД ЧЧ:ММ` (UTC) или ISO 8601 с поясом.'
+          schema: {type: string}
+        - name: to
+          in: query
+          required: false
+          description: Конец проверяемого периода, не входит.
+          schema: {type: string}
+      responses:
+        '200':
+          description: Попытки и периоды инструмента.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HistoryPeriods'}
+              example:
+                instrument: BR
+                attempts:
+                  - run: '20261208-085523'
+                    binding: {id: future-br-macd-p1atr, strategy: macd, timeframe: 1h}
+                    from: '2026-05-20T10:00:00Z'
+                    to: '2026-05-29T19:00:00Z'
+                    state: finished
+                    series: null
+                    holdout: false
+                  - run: '20261123-090711'
+                    binding: {id: future-br-macd, strategy: macd, timeframe: 1h}
+                    from: '2025-12-31T21:00:00Z'
+                    to: '2026-10-08T21:00:00Z'
+                    state: finished
+                    series: null
+                    holdout: false
+                touched:
+                  - {from: '2025-12-31T21:00:00Z', to: '2026-10-14T21:00:00Z', runs: 14, attempts: 50}
+                untouched:
+                  - {from: null, to: '2025-12-31T21:00:00Z'}
+                  - {from: '2026-10-14T21:00:00Z', to: null}
+                check: {from: '2026-05-20T00:00:00Z', to: '2026-05-29T00:00:00Z', runs: 10, attempts: 34, same_period: 18, clean: false}
+                _links:
+                  self: {href: '/api/v1/history/periods?instrument=BR&from=2026-05-20%2000:00&to=2026-05-29%2000:00'}
+                  history: {href: /api/v1/history}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/ForbiddenHost'}
 
   /api/v1/history/preflight:
     post:
@@ -2210,6 +2455,10 @@ paths:
         прогон на тех же данных: `reason` — его будущая причина `failed`.
         Ответ приходит, когда проверка закончена: на длинном диапазоне — до
         десятков секунд.
+
+        2.26.0: `bindings` — проверка прогона только этих привязок;
+        `holdout: true` — в ответе `holdout`, отметка, которую получит
+        прогон (чиста ли отложенная проверка), без записи.
       operationId: preflightHistoryRun
       security:
         - ControlToken: []
@@ -2253,13 +2502,18 @@ paths:
                 bindings:
                   - {id: future-br-macd, instrument: BR, strategy: macd, timeframe: 1h, filter: triple_screen, management: levels_rr}
                   - {id: future-ng-macd, instrument: NG, strategy: macd, timeframe: 1h, filter: triple_screen, management: levels_rr}
+                holdout: null
                 _links:
                   history: {href: /api/v1/history}
                 _actions: []
         '400': {$ref: '#/components/responses/BadRequest'}
         '401': {$ref: '#/components/responses/Unauthorized'}
         '403': {$ref: '#/components/responses/ForbiddenHost'}
-        '422': {$ref: '#/components/responses/InstrumentsRejected'}
+        '422':
+          description: '`INSTRUMENTS_REJECTED` или `BINDINGS_REJECTED` — как у `POST /api/v1/history`.'
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
         '500':
           description: '`INTERNAL` — проверка не выполнена из-за сбоя робота; тип сбоя — в `detail`, подробности — в журнале робота.'
           content:
@@ -4478,6 +4732,12 @@ components:
         папки `data/contours/history/<run_id>/`. Префикс `history-` из 1.8
         не нужен: вид контура уже задан адресом.
       schema: {type: string, pattern: '^[0-9]{8}-[0-9]{6}(-[0-9]+)?$', example: '20261024-101500'}
+    SeriesId:
+      name: series_id
+      in: path
+      required: true
+      description: 'Серия прогонов (2.26.0): `series-ГГГГММДД-ЧЧММСС[-N]` — время приёма.'
+      schema: {type: string, pattern: '^series-[0-9]{8}-[0-9]{6}(-[0-9]+)?$', example: series-20261208-153000}
     SignalRef:
       name: signal
       in: path
@@ -7227,6 +7487,18 @@ components:
           type: array
           items: {type: string, minLength: 1}
           description: '`id` черновиков привязок, которые прогон торгует наравне с активными (2.17.0); не черновик — `422 BINDINGS_REJECTED`.'
+        bindings:
+          type: array
+          minItems: 1
+          items: {type: string, minLength: 1}
+          description: |
+            2.26.0. `id` привязок (`active` или `draft`), которые прогон торгует одни — без остальных привязок их
+            инструментов; по одной на инструмент. Не вместе с `instruments` и `drafts`. В `request` прогона —
+            вместе с `instruments`, которые робот вывел из привязок.
+        holdout:
+          type: boolean
+          default: false
+          description: '2.26.0. Отложенная проверка — только с одной привязкой в `bindings`; отметка ставится при постановке и не снимается.'
     HistoryRunState:
       type: string
       enum: [queued, starting, running, stopping, finished, stopped, failed, cancelled, interrupted]
@@ -7234,7 +7506,7 @@ components:
       type: object
       additionalProperties: false
       required: [id, state, request, accepted_at, started_at, finished_at, queue_position, reason,
-                 market_data_sync, progress, process, bindings, catalog_revision, drafts, _links, _actions]
+                 market_data_sync, progress, process, bindings, catalog_revision, drafts, series, holdout, _links, _actions]
       properties:
         id: {type: string, example: '20261024-101500'}
         state: {$ref: '#/components/schemas/HistoryRunState'}
@@ -7278,10 +7550,19 @@ components:
         drafts:
           type: array
           items: {type: string}
-          description: Черновики привязок, которые прогон торгует наравне с активными (2.17.0).
+          description: Черновики привязок, которые прогон торгует наравне с активными (2.17.0); у прогона с `bindings` — черновики среди них.
+        series:
+          type: string
+          nullable: true
+          description: '`id` серии прогона (2.26.0); `null` — прогон поставлен сам по себе.'
+          example: series-20261208-153000
+        holdout:
+          allOf: [{$ref: '#/components/schemas/HoldoutMark'}]
+          nullable: true
+          description: 'Отметка отложенной проверки (2.26.0); `null` — прогон не отложенная проверка.'
         _links:
           allOf: [{$ref: '#/components/schemas/Links'}]
-          description: '`self`, `log`, `collection`; `report` и `stats` (2.21.0) — когда записан отчёт.' 
+          description: '`self`, `log`, `collection`; `report` и `stats` (2.21.0) — когда записан отчёт; `series` (2.26.0) — у прогона серии.' 
         _actions: {$ref: '#/components/schemas/Actions'}
     HistoryRunList:
       type: object
@@ -7527,7 +7808,7 @@ components:
     BindingRun:
       type: object
       additionalProperties: false
-      required: [id, state, period, finished_at, main, selected, binding, open_at_end, brief, _links]
+      required: [id, state, period, finished_at, main, selected, series, holdout, binding, open_at_end, brief, _links]
       description: Завершённый прогон истории с привязкой (2.24.0).
       properties:
         id: {type: string}
@@ -7536,6 +7817,8 @@ components:
         finished_at: {type: string, nullable: true}
         main: {type: boolean, description: 'Главный по правилу: больше всего сделок с R в периоде, при равенстве — новее.'}
         selected: {type: boolean, description: Показан в ступени «История».}
+        series: {type: string, nullable: true, description: '`id` серии прогона (2.26.0).'}
+        holdout: {type: boolean, description: 'Прогон — отложенная проверка (2.26.0); правило главного прогона не меняет.'}
         binding:
           allOf: [{$ref: '#/components/schemas/HistoryBinding'}]
           nullable: true
@@ -7713,7 +7996,7 @@ components:
       type: object
       additionalProperties: false
       required: [ok, request, start, end, market_data_sync, pairs, problems, notes, rejections, reason, bindings,
-                 _links, _actions]
+                 holdout, _links, _actions]
       description: |
         Итог проверки прогона без постановки в очередь (2.13.0). Шаги и текст
         проблем — те же, что у процесса прогона перед первым тиком.
@@ -7752,8 +8035,193 @@ components:
           type: array
           description: Связки, которые будут торговать.
           items: {$ref: '#/components/schemas/HistoryBinding'}
+        holdout:
+          allOf: [{$ref: '#/components/schemas/HoldoutMark'}]
+          nullable: true
+          description: 'Отметка, которую получит отложенная проверка (2.26.0), без записи; `null` — в теле нет `holdout: true`.'
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
+    HoldoutMark:
+      type: object
+      additionalProperties: false
+      required: [clean, checked_at, touched_count, touched_by]
+      description: |
+        Отложенная проверка (2.26.0): чиста ли она. Период тронут, если на инструменте привязки уже есть
+        прогон (ждущий, идущий, завершённый или остановленный с отчётом), захвативший хоть часть периода.
+        Проверяется при постановке; сам прогон не учитывается.
+      properties:
+        clean: {type: boolean, description: '`true` — в этом периоде на инструменте ничего не прогоняли.'}
+        checked_at: {type: string, format: date-time}
+        touched_count: {type: integer, minimum: 0, description: Сколько прогонов тронули период.}
+        touched_by:
+          type: array
+          maxItems: 20
+          description: Тронувшие прогоны, новые первыми, до 20.
+          items:
+            type: object
+            additionalProperties: false
+            required: [run, from, to, state, bindings]
+            properties:
+              run: {type: string}
+              from: {type: string, format: date-time}
+              to: {type: string, format: date-time}
+              state: {$ref: '#/components/schemas/HistoryRunState'}
+              bindings:
+                type: array
+                items: {type: string}
+                description: '`id` привязок прогона на этом инструменте; пусто — прогон до 2.13.0 без связок.'
+    HistorySeriesRequest:
+      type: object
+      additionalProperties: false
+      required: [from, to, bindings]
+      properties:
+        from: {type: string, example: '2025-01-01 00:00', description: 'ГГГГ-ММ-ДД ЧЧ:ММ; без зоны — UTC.'}
+        to: {type: string, example: '2026-01-01 00:00', description: 'Конец, не входит.'}
+        pause: {type: number, minimum: 0, default: 1, description: 'Пауза между тиками, секунд.'}
+        bindings:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items: {type: string, minLength: 1}
+          description: Варианты — по одной привязке (`active` или `draft`) на прогон, в порядке постановки; без повторов.
+        title: {type: string, maxLength: 80, description: Подпись серии для людей.}
+    HistorySeriesState:
+      type: string
+      enum: [active, finished, partial, failed]
+      description: |
+        `active` — хоть один прогон ждёт или идёт; `finished` — все `finished`; `partial` — часть `finished`,
+        остальные нет; `failed` — ни одного `finished`.
+    HistorySeriesRun:
+      type: object
+      additionalProperties: false
+      required: [id, binding, state, reason, queue_position, fraction, _links]
+      properties:
+        id: {type: string, description: '`id` прогона.'}
+        binding: {$ref: '#/components/schemas/HistoryBinding'}
+        state: {$ref: '#/components/schemas/HistoryRunState'}
+        reason: {type: string, nullable: true}
+        queue_position: {type: integer, minimum: 1, nullable: true}
+        fraction: {type: number, minimum: 0, maximum: 1, nullable: true, description: 'Ход по рыночному времени, как `progress.fraction` прогона.'}
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: '`self`; `stats` — когда записан отчёт.'
+    HistorySeries:
+      type: object
+      additionalProperties: false
+      required: [id, title, request, accepted_at, state, counts, runs, _links, _actions]
+      description: Серия прогонов (2.26.0, add-history-series).
+      properties:
+        id: {type: string, example: series-20261208-153000}
+        title: {type: string, nullable: true}
+        request:
+          type: object
+          additionalProperties: false
+          required: [from, to, pause, bindings]
+          properties:
+            from: {type: string}
+            to: {type: string}
+            pause: {type: number}
+            bindings:
+              type: array
+              items: {type: string}
+        accepted_at: {type: string, format: date-time}
+        state: {$ref: '#/components/schemas/HistorySeriesState'}
+        counts:
+          type: object
+          required: [total]
+          description: '`total` и число прогонов по состояниям `HistoryRunState` (нулевые не пишутся).'
+          properties:
+            total: {type: integer, minimum: 0}
+          additionalProperties: {type: integer, minimum: 0}
+        runs:
+          type: array
+          items: {$ref: '#/components/schemas/HistorySeriesRun'}
+        _links:
+          allOf: [{$ref: '#/components/schemas/Links'}]
+          description: '`self`, `collection`.'
+        _actions:
+          allOf: [{$ref: '#/components/schemas/Actions'}]
+          description: '`stop` — пока серия `active`.'
+    HistorySeriesList:
+      type: object
+      additionalProperties: false
+      required: [items, _links]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/HistorySeries'}
+        _links: {$ref: '#/components/schemas/Links'}
+    HistoryAttempt:
+      type: object
+      additionalProperties: false
+      required: [run, binding, from, to, state, series, holdout]
+      description: Попытка — прогон × привязка на инструменте (2.26.0).
+      properties:
+        run: {type: string}
+        binding:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [id, strategy, timeframe]
+          description: '`null` — прогон до 2.13.0 без связок.'
+          properties:
+            id: {type: string}
+            strategy: {type: string}
+            timeframe: {type: string}
+        from: {type: string, format: date-time}
+        to: {type: string, format: date-time}
+        state: {$ref: '#/components/schemas/HistoryRunState'}
+        series: {type: string, nullable: true}
+        holdout: {type: boolean}
+    HistoryPeriodSpan:
+      type: object
+      additionalProperties: false
+      required: [from, to, runs, attempts]
+      properties:
+        from: {type: string, format: date-time}
+        to: {type: string, format: date-time}
+        runs: {type: integer, minimum: 1}
+        attempts: {type: integer, minimum: 1}
+    HistoryPeriodGap:
+      type: object
+      additionalProperties: false
+      required: [from, to]
+      properties:
+        from: {type: string, format: date-time, nullable: true, description: '`null` — с самого начала.'}
+        to: {type: string, format: date-time, nullable: true, description: '`null` — до сих пор.'}
+    HistoryPeriods:
+      type: object
+      additionalProperties: false
+      required: [instrument, attempts, touched, untouched, check, _links]
+      description: Тронутые периоды инструмента (2.26.0, add-history-series).
+      properties:
+        instrument: {type: string, description: 'Код семейства или тикер, как в справочнике.'}
+        attempts:
+          type: array
+          description: Попытки, новые первыми.
+          items: {$ref: '#/components/schemas/HistoryAttempt'}
+        touched:
+          type: array
+          description: Слитые пересекающиеся и смежные периоды попыток, по времени.
+          items: {$ref: '#/components/schemas/HistoryPeriodSpan'}
+        untouched:
+          type: array
+          description: Промежутки между тронутыми отрезками и открытые края.
+          items: {$ref: '#/components/schemas/HistoryPeriodGap'}
+        check:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [from, to, runs, attempts, same_period, clean]
+          description: 'Проверяемый период из `from`/`to`; `null` — не задан.'
+          properties:
+            from: {type: string, format: date-time}
+            to: {type: string, format: date-time}
+            runs: {type: integer, minimum: 0, description: 'Прогоны, захватившие период.'}
+            attempts: {type: integer, minimum: 0, description: 'Попытки, захватившие период.'}
+            same_period: {type: integer, minimum: 0, description: 'Попытки ровно этого периода — те же дни МСК начала и конца.'}
+            clean: {type: boolean, description: Период не тронут.}
+        _links: {$ref: '#/components/schemas/Links'}
 
     # ------------------------------------- рыночные данные и кластеры (как в 1.8)
     SourceInfo:

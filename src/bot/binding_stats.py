@@ -290,6 +290,7 @@ def _run_entry(run, binding_id: str, window: Window, main: str | None, selected:
         "id": run.run_id, "state": run.state,
         "period": {"from": _iso(run.start), "to": _iso(run.end)}, "finished_at": run.finished_at,
         "main": run.run_id == main, "selected": run.run_id == selected,
+        "series": run.series, "holdout": run.holdout,
         "binding": run.bindings.get(binding_id), "open_at_end": opened,
         "brief": None if run.unavailable else trade_stats(within(closed, window.lower, window.upper)).brief(),
         "_links": views.links(stats=views.stats_href(run.run_id, binding_id), run=views.run_href(run.run_id)),
