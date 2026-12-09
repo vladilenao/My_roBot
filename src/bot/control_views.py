@@ -23,6 +23,9 @@ EMULATION_LOG = EMULATION + "/log"
 HISTORY = "/api/v1/history"
 # Проверка прогона без постановки в очередь (add-history-preflight-api).
 HISTORY_PREFLIGHT = HISTORY + "/preflight"
+# Серия прогонов и тронутые периоды (add-history-series).
+HISTORY_SERIES = HISTORY + "/series"
+HISTORY_PERIODS = HISTORY + "/periods"
 # Контур «Песочница» (add-sandbox-contour): состав — привязки, а не инструменты.
 SANDBOX = "/api/v1/sandbox"
 SANDBOX_TARGET = SANDBOX + "/target"
@@ -270,6 +273,15 @@ def binding_action_list(binding: str, active: bool) -> list[dict]:
 def history_start_action(body: dict) -> dict:
     """``start`` проверенного прогона: поставить в очередь с тем же телом (add-history-preflight-api)."""
     return _action("start", "Поставить прогон в очередь", "POST", HISTORY, body)
+
+
+def series_href(series_id: str) -> str:
+    return f"{HISTORY_SERIES}/{series_id}"
+
+
+def series_action_list(series_id: str) -> list[dict]:
+    """``stop`` серии (add-history-series): пока у неё есть ждущие или идущие прогоны."""
+    return [_action("stop", "Остановить серию", "POST", series_href(series_id) + "/stop")]
 
 
 def run_action_list(run_id: str, names) -> list[dict]:

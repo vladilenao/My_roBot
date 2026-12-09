@@ -146,10 +146,34 @@ class HistoryRun:
     bindings: list | None = None
     # Снимок справочника на момент постановки (add-binding-catalog-store, ``catalog_payload``); у прежних — None.
     catalog: dict | None = None
+    # Серия прогона и отметка отложенной проверки (add-history-series); у прежних — None.
+    series: str | None = None
+    holdout: dict | None = None
 
     @property
     def active(self) -> bool:
         return self.state in RUN_ACTIVE
+
+
+@dataclass(frozen=True)
+class HistorySeries:
+    """Строка журнала серий прогонов (add-history-series): запрос серии и время приёма."""
+
+    series_id: str
+    title: str | None
+    request: dict
+    accepted_at: str
+
+
+@dataclass(frozen=True)
+class NewRun:
+    """Прогон, который ставится в очередь вместе с серией: те же поля, что у ``add_history_run``."""
+
+    run_id: str
+    directory: str
+    request: dict
+    bindings: list | None = None
+    catalog: dict | None = None
 
 
 def _history_run(row) -> HistoryRun | None:
@@ -159,7 +183,14 @@ def _history_run(row) -> HistoryRun | None:
                       row["accepted_at"], row["started_at"], row["finished_at"], row["pid"], row["exit_code"],
                       row["reason"], bool(row["stop_requested"]),
                       None if row["sync_json"] is None else json.loads(row["sync_json"]),
-                      _json_or_none(row, "bindings_json"), _json_or_none(row, "catalog_json"))
+                      _json_or_none(row, "bindings_json"), _json_or_none(row, "catalog_json"),
+                      row["series_id"] if "series_id" in row.keys() else None, _json_or_none(row, "holdout_json"))
+
+
+def _history_series(row) -> HistorySeries | None:
+    if row is None:
+        return None
+    return HistorySeries(row["series_id"], row["title"], json.loads(row["request_json"]), row["accepted_at"])
 
 
 def _json_or_none(row, column: str):
@@ -167,6 +198,15 @@ def _json_or_none(row, column: str):
     if column not in row.keys() or row[column] is None:
         return None
     return json.loads(row[column])
+
+
+def _insert_run(conn, run: NewRun, now: str, series_id: str | None, holdout: dict | None) -> None:
+    conn.execute("""INSERT INTO history_runs(run_id,directory,request_json,state,accepted_at,bindings_json,
+        catalog_json,series_id,holdout_json) VALUES(?,?,?,?,?,?,?,?,?)""",
+                 (run.run_id, run.directory, json.dumps(run.request, ensure_ascii=False), RUN_QUEUED, now,
+                  None if run.bindings is None else json.dumps(run.bindings, ensure_ascii=False),
+                  None if run.catalog is None else json.dumps(run.catalog, ensure_ascii=False), series_id,
+                  None if holdout is None else json.dumps(holdout, ensure_ascii=False)))
 
 
 def read_history_stop(path: Path, run_id: str) -> bool:
@@ -444,6 +484,12 @@ class CoreStateStore:
                     bindings_json TEXT,
                     catalog_json TEXT
                 );
+                CREATE TABLE IF NOT EXISTS history_series (
+                    series_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    request_json TEXT NOT NULL,
+                    accepted_at TEXT NOT NULL
+                );
             """)
             ensure_catalog_schema(conn)        # справочник привязок (add-binding-catalog-store)
             columns = {row[1] for row in conn.execute("PRAGMA table_info(contours)")}
@@ -454,6 +500,10 @@ class CoreStateStore:
                 conn.execute("ALTER TABLE history_runs ADD COLUMN bindings_json TEXT")
             if "catalog_json" not in runs:         # база ядра до add-binding-catalog-store
                 conn.execute("ALTER TABLE history_runs ADD COLUMN catalog_json TEXT")
+            if "series_id" not in runs:            # база ядра до add-history-series
+                conn.execute("ALTER TABLE history_runs ADD COLUMN series_id TEXT")
+            if "holdout_json" not in runs:
+                conn.execute("ALTER TABLE history_runs ADD COLUMN holdout_json TEXT")
             members = {row[1] for row in conn.execute("PRAGMA table_info(contour_members)")}
             if "drift_json" not in members:        # база ядра до add-launch-guard
                 conn.execute("ALTER TABLE contour_members ADD COLUMN drift_json TEXT")
@@ -509,18 +559,54 @@ class CoreStateStore:
     # ── Прогоны истории (add-history-contour) ──
 
     def add_history_run(self, run_id: str, directory: str, request: dict, bindings: list | None = None,
-                        catalog: dict | None = None) -> HistoryRun:
+                        catalog: dict | None = None, holdout: dict | None = None) -> HistoryRun:
         """Новый прогон в очереди; ``run_id`` уникален — его подбирает очередь; ``bindings`` — связки при постановке,
-        ``catalog`` — снимок справочника при постановке (add-binding-catalog-store)."""
+        ``catalog`` — снимок справочника при постановке (add-binding-catalog-store), ``holdout`` — отметка
+        отложенной проверки (add-history-series)."""
         now = _now()
-        stored = None if bindings is None else json.dumps(bindings, ensure_ascii=False)
-        snapshot = None if catalog is None else json.dumps(catalog, ensure_ascii=False)
         with self._lock, self._connect() as conn:
-            conn.execute("""INSERT INTO history_runs(run_id,directory,request_json,state,accepted_at,bindings_json,
-                catalog_json) VALUES(?,?,?,?,?,?,?)""", (run_id, directory, json.dumps(request, ensure_ascii=False),
-                                                     RUN_QUEUED, now, stored, snapshot))
+            _insert_run(conn, NewRun(run_id, directory, request, bindings, catalog), now, None, holdout)
         return HistoryRun(run_id, directory, dict(request), RUN_QUEUED, now,
-                          bindings=None if bindings is None else list(bindings), catalog=catalog)
+                          bindings=None if bindings is None else list(bindings), catalog=catalog, holdout=holdout)
+
+    def add_history_series(self, series_id: str, title: str | None, request: dict, runs) -> list[HistoryRun]:
+        """Серия и все её прогоны одной транзакцией (add-history-series): ни одного или все."""
+        now = _now()
+        runs = list(runs)
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("INSERT INTO history_series(series_id,title,request_json,accepted_at) VALUES(?,?,?,?)",
+                             (series_id, title, json.dumps(request, ensure_ascii=False), now))
+                for run in runs:
+                    _insert_run(conn, run, now, series_id, None)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return [HistoryRun(run.run_id, run.directory, dict(run.request), RUN_QUEUED, now,
+                           bindings=None if run.bindings is None else list(run.bindings), catalog=run.catalog,
+                           series=series_id) for run in runs]
+
+    def history_series(self, series_id: str) -> HistorySeries | None:
+        with self._connect() as conn:
+            return _history_series(conn.execute("SELECT * FROM history_series WHERE series_id=?",
+                                                (series_id,)).fetchone())
+
+    def history_series_list(self, limit: int | None = None) -> list[HistorySeries]:
+        """Серии, новые первыми."""
+        sql, args = "SELECT * FROM history_series ORDER BY accepted_at DESC, series_id DESC", ()
+        if limit is not None:
+            sql, args = sql + " LIMIT ?", (limit,)
+        with self._connect() as conn:
+            return [_history_series(row) for row in conn.execute(sql, args).fetchall()]
+
+    def series_runs(self, series_id: str) -> list[HistoryRun]:
+        """Прогоны серии в порядке постановки (порядок вариантов)."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM history_runs WHERE series_id=? ORDER BY accepted_at, rowid",
+                                (series_id,)).fetchall()
+        return [_history_run(row) for row in rows]
 
     def update_history_run(self, run_id: str, **fields) -> HistoryRun | None:
         """Поля прогона: ``state``, времена, ``pid``, ``exit_code``, ``reason``, ``stop_requested``, ``market_data_sync``."""
