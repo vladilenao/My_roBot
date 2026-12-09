@@ -310,13 +310,17 @@ def _run_trades(run, binding_id: str) -> tuple[list[TradeOutcome], int]:
 
 
 def _main_run(runs: list, binding_id: str, window: Window) -> str | None:
-    """Главный прогон: больше всего закрытых сделок с R в периоде, при равенстве — новее; нечитаемые — нет."""
+    """Главный прогон: больше всего закрытых сделок с R в периоде, при равенстве — новее; нечитаемые — нет.
+
+    Отложенная проверка (add-history-series) главной не становится, пока у привязки есть прогон подбора: она —
+    проверка вне выборки, а не подбор; только отложенные — главный среди них.
+    """
     best, best_key = None, None
     for run in runs:
         if run.unavailable:
             continue
         trades = within(_run_trades(run, binding_id)[0], window.lower, window.upper)
-        key = (sum(item.result_r is not None for item in trades), run.run_id)
+        key = (not getattr(run, "holdout", False), sum(item.result_r is not None for item in trades), run.run_id)
         if best_key is None or key > best_key:
             best, best_key = run.run_id, key
     return best
