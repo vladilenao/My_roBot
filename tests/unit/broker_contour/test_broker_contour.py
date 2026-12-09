@@ -10,6 +10,7 @@ from decimal import Decimal
 import pytest
 from t_tech.invest import schemas as s
 
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly.core_state import CoreStateStore, Member
 from src.broker_contour.port import AccountSnapshot
 from src.broker_contour.admission import AdmissionError, admit_account, check_settings
@@ -77,7 +78,7 @@ def _settings(tmp_path, **overrides):
                   core_db=tmp_path / "core.sqlite3", version="9.9.9", token=TOKEN, token_env="TINKOFF_SANDBOX_TOKEN",
                   bot_token="123456:fake-bot-token-abcdef", bot_env="TELEGRAM_ACCOUNT_BOT_TOKEN",
                   channel_id="-100500", channel_env="TELEGRAM_SANDBOX_CHANNEL_ID", reconcile_every_secs=0,
-                  step_secs=0.02)
+                  catalog=BINDING_CATALOG, step_secs=0.02)
     values.update(overrides)
     return BrokerContourSettings(**values)
 
@@ -380,6 +381,44 @@ def test_process_with_orders_recovers_reconciles_and_stops(tmp_path):
     assert "orders_stream.order_state_stream" in {name for name, _ in broker.calls}
     text = (tmp_path / "contours/sandbox/status.json").read_text(encoding="utf-8")
     assert ACCOUNT_ID not in text and TOKEN not in text
+
+
+def test_commission_rate_of_link_reaches_trading_part(tmp_path):
+    """Ставка комиссии адаптера строится на журнале контура (fix-finam-fee-estimate); у Т-Инвест её нет."""
+    from contextlib import contextmanager
+    from dataclasses import replace
+
+    def run(directory, rate_factory):
+        directory.mkdir()
+        broker = FakeBroker(rub=Decimal(1_000_000))
+        robot_account(broker)
+        store = _launch(directory)
+        stop, parts = Stop(), []
+
+        @contextmanager
+        def sessions():
+            with _sessions(broker)() as session:
+                trading = session.trading
+                if rate_factory is not None:
+                    session.trading = lambda account, book: replace(trading(account, book), commission_rate=rate_factory)
+                yield session
+
+        def factory(trading, control, strategies):
+            parts.append(FakeTradingPart(trading, control, strategies, stop))
+            return parts[-1]
+
+        contour = BrokerContour(_settings(directory, orders=True), session_factory=sessions, bus=EventBus(), stop=stop,
+                                pid=4242, trading_factory=factory)
+        thread, result = _run_in_thread(contour)
+        assert _wait(lambda: (directory / "contours/sandbox/status.json").exists() and _status(directory).get("members"))
+        store.record_stop("sandbox", "no_entries")
+        thread.join(timeout=5)
+        assert result["code"] == 0
+        return parts[0]
+
+    part = run(tmp_path / "rate", lambda connection: lambda instrument, now: (connection(), instrument, now))
+    assert part.trading.commission_rate("SiZ6", "now") == (part.storage.connection, "SiZ6", "now")
+    assert run(tmp_path / "plain", None).trading.commission_rate is None
 
 
 def test_stopped_status_shows_account_after_stop_not_last_reconcile(tmp_path):

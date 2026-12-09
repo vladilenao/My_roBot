@@ -80,8 +80,18 @@ class BrokerNotifier:
         """Сработал предохранитель (add-account-guards): тревога в канал контура."""
         self._publish("guard_tripped", guard=guard, guard_detail=dict(detail), since=since, until=until)
 
+    def drift_triggered(self, binding: str, *, text: str, triggered_at: str | None) -> None:
+        """Сработало правило отключения привязки (add-launch-guard): только предупреждение, выключает оператор."""
+        self._publish("drift", binding=binding, text=text, triggered_at=triggered_at)
+
     def guard_cleared(self, guard: str, why: str) -> None:
         self._publish("guard_cleared", guard=guard, reason=why)
+
+    def catalog_changed(self, binding: str, *, before: int | None, after: int | None, changes: list[str],
+                        catalog_revision: int) -> None:
+        """Привязка состава изменилась в новой ревизии справочника (add-binding-catalog-edit): что и как."""
+        self._publish("catalog_changed", binding=binding, revision_before=before, revision_after=after,
+                      changes=list(changes), catalog_revision=catalog_revision)
 
     def stopped(self, reason: str, *, open_positions: int | None = None, broker_stops: int | None = None) -> None:
         self._publish("stopped", reason=reason, open_positions=open_positions, broker_stops=broker_stops)

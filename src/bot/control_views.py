@@ -23,6 +23,9 @@ EMULATION_LOG = EMULATION + "/log"
 HISTORY = "/api/v1/history"
 # Проверка прогона без постановки в очередь (add-history-preflight-api).
 HISTORY_PREFLIGHT = HISTORY + "/preflight"
+# Серия прогонов и тронутые периоды (add-history-series).
+HISTORY_SERIES = HISTORY + "/series"
+HISTORY_PERIODS = HISTORY + "/periods"
 # Контур «Песочница» (add-sandbox-contour): состав — привязки, а не инструменты.
 SANDBOX = "/api/v1/sandbox"
 SANDBOX_TARGET = SANDBOX + "/target"
@@ -53,6 +56,17 @@ EMULATION_ACCOUNT = EMULATION + "/account"
 BINDING_STATES = ("warming", "trading", "draining", "closing", "rejected", "watching")
 # Свечи рыночной базы ядра для графиков UI (add-candles-api): только чтение.
 CANDLES = "/api/v1/candles"
+# Справочник инструментов и привязок (add-binding-catalog-store); правка командами — add-binding-catalog-edit.
+CATALOG = "/api/v1/catalog"
+CATALOG_INSTRUMENTS = CATALOG + "/instruments"
+CATALOG_BINDINGS = CATALOG + "/bindings"
+CATALOG_CHANGES = CATALOG + "/changes"
+CATALOG_PROFILES = CATALOG + "/profiles"   # профили управления и фильтры (add-binding-catalog-profiles)
+CATALOG_EXPORT = CATALOG + "/export"       # выгрузка и загрузка справочника (add-binding-catalog-export)
+CATALOG_IMPORT = CATALOG + "/import"
+CATALOG_PARTS = CATALOG + "/parts"         # справочник составных частей (add-strategy-parts-api)
+CATALOG_PART_OPTIONS = CATALOG_PARTS + "/options"
+CATALOG_STRATEGIES = CATALOG + "/strategies"   # сводка стратегии по ступеням (add-binding-stats-api)
 
 MODE_ON = "on"
 NO_ENTRIES = "no_entries"
@@ -82,6 +96,15 @@ PROBLEM_TITLES = {
     "JOURNAL_UNAVAILABLE": "Журнал контура недоступен",
     "CONFIRM_REQUIRED": "Нужно подтверждение",
     "ACCOUNT_READ_ONLY": "Счёт только на чтение",
+    "CATALOG_NOT_READY": "Справочник не готов",
+    # Команды справочника (add-binding-catalog-edit).
+    "CATALOG_INVALID": "Привязка или инструмент не проходят проверку",
+    "CATALOG_EXISTS": "Уже есть в справочнике",
+    "CATALOG_CONFLICT": "Сейчас нельзя",
+    "INSTRUMENT_REJECTED": "Брокер не подтвердил инструмент",
+    # Загрузка файла справочника (add-binding-catalog-export).
+    "IMPORT_REJECTED": "Загрузка не применена",
+    "PRECONDITION_REQUIRED": "Нужен If-Match",
 }
 _CORE_BRIEF = ("state", "error", "attempts", "next_retry_at")
 
@@ -114,6 +137,11 @@ def run_href(run_id: str) -> str:
     return f"{HISTORY}/{run_id}"
 
 
+def stats_href(run_id: str, binding_id: str | None = None) -> str:
+    """Статистика прогона по связкам (add-run-binding-stats): сводка или одна связка."""
+    return f"{HISTORY}/{run_id}/stats" + (f"/{binding_id}" if binding_id is not None else "")
+
+
 def etag(revision: int | None) -> dict | None:
     return None if revision is None else {"ETag": f'"{revision}"'}
 
@@ -133,13 +161,18 @@ def emulation_actions(*, alive: bool, mode: str | None, can_start: bool) -> tupl
     return ("start",) if can_start else ()
 
 
-def member_actions(*, changeable: bool, active: bool, remove_mode: str | None) -> tuple[str, ...]:
-    """Команды одного участника; ``changeable`` — эмуляция принимает команды состава."""
+def member_actions(*, changeable: bool, active: bool, remove_mode: str | None, excluded: bool = True
+                   ) -> tuple[str, ...]:
+    """Команды одного участника; ``changeable`` — эмуляция принимает команды состава.
+
+    ``excluded`` — инструмент снятого участника исключён (add-binding-catalog-emulation): только тогда его можно
+    вернуть; снятый переходом или справочником участник при ``no_entries`` можно лишь закрыть."""
     if not changeable:
         return ()
     if active:
         return ("remove", "remove-close-all")
-    return ("remove-close-all", "restore") if remove_mode == NO_ENTRIES else ("restore",)
+    close = ("remove-close-all",) if remove_mode == NO_ENTRIES else ()
+    return close + (("restore",) if excluded else ())
 
 
 def run_actions(state: str) -> tuple[str, ...]:
@@ -156,14 +189,25 @@ def _action(name: str, title: str, method: str, href: str, body: dict | None = N
     return action
 
 
-def emulation_action_list(names) -> list[dict]:
+def emulation_action_list(names, excluded=None) -> list[dict]:
+    """Действия эмуляции; ``excluded`` — ключи исключённых инструментов (add-binding-catalog-emulation): тело
+    ``add-instruments`` — их возврат. Без ``excluded`` — прежнее пустое тело формы."""
     table = {
         "start": ("Запустить эмуляцию", "PUT", EMULATION_TARGET, {"mode": MODE_ON}),
         "stop": ("Остановить, сделки доживают", "PUT", EMULATION_TARGET, {"mode": NO_ENTRIES}),
         "stop-close-all": ("Остановить и закрыть всё", "PUT", EMULATION_TARGET, {"mode": CLOSE_ALL}),
-        "add-instruments": ("Добавить инструменты", "POST", EMULATION_INSTRUMENTS, {"instruments": []}),
+        "add-instruments": ("Добавить инструменты", "POST", EMULATION_INSTRUMENTS, {"instruments": []})
+        if excluded is None else ("Вернуть исключённые", "POST", EMULATION_INSTRUMENTS,
+                                  {"instruments": list(excluded)}),
     }
     return [_action(name, *table[name]) for name in names]
+
+
+def exclusion_action_list(key: str, changeable: bool) -> list[dict]:
+    """Действие исключённого инструмента справочника: вернуть его в эмуляцию."""
+    if not changeable:
+        return []
+    return [_action("restore", "Вернуть в эмуляцию", "POST", EMULATION_INSTRUMENTS, {"instruments": [key]})]
 
 
 def member_action_list(name: str, names) -> list[dict]:
@@ -231,6 +275,15 @@ def history_start_action(body: dict) -> dict:
     return _action("start", "Поставить прогон в очередь", "POST", HISTORY, body)
 
 
+def series_href(series_id: str) -> str:
+    return f"{HISTORY_SERIES}/{series_id}"
+
+
+def series_action_list(series_id: str) -> list[dict]:
+    """``stop`` серии (add-history-series): пока у неё есть ждущие или идущие прогоны."""
+    return [_action("stop", "Остановить серию", "POST", series_href(series_id) + "/stop")]
+
+
 def run_action_list(run_id: str, names) -> list[dict]:
     table = {"cancel": "Убрать из очереди", "stop": "Остановить с отчётом"}
     return [_action(name, table[name], "POST", run_href(run_id) + "/stop") for name in names]
@@ -239,7 +292,8 @@ def run_action_list(run_id: str, names) -> list[dict]:
 # --- ошибки ------------------------------------------------------------------------
 
 def problem(status: int, code: str, detail: str, extra: dict | None = None) -> dict:
-    """Тело ``application/problem+json``; из ``extra`` берутся только ``rejections``, ``core``, ``pid`` и ``suggestions``."""
+    """Тело ``application/problem+json``; из ``extra`` берутся только ``rejections``, ``core``, ``pid``, ``suggestions``
+    и ``plan`` (план загрузки справочника: ``summary``, ``rejected``, ``confirm``)."""
     body = {"type": PROBLEM_TYPE + code.lower().replace("_", "-"), "title": PROBLEM_TITLES.get(code, code),
             "status": int(status), "code": code, "detail": detail}
     extra = extra or {}
@@ -253,4 +307,6 @@ def problem(status: int, code: str, detail: str, extra: dict | None = None) -> d
         body["pid"] = extra["pid"]
     if extra.get("suggestions") is not None:
         body["suggestions"] = [str(item) for item in extra["suggestions"]]
+    if isinstance(extra.get("plan"), dict):
+        body["plan"] = {name: extra["plan"].get(name) for name in ("summary", "rejected", "confirm")}
     return body

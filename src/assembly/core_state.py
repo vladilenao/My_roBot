@@ -19,13 +19,21 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from src.catalog.store import ensure_schema as ensure_catalog_schema
+
 CORE_DATABASE_FILE = "core.sqlite3"
-SCHEMA_VERSION = 1
+# 2 — справочник инструментов и привязок (add-binding-catalog-store): таблицы catalog_* и history_runs.catalog_json.
+# 3 — исключения состава эмуляции (add-binding-catalog-emulation): таблица contour_exclusions.
+# 4 — профили управления и фильтры (add-binding-catalog-profiles): catalog_profiles, сущности журнала профилей.
+# 5 — серия прогонов и отложенная проверка (add-history-series): history_series, history_runs.series_id/holdout_json.
+# 6 — правило отключения участника контура вида «счёт» (add-launch-guard): contour_members.drift_json.
+SCHEMA_VERSION = 6
 NO_ENTRIES = "no_entries"
 CLOSE_ALL = "close_all"
 STOP_MODES = (NO_ENTRIES, CLOSE_ALL)
@@ -136,10 +144,36 @@ class HistoryRun:
     market_data_sync: dict | None = None
     # Связки прогона на момент постановки (add-history-preflight-api); у прежних строк — None.
     bindings: list | None = None
+    # Снимок справочника на момент постановки (add-binding-catalog-store, ``catalog_payload``); у прежних — None.
+    catalog: dict | None = None
+    # Серия прогона и отметка отложенной проверки (add-history-series); у прежних — None.
+    series: str | None = None
+    holdout: dict | None = None
 
     @property
     def active(self) -> bool:
         return self.state in RUN_ACTIVE
+
+
+@dataclass(frozen=True)
+class HistorySeries:
+    """Строка журнала серий прогонов (add-history-series): запрос серии и время приёма."""
+
+    series_id: str
+    title: str | None
+    request: dict
+    accepted_at: str
+
+
+@dataclass(frozen=True)
+class NewRun:
+    """Прогон, который ставится в очередь вместе с серией: те же поля, что у ``add_history_run``."""
+
+    run_id: str
+    directory: str
+    request: dict
+    bindings: list | None = None
+    catalog: dict | None = None
 
 
 def _history_run(row) -> HistoryRun | None:
@@ -149,7 +183,14 @@ def _history_run(row) -> HistoryRun | None:
                       row["accepted_at"], row["started_at"], row["finished_at"], row["pid"], row["exit_code"],
                       row["reason"], bool(row["stop_requested"]),
                       None if row["sync_json"] is None else json.loads(row["sync_json"]),
-                      _json_or_none(row, "bindings_json"))
+                      _json_or_none(row, "bindings_json"), _json_or_none(row, "catalog_json"),
+                      row["series_id"] if "series_id" in row.keys() else None, _json_or_none(row, "holdout_json"))
+
+
+def _history_series(row) -> HistorySeries | None:
+    if row is None:
+        return None
+    return HistorySeries(row["series_id"], row["title"], json.loads(row["request_json"]), row["accepted_at"])
 
 
 def _json_or_none(row, column: str):
@@ -157,6 +198,15 @@ def _json_or_none(row, column: str):
     if column not in row.keys() or row[column] is None:
         return None
     return json.loads(row[column])
+
+
+def _insert_run(conn, run: NewRun, now: str, series_id: str | None, holdout: dict | None) -> None:
+    conn.execute("""INSERT INTO history_runs(run_id,directory,request_json,state,accepted_at,bindings_json,
+        catalog_json,series_id,holdout_json) VALUES(?,?,?,?,?,?,?,?,?)""",
+                 (run.run_id, run.directory, json.dumps(run.request, ensure_ascii=False), RUN_QUEUED, now,
+                  None if run.bindings is None else json.dumps(run.bindings, ensure_ascii=False),
+                  None if run.catalog is None else json.dumps(run.catalog, ensure_ascii=False), series_id,
+                  None if holdout is None else json.dumps(holdout, ensure_ascii=False)))
 
 
 def read_history_stop(path: Path, run_id: str) -> bool:
@@ -188,12 +238,33 @@ class Member:
     active: bool = True
     remove_mode: str | None = None
     changed_generation: int = 0
+    # Правило отключения у контура вида «счёт» (add-launch-guard): ``drift_rule`` или ``None``. Пишется отдельно
+    # от участника (``write_drift`` записи состава): смена карточки, поколения и снятие его не трогают.
+    drift: dict | None = None
 
     @property
     def name(self) -> str:
         if self.chosen and self.chosen.get("name"):
             return self.chosen["name"]
         return self.instrument.get("short_name") or self.instrument.get("ticker") or self.key
+
+
+@dataclass(frozen=True)
+class Exclusion:
+    """Инструмент справочника, исключённый из состава контура (add-binding-catalog-emulation, design.md решение 5).
+
+    ``instrument_type`` и ``instrument_key`` — как в справочнике (акция — тикер, фьючерс — семейство);
+    ``remove_mode`` — режим, с которым снят его участник.
+    """
+
+    instrument_type: str
+    instrument_key: str
+    remove_mode: str = NO_ENTRIES
+    created_at: str | None = None
+
+    @property
+    def ref(self) -> tuple[str, str]:
+        return self.instrument_type, self.instrument_key
 
 
 @dataclass(frozen=True)
@@ -251,7 +322,15 @@ class StopOutcome:
 def _member(row) -> Member:
     return Member(row["instrument_key"], json.loads(row["instrument_json"]), json.loads(row["chosen_json"] or "null"),
                   json.loads(row["contract_json"] or "null"), row["desired"] == "active", row["remove_mode"],
-                  int(row["changed_generation"]))
+                  int(row["changed_generation"]),
+                  json.loads(row["drift_json"] or "null") if "drift_json" in row.keys() else None)
+
+
+def _write_drift(conn, contour_id: str, key: str, rule: dict | None) -> None:
+    """Правило отключения участника (add-launch-guard): отдельно от ``_put_member``, чтобы запись участника его
+    не стирала."""
+    conn.execute("UPDATE contour_members SET drift_json=? WHERE contour_id=? AND instrument_key=?",
+                 (None if rule is None else json.dumps(rule, ensure_ascii=False), contour_id, key))
 
 
 def _members(conn, contour_id) -> tuple:
@@ -260,6 +339,16 @@ def _members(conn, contour_id) -> tuple:
     except sqlite3.OperationalError:
         return ()  # база ядра версии до add-contour-membership
     return tuple(_member(row) for row in rows)
+
+
+def _exclusions(conn, contour_id) -> tuple:
+    try:
+        rows = conn.execute("SELECT * FROM contour_exclusions WHERE contour_id=? ORDER BY rowid",
+                            (contour_id,)).fetchall()
+    except sqlite3.OperationalError:
+        return ()  # база ядра до add-binding-catalog-emulation
+    return tuple(Exclusion(row["instrument_type"], row["instrument_key"], row["remove_mode"], row["created_at"])
+                 for row in rows)
 
 
 def _desired(conn, row) -> Desired | None:
@@ -279,6 +368,43 @@ def read_desired(path: Path, contour_id: str) -> Desired | None:
     with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as conn:
         conn.row_factory = sqlite3.Row
         return _desired(conn, conn.execute("SELECT * FROM contours WHERE contour_id=?", (contour_id,)).fetchone())
+
+
+class CatalogStatusRefused(Exception):
+    """Привязки состава — черновик или в архиве справочника (add-binding-catalog-edit): состав не меняется."""
+
+    def __init__(self, refused: list[tuple[str, str]]) -> None:
+        super().__init__("; ".join(f"{key}: {reason}" for key, reason in refused))
+        self.refused = refused
+
+
+_STATUS_REASONS = {"draft": "Привязка — черновик: в состав контура на брокере входят только активные.",
+                   "archived": "Привязка в архиве справочника."}
+
+
+def _catalog_refusals(conn, keys) -> list[tuple[str, str]]:
+    """Добавляемые привязки не в статусе ``active`` справочника — в той же транзакции, что состав.
+
+    Строки справочника нет (справочника нет, тестовая база) — решает снимок управления, как до К2.
+    """
+    refused = []
+    for key in keys:
+        try:
+            row = conn.execute("SELECT status FROM catalog_bindings WHERE binding_id=?", (key,)).fetchone()
+        except sqlite3.OperationalError:
+            return []
+        if row is not None and row[0] != "active":
+            refused.append((key, _STATUS_REASONS.get(row[0], f"Привязка в статусе {row[0]}.")))
+    return refused
+
+
+def members_in(conn) -> dict[str, tuple]:
+    """Составы всех контуров тем же соединением (add-binding-catalog-edit): проверка справочника в транзакции."""
+    try:
+        ids = [row[0] for row in conn.execute("SELECT contour_id FROM contours ORDER BY contour_id").fetchall()]
+    except sqlite3.OperationalError:
+        return {}
+    return {contour_id: _members(conn, contour_id) for contour_id in ids}
 
 
 class CoreStateStore:
@@ -326,6 +452,14 @@ class CoreStateStore:
                     updated_at TEXT NOT NULL,
                     PRIMARY KEY (contour_id, instrument_key)
                 );
+                CREATE TABLE IF NOT EXISTS contour_exclusions (
+                    contour_id TEXT NOT NULL,
+                    instrument_type TEXT NOT NULL,
+                    instrument_key TEXT NOT NULL,
+                    remove_mode TEXT NOT NULL CHECK(remove_mode IN ('no_entries', 'close_all')),
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (contour_id, instrument_type, instrument_key)
+                );
                 CREATE TABLE IF NOT EXISTS heartbeat (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
                     core_pid INTEGER NOT NULL,
@@ -347,15 +481,32 @@ class CoreStateStore:
                     reason TEXT,
                     stop_requested INTEGER NOT NULL DEFAULT 0,
                     sync_json TEXT,
-                    bindings_json TEXT
+                    bindings_json TEXT,
+                    catalog_json TEXT
+                );
+                CREATE TABLE IF NOT EXISTS history_series (
+                    series_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    request_json TEXT NOT NULL,
+                    accepted_at TEXT NOT NULL
                 );
             """)
+            ensure_catalog_schema(conn)        # справочник привязок (add-binding-catalog-store)
             columns = {row[1] for row in conn.execute("PRAGMA table_info(contours)")}
             if "guards_reset" not in columns:      # база ядра до add-account-guards
                 conn.execute("ALTER TABLE contours ADD COLUMN guards_reset INTEGER NOT NULL DEFAULT 0")
             runs = {row[1] for row in conn.execute("PRAGMA table_info(history_runs)")}
             if "bindings_json" not in runs:        # база ядра до add-history-preflight-api
                 conn.execute("ALTER TABLE history_runs ADD COLUMN bindings_json TEXT")
+            if "catalog_json" not in runs:         # база ядра до add-binding-catalog-store
+                conn.execute("ALTER TABLE history_runs ADD COLUMN catalog_json TEXT")
+            if "series_id" not in runs:            # база ядра до add-history-series
+                conn.execute("ALTER TABLE history_runs ADD COLUMN series_id TEXT")
+            if "holdout_json" not in runs:
+                conn.execute("ALTER TABLE history_runs ADD COLUMN holdout_json TEXT")
+            members = {row[1] for row in conn.execute("PRAGMA table_info(contour_members)")}
+            if "drift_json" not in members:        # база ядра до add-launch-guard
+                conn.execute("ALTER TABLE contour_members ADD COLUMN drift_json TEXT")
             conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('schema_version', ?)",
                          (str(SCHEMA_VERSION),))
 
@@ -378,6 +529,11 @@ class CoreStateStore:
     def desired(self, contour_id: str) -> Desired | None:
         with self._connect() as conn:
             return _desired(conn, conn.execute("SELECT * FROM contours WHERE contour_id=?", (contour_id,)).fetchone())
+
+    def exclusions(self, contour_id: str) -> tuple:
+        """Исключённые инструменты справочника контура (add-binding-catalog-emulation) в порядке исключения."""
+        with self._connect() as conn:
+            return _exclusions(conn, contour_id)
 
     # ── Пульс ядра (add-contour-recovery) ──
 
@@ -402,16 +558,55 @@ class CoreStateStore:
 
     # ── Прогоны истории (add-history-contour) ──
 
-    def add_history_run(self, run_id: str, directory: str, request: dict, bindings: list | None = None) -> HistoryRun:
-        """Новый прогон в очереди; ``run_id`` уникален — его подбирает очередь; ``bindings`` — связки при постановке."""
+    def add_history_run(self, run_id: str, directory: str, request: dict, bindings: list | None = None,
+                        catalog: dict | None = None, holdout: dict | None = None) -> HistoryRun:
+        """Новый прогон в очереди; ``run_id`` уникален — его подбирает очередь; ``bindings`` — связки при постановке,
+        ``catalog`` — снимок справочника при постановке (add-binding-catalog-store), ``holdout`` — отметка
+        отложенной проверки (add-history-series)."""
         now = _now()
-        stored = None if bindings is None else json.dumps(bindings, ensure_ascii=False)
         with self._lock, self._connect() as conn:
-            conn.execute("""INSERT INTO history_runs(run_id,directory,request_json,state,accepted_at,bindings_json)
-                VALUES(?,?,?,?,?,?)""", (run_id, directory, json.dumps(request, ensure_ascii=False), RUN_QUEUED, now,
-                                         stored))
+            _insert_run(conn, NewRun(run_id, directory, request, bindings, catalog), now, None, holdout)
         return HistoryRun(run_id, directory, dict(request), RUN_QUEUED, now,
-                          bindings=None if bindings is None else list(bindings))
+                          bindings=None if bindings is None else list(bindings), catalog=catalog, holdout=holdout)
+
+    def add_history_series(self, series_id: str, title: str | None, request: dict, runs) -> list[HistoryRun]:
+        """Серия и все её прогоны одной транзакцией (add-history-series): ни одного или все."""
+        now = _now()
+        runs = list(runs)
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute("INSERT INTO history_series(series_id,title,request_json,accepted_at) VALUES(?,?,?,?)",
+                             (series_id, title, json.dumps(request, ensure_ascii=False), now))
+                for run in runs:
+                    _insert_run(conn, run, now, series_id, None)
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return [HistoryRun(run.run_id, run.directory, dict(run.request), RUN_QUEUED, now,
+                           bindings=None if run.bindings is None else list(run.bindings), catalog=run.catalog,
+                           series=series_id) for run in runs]
+
+    def history_series(self, series_id: str) -> HistorySeries | None:
+        with self._connect() as conn:
+            return _history_series(conn.execute("SELECT * FROM history_series WHERE series_id=?",
+                                                (series_id,)).fetchone())
+
+    def history_series_list(self, limit: int | None = None) -> list[HistorySeries]:
+        """Серии, новые первыми."""
+        sql, args = "SELECT * FROM history_series ORDER BY accepted_at DESC, series_id DESC", ()
+        if limit is not None:
+            sql, args = sql + " LIMIT ?", (limit,)
+        with self._connect() as conn:
+            return [_history_series(row) for row in conn.execute(sql, args).fetchall()]
+
+    def series_runs(self, series_id: str) -> list[HistoryRun]:
+        """Прогоны серии в порядке постановки (порядок вариантов)."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM history_runs WHERE series_id=? ORDER BY accepted_at, rowid",
+                                (series_id,)).fetchall()
+        return [_history_run(row) for row in rows]
 
     def update_history_run(self, run_id: str, **fields) -> HistoryRun | None:
         """Поля прогона: ``state``, времена, ``pid``, ``exit_code``, ``reason``, ``stop_requested``, ``market_data_sync``."""
@@ -446,12 +641,15 @@ class CoreStateStore:
             return [_history_run(row) for row in conn.execute(sql, args).fetchall()]
 
     def record_launch(self, contour_id: str, kind: str, instruments, *, source: str = "", command: str = "",
-                      payload: dict | None = None, members=None, expected: int | None = None) -> int:
+                      payload: dict | None = None, members=None, expected: int | None = None,
+                      drift: Mapping[str, dict | None] | None = None, replace_drift: bool = False) -> int:
         """Запуск: желаемое «работает» новым поколением и выбранный состав; возвращает поколение.
 
         ``members`` — участники ``Member`` с карточками контрактов; без них
         состав собирается из карточек ``instruments``. Прежний состав заменяется.
         ``expected`` — поколение из ``If-Match``: не совпало — ``RevisionChanged``.
+        ``drift`` — правила отключения (add-launch-guard): у оставшихся активными участников правило прежнее
+        (с ``replace_drift`` — из ``drift``), у новых — из ``drift``.
         """
         instruments = list(instruments)
         if members is None:
@@ -462,6 +660,9 @@ class CoreStateStore:
                 now = _now()
                 self._expect(conn, contour_id, "launch", payload if payload is not None else {"instruments": instruments},
                              expected, now)
+                refused = _catalog_refusals(conn, [member.key for member in members])
+                if refused:
+                    raise CatalogStatusRefused(refused)
                 generation = self._generation(conn, contour_id) + 1
                 conn.execute("""INSERT INTO contours(contour_id,kind,desired,stop_mode,generation,instruments_json,
                     source,command,updated_at) VALUES(?,?,'running',NULL,?,?,?,?,?)
@@ -469,9 +670,14 @@ class CoreStateStore:
                     generation=excluded.generation, instruments_json=excluded.instruments_json,
                     source=excluded.source, command=excluded.command, updated_at=excluded.updated_at""",
                     (contour_id, kind, generation, json.dumps(instruments, ensure_ascii=False), source, command, now))
+                kept = {member.key: member.drift for member in _members(conn, contour_id) if member.active}
                 conn.execute("DELETE FROM contour_members WHERE contour_id=?", (contour_id,))
                 for member in members:
                     self._put_member(conn, contour_id, member, generation, now)
+                    if member.key in kept and not replace_drift:
+                        _write_drift(conn, contour_id, member.key, kept[member.key])
+                    elif drift is not None and member.key in drift:
+                        _write_drift(conn, contour_id, member.key, drift[member.key])
                 self._log(conn, contour_id, "launch", payload if payload is not None else {"instruments": instruments},
                           generation, ACCEPTED, None, now)
                 conn.commit()
@@ -531,26 +737,31 @@ class CoreStateStore:
         return generation
 
     def record_membership(self, contour_id: str, *, add=(), remove=(), mode: str = NO_ENTRIES,
-                          payload: dict | None = None, expected: int | None = None) -> MembershipOutcome:
+                          payload: dict | None = None, expected: int | None = None, exclude=(), include=(),
+                          action: str | None = None) -> MembershipOutcome:
         """Изменение состава одной транзакцией с одним поколением.
 
         ``add`` — участники ``Member``: новые или возвращаемые из снятия;
         ``remove`` — ключи участников. Ничего не меняется — ``ignored``;
         ``no_entries`` поверх ``close_all`` — ``conflict`` для всей команды.
+        ``exclude`` — ``(вид, ключ)`` инструментов справочника, исключаемых с режимом ``mode``; ``include`` —
+        снимаемые исключения (add-binding-catalog-emulation). ``action`` — имя строки журнала команд.
         """
         if mode not in STOP_MODES:
             raise ValueError(f"Неизвестный режим снятия: {mode!r}")
         add, remove = list(add), list(remove)
+        exclude, include = [tuple(item) for item in exclude], [tuple(item) for item in include]
         payload = payload if payload is not None else {"add": [m.key for m in add], "remove": remove, "mode": mode}
+        action = action or ("remove" if remove else "add")
         with self._lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 now = _now()
-                self._expect(conn, contour_id, "remove" if remove else "add", payload, expected, now)
+                self._expect(conn, contour_id, action, payload, expected, now)
                 current = _desired(conn, conn.execute("SELECT * FROM contours WHERE contour_id=?",
                                                       (contour_id,)).fetchone())
-                outcome = self._membership(conn, contour_id, current, add, remove, mode, now)
-                self._log(conn, contour_id, "remove" if remove else "add", payload, outcome.generation or None,
+                outcome = self._membership(conn, contour_id, current, add, remove, mode, now, exclude, include)
+                self._log(conn, contour_id, action, payload, outcome.generation or None,
                           outcome.outcome, outcome.reason or None, now)
                 conn.commit()
             except BaseException:
@@ -558,7 +769,30 @@ class CoreStateStore:
                 raise
         return outcome
 
-    def _membership(self, conn, contour_id, current, add, remove, mode, now) -> MembershipOutcome:
+    @staticmethod
+    def _exclusion_changes(conn, contour_id, exclude, include, mode, now) -> int:
+        """Исключения в транзакции состава: новые и со сменой режима записываются, снятые удаляются."""
+        if not exclude and not include:
+            return 0
+        current = {item.ref: item for item in _exclusions(conn, contour_id)}
+        changed = 0
+        for ref in exclude:
+            old = current.get(ref)
+            if old is not None and old.remove_mode == mode:
+                continue
+            conn.execute("""INSERT INTO contour_exclusions(contour_id,instrument_type,instrument_key,remove_mode,
+                created_at) VALUES(?,?,?,?,?) ON CONFLICT(contour_id,instrument_type,instrument_key)
+                DO UPDATE SET remove_mode=excluded.remove_mode""", (contour_id, ref[0], ref[1], mode, now))
+            changed += 1
+        for ref in include:
+            if ref in current:
+                conn.execute("DELETE FROM contour_exclusions WHERE contour_id=? AND instrument_type=? "
+                             "AND instrument_key=?", (contour_id, ref[0], ref[1]))
+                changed += 1
+        return changed
+
+    def _membership(self, conn, contour_id, current, add, remove, mode, now, exclude=(), include=()
+                    ) -> MembershipOutcome:
         if current is None or not current.running:
             return MembershipOutcome(CONFLICT, 0 if current is None else current.generation,
                                      "контур не работает" if current is None else "контур останавливается")
@@ -584,7 +818,8 @@ class CoreStateStore:
             elif old.remove_mode == CLOSE_ALL and mode == NO_ENTRIES:
                 return MembershipOutcome(CONFLICT, current.generation,
                                          f"{old.name} уже закрывается, режим без входов не вернуть")
-        if not changes:
+        excluded = self._exclusion_changes(conn, contour_id, exclude, include, mode, now)
+        if not changes and not excluded:
             return MembershipOutcome(IGNORED, current.generation)
         generation = current.generation + 1
         for member in changes:
@@ -593,11 +828,15 @@ class CoreStateStore:
         return MembershipOutcome(ACCEPTED, generation)
 
     def record_bindings(self, contour_id: str, kind: str, *, add=(), remove=(), mode: str = NO_ENTRIES,
-                        payload: dict | None = None, expected: int | None = None) -> MembershipOutcome:
+                        payload: dict | None = None, expected: int | None = None,
+                        drift: Mapping[str, dict | None] | None = None,
+                        replace_drift: bool = False) -> MembershipOutcome:
         """Состав контура на брокере (add-sandbox-contour): работает и без запущенного процесса.
 
         Контура ещё нет — заводится строка «остановлен» без режима: состав ждёт
         первого запуска. Правила добавления и снятия — как у ``record_membership``.
+        ``drift`` — правила отключения (add-launch-guard) по ключу: новые в составе получают своё, уже активные —
+        только с ``replace_drift``; замена правила поколение не меняет (итог ``ignored``, если других изменений нет).
         """
         if mode not in STOP_MODES:
             raise ValueError(f"Неизвестный режим снятия: {mode!r}")
@@ -618,11 +857,26 @@ class CoreStateStore:
                 current = _desired(conn, row)
                 members = {member.key: member for member in current.members}
                 changes, outcome = [], None
+                # Черновик и архив справочника — не в состав (add-binding-catalog-edit), в той же транзакции.
+                refused = _catalog_refusals(conn, [member.key for member in add
+                                                   if members.get(member.key) is None
+                                                   or not members[member.key].active])
+                if refused:
+                    error = CatalogStatusRefused(refused)
+                    self._log(conn, contour_id, action, payload, current.generation or None, REJECTED, str(error),
+                              now)
+                    conn.commit()
+                    raise error
+                rules = {}
                 for member in add:
                     old = members.get(member.key)
                     if old is None or not old.active:
                         # Выбор и карточка контракта от ядра (add-tinvest-orders) — вместе с участником.
                         changes.append(Member(member.key, member.instrument, member.chosen, member.contract))
+                        if drift is not None and member.key in drift:
+                            rules[member.key] = drift[member.key]
+                    elif replace_drift and drift is not None and member.key in drift:
+                        rules[member.key] = drift[member.key]
                 for key in remove:
                     old = members.get(key)
                     if old is None:
@@ -638,6 +892,9 @@ class CoreStateStore:
                         self._put_member(conn, contour_id, member, outcome.generation, now)
                     conn.execute("UPDATE contours SET generation=?, updated_at=? WHERE contour_id=?",
                                  (outcome.generation, now, contour_id))
+                if outcome.outcome != CONFLICT:
+                    for key, rule in rules.items():
+                        _write_drift(conn, contour_id, key, rule)
                 self._log(conn, contour_id, action, payload, outcome.generation or None, outcome.outcome,
                           outcome.reason or None, now)
                 conn.commit()

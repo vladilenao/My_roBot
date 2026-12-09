@@ -180,8 +180,10 @@ class TestQueue:
             "covered": True, "stop_reason": "диапазон обработан полностью", "trades": 7, "net_pnl": rub("12.5"),
             "fees": rub("1"), "balance": rub("100012.5"), "open_positions": [],
             "bindings": None,  # отчёт прежней версии — без связок (add-history-preflight-api)
-            "_links": {"run": {"href": f"/api/v1/history/{run_id}"}}})
+            "_links": {"run": {"href": f"/api/v1/history/{run_id}"},
+                       "stats": {"href": f"/api/v1/history/{run_id}/stats"}}})
         assert runs.queue.run(run_id)["_links"]["report"] == {"href": f"/api/v1/history/{run_id}/report"}
+        assert runs.queue.run(run_id)["_links"]["stats"] == {"href": f"/api/v1/history/{run_id}/stats"}
 
     def test_failed_process_start_frees_slot(self, runs):
         class Broken(FakeProcess):

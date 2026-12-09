@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from src.market_context.models import MarketContext, TrendDirection
+from src.part_about import PartAbout
 from src.strategies.contracts import Decision, SignalType
 from src.trade_management.audit import CalculationTrace, MeasuredValue, TraceLinks, TraceOutcome, calculation_trace
 
@@ -15,6 +16,11 @@ class BasicLevelsFilter:
     Блокирует BUY при нисходящем тренде и SELL при восходящем, превращая их в
     HOLD. Боковой тренд и совпадающие сигналы проходят без изменений.
     """
+
+    ABOUT = PartAbout(
+        title="По тренду",
+        summary="Не пускает покупки при нисходящем тренде и продажи при восходящем; в боковике пропускает всё.",
+    )
 
     def apply(
         self,

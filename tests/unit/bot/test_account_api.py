@@ -37,9 +37,9 @@ def test_bad_account_target_bodies(body):
 
 
 def test_account_target_parsing():
-    assert parse_account_target({"mode": "on"}) == ("on", None, False)
-    assert parse_account_target({"mode": "on", "bindings": ["future-ng-macd"]}) == ("on", ("future-ng-macd",), False)
-    assert parse_account_target({"mode": "close_all", "confirm": True}) == ("close_all", None, True)
+    assert parse_account_target({"mode": "on"})[:3] == ("on", None, False)
+    assert parse_account_target({"mode": "on", "bindings": ["future-ng-macd"]})[:3] == ("on", ("future-ng-macd",), False)
+    assert parse_account_target({"mode": "close_all", "confirm": True})[:3] == ("close_all", None, True)
 
 
 @pytest.fixture
@@ -129,22 +129,20 @@ def _live(tmp_path, sandbox=("future-ng-macd",)):
     supervisor = FakeSupervisor(tmp_path / "contours" / "account")
     supervisor.kind = "account"
 
-    def members():
-        desired = store.desired("sandbox")
-        return set() if desired is None else {m.key for m in desired.members if m.active}
-
     control = AccountControl(kind="account", core_state=store, supervisor=supervisor, share_strategies=SHARES,
-                             future_strategies=FUTURES, orders_enabled=True, sandbox_members=members)
+                             future_strategies=FUTURES, orders_enabled=True)
     return control, supervisor
 
 
-def test_binding_outside_sandbox_rejected(tmp_path):
+def test_binding_outside_sandbox_accepted(tmp_path):
+    """Состав песочницы не нужен (add-launch-guard, решение 1); неизвестная привязка — по-прежнему 422."""
     control, _ = _live(tmp_path)
     status, payload = control.change_account_bindings(("share-sber-ma",), remove=False, mode="no_entries",
                                                       confirm=False, expected=None)
+    assert status == 202 and [m["id"] for m in payload["members"]] == ["share-sber-ma"]
+    status, payload = control.change_account_bindings(("share-sber-unknown",), remove=False, mode="no_entries",
+                                                      confirm=False, expected=None)
     assert status == 422 and payload["code"] == "BINDINGS_REJECTED"
-    assert payload["rejections"] == [{"binding": "share-sber-ma",
-                                      "reason": "Привязки нет в составе песочницы: путь эмуляция → песочница → счёт."}]
 
 
 def test_binding_from_sandbox_added_without_confirm(tmp_path):
@@ -180,7 +178,7 @@ def test_start_with_sandbox_binding(tmp_path):
     assert status == 409 and payload["code"] == "ALREADY_RUNNING"
 
 
-def test_start_with_binding_outside_sandbox_rejected(tmp_path):
+def test_start_with_binding_outside_sandbox(tmp_path):
     control, supervisor = _live(tmp_path, sandbox=())
     status, payload = control.put_account_target("on", ("future-ng-macd",), False, None)
-    assert status == 422 and not supervisor.launched
+    assert status == 202 and supervisor.launched

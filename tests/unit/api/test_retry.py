@@ -1,10 +1,16 @@
 from unittest.mock import patch, MagicMock
 import pytest
 from src.api.retry import (
-    api_call_with_retry, with_retry,
+    api_call_with_retry, with_retry, doubling_delay,
     _is_rate_limited, _parse_reset_delay, rate_limit_reset_secs,
     DEFAULT_MAX_RETRIES, DEFAULT_BASE_DELAY,
 )
+
+
+@pytest.mark.parametrize("attempts, expected", [(0, 1), (1, 1), (2, 2), (5, 16), (9, 256), (10, 300),
+                                                (1024, 300), (1025, 300), (10 ** 6, 300)])
+def test_doubling_delay_is_bounded_for_any_number_of_attempts(attempts, expected):
+    assert doubling_delay(1.0, attempts, 300) == expected
 
 
 class TestIsRateLimited:

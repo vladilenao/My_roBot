@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from src.assembly import contour
+from src.catalog import BindingCatalog
 from src.events.types import EventType
 from src.instruments.model import Instrument
 
@@ -36,7 +37,7 @@ def _runtime(tmp_path):
     ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
         "src.assembly.contour.print_contract_metadata"
     ), patch("src.assembly.contour._risk_limits"):
-        runtime = contour._build_runtime([SBER], MagicMock(), bus, tmp_path)
+        runtime = contour._build_runtime([SBER], MagicMock(), bus, tmp_path, catalog=BindingCatalog())
     return runtime, bus, managers[0]["execution_observer"]
 
 

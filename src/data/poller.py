@@ -208,7 +208,11 @@ class LiveMarketDataPoller:
             finally:
                 self.watchdog.end(self.LIVE_LANE)
             if not worked:
-                calendar_delay = self._worker.next_wakeup_delay()
+                try:
+                    calendar_delay = self._worker.next_wakeup_delay()
+                except Exception as exc:
+                    log.warning("Пауза живой полосы по календарю не рассчитана: %s", exc)
+                    calendar_delay = None
                 timeout = self._poll_seconds if calendar_delay is None else max(0.05, min(self._poll_seconds, calendar_delay))
                 self._wake.wait(timeout)
                 self._wake.clear()

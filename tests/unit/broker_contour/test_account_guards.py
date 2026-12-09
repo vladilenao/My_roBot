@@ -224,6 +224,10 @@ def test_guard_messages_render():
         "guard_tripped", contour="account", account="…7029", event_id="e", guard="broker_rejects",
         guard_detail={"count": 3, "reasons": ["broker:30042"]}))
     assert "POST /api/v1/account/guards/reset" in account and "/sandbox/" not in account
+    finam = render_broker_account(Event.broker_account(
+        "guard_tripped", contour="finam", account="…3322", event_id="e", guard="broker_rejects",
+        guard_detail={"count": 3, "reasons": ["broker:145"]}))
+    assert "POST /api/v1/finam/guards/reset" in finam and "/sandbox/" not in finam     # add-finam-orders
     assert "командой сброса" in text("guard_cleared", guard="broker_rejects", reason="command")
     assert "новый торговый день" in text("guard_cleared", guard="daily_loss", reason="new-day")
 

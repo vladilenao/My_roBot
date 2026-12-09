@@ -12,6 +12,9 @@ from src.strategies.registry import (
 )
 from src.strategies.names import StrategyName
 from src.strategies.base_strategy import StrategyConfig
+from src.part_about import StrategyAbout
+
+DUMMY_ABOUT = StrategyAbout(title="Тест", style="trend", summary="Тестовая стратегия.", details="Только для тестов.")
 
 
 @pytest.fixture(autouse=True)
@@ -21,6 +24,7 @@ def clean_registry(monkeypatch):
 
 class DummyStrategy:
     NAME = "dummy_a"
+    ABOUT = DUMMY_ABOUT
     STRATEGY_WINDOW = 3
 
     def __init__(self, config=None):
@@ -135,6 +139,7 @@ def test_discover_strategies_skips_when_already_loaded(monkeypatch):
 
 class AlphaDummy:
     NAME = "a_dummy"
+    ABOUT = DUMMY_ABOUT
     STRATEGY_WINDOW = 3
 
     def __init__(self, config=None):

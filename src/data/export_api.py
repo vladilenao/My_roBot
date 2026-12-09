@@ -35,10 +35,17 @@ _CONSUMER_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _CONTROL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 # Прежняя оболочка контуров (до rework-contour-api): все её маршруты отвечают 404.
 _CONTOURS = "/api/v1/contours"
-# /api/v1/history/{run_id}[/stop|/report|/log]; run_id — имя папки прогона.
-_RUN = re.compile(r"^/api/v1/history/([0-9]{8}-[0-9]{6}(?:-[0-9]+)?)(?:/(stop|report|log))?$")
+# /api/v1/history/{run_id}[/stop|/report|/log|/stats[/{binding_id}]]; run_id — имя папки прогона,
+# binding_id — по правилу ``id`` привязки справочника (add-run-binding-stats).
+_RUN = re.compile(r"^/api/v1/history/([0-9]{8}-[0-9]{6}(?:-[0-9]+)?)"
+                  r"(?:/(stop|report|log)|/(stats)(?:/([a-z0-9][a-z0-9_.-]{1,63}))?)?$")
+_RUN_TRACE = re.compile(r"^/api/v1/history/([0-9]{8}-[0-9]{6}(?:-[0-9]+)?)/(?:signals/([^/]+)|trades/([^/]+)/trace)$")
+# /api/v1/history/series/{series_id}[/stop] (add-history-series).
+_SERIES = re.compile(r"^/api/v1/history/series/(series-[0-9]{8}-[0-9]{6}(?:-[0-9]+)?)(/stop)?$")
+# …/{контур}/signals/{signal} и …/{контур}/trades/{trade}/trace (add-decision-trace-api); id сверяет журнал.
+_TRACE = re.compile(r"^(/api/v1/[a-z]+)/(?:signals/([^/]+)|trades/([^/]+)/trace)$")
 _CONTROL_PREFIXES = (_CONTOURS, views.CORE, views.EMULATION, views.HISTORY, views.SANDBOX, *views.LIVE_BASES,
-                     views.CANDLES)
+                     views.CANDLES, views.CATALOG)
 
 
 def _live_path(path: str) -> bool:
@@ -47,6 +54,19 @@ def _live_path(path: str) -> bool:
 
 
 _OPENAPI = Path(__file__).resolve().parents[2] / "docs" / "api" / "openapi.yaml"
+
+
+def _read_openapi(path: Path = _OPENAPI) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError as exc:
+        log.warning("OpenAPI не прочитан из сборки (%s): /openapi.yaml недоступен", type(exc).__name__)
+        return None
+
+
+# Читается при импорте, пока временная распаковка сборки свежая: позже файл может пропасть
+# (fix-onefile-bundle-resources).
+_OPENAPI_TEXT = _read_openapi()
 # Маршруты экспорта рыночных данных и отчёта кластеров: им нужна рыночная база ядра.
 _EXPORT_GET = ("/api/v1/market-data/source", "/api/v1/market-data/changes",
                "/api/v1/market-data/trading-schedules", "/api/v1/clusters/report")
@@ -84,11 +104,15 @@ class MarketDataExportServer:
         # Отчёт «Песочница против эмуляции» (src.bot.comparison_view.ContourComparison,
         # add-account-vs-emulation-report) или None — ресурс отвечает 404.
         self.comparison = None
-        # Сравнение «Счёт — песочница — эмуляция» (enable-live-trading) или None — ресурс отвечает 404.
-        self.account_comparison = None
+        # Сравнения контуров вида «счёт» (enable-live-trading, add-finam-compare): путь отчёта → отчёт;
+        # пути нет — ресурс отвечает 404.
+        self.comparisons: dict = {}
         # Индикаторы стратегий привязок на свечах базы (src.bot.indicators_view.IndicatorsView, add-indicators-api)
         # или None — ресурс отвечает 404.
         self.indicators = None
+        # Справочник инструментов и привязок (src.bot.catalog_view.CatalogView, add-binding-catalog-store)
+        # или None — ресурс отвечает 404.
+        self.catalog = None
         self.host = host
         self.port = port
         self._server: ThreadingHTTPServer | None = None
@@ -105,6 +129,18 @@ class MarketDataExportServer:
             self.live.pop(views.ACCOUNT, None)
         else:
             self.live[views.ACCOUNT] = resource
+
+    @property
+    def account_comparison(self):
+        """Сравнение «Счёта» (прежнее имя поля): строка таблицы ``comparisons``."""
+        return self.comparisons.get(views.ACCOUNT_COMPARISON)
+
+    @account_comparison.setter
+    def account_comparison(self, report) -> None:
+        if report is None:
+            self.comparisons.pop(views.ACCOUNT_COMPARISON, None)
+        else:
+            self.comparisons[views.ACCOUNT_COMPARISON] = report
 
     def live_resource(self, path: str):
         """Ресурс контура вида «счёт», которому принадлежит путь, или ``None``."""
@@ -158,7 +194,10 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         if parsed.path == "/openapi.yaml":
-            self._send_text(HTTPStatus.OK, _OPENAPI.read_text(encoding="utf-8"), "application/yaml; charset=utf-8")
+            if _OPENAPI_TEXT is None:
+                self._send_text(HTTPStatus.NOT_FOUND, "openapi.yaml недоступен\n", "text/plain; charset=utf-8")
+            else:
+                self._send_text(HTTPStatus.OK, _OPENAPI_TEXT, "application/yaml; charset=utf-8")
             return
         if parsed.path == "/docs":
             self._send_text(HTTPStatus.OK, _swagger_html(), "text/html; charset=utf-8")
@@ -246,6 +285,8 @@ class _Handler(BaseHTTPRequestHandler):
                 found["sandbox"] = views.SANDBOX
             found.update({resource.kind: base for base, resource in server.live.items()})
             found["candles"] = views.CANDLES
+            if server.catalog is not None:
+                found["catalog"] = views.CATALOG
         if export:
             found.update({"market-data": "/api/v1/market-data/source", "clusters-report": "/api/v1/clusters/report"})
         found["docs"] = "/docs"
@@ -280,8 +321,8 @@ class _Handler(BaseHTTPRequestHandler):
         if path == views.SANDBOX or path.startswith(views.SANDBOX + "/"):
             self._sandbox_get(path, query)
             return
-        if path == views.ACCOUNT_COMPARISON and server.account_comparison is not None:
-            self._comparison_get(query, server.account_comparison)
+        if path in server.comparisons:
+            self._comparison_get(query, server.comparisons[path])
             return
         live = server.live_resource(path)
         if live is not None:
@@ -292,6 +333,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == views.CANDLES or path.startswith(views.CANDLES + "/"):
             self._candles_get(path, query)
+            return
+        if path == views.CATALOG or path.startswith(views.CATALOG + "/"):
+            self._catalog_get(path, query)
             return
         if path == views.EMULATION:
             view = control.emulation()
@@ -334,11 +378,23 @@ class _Handler(BaseHTTPRequestHandler):
                 "items": history.runs(state, limit) if history is not None else [],
                 "_links": views.links(self=views.HISTORY, home=views.HOME)})
             return
+        if path == views.HISTORY_SERIES or path == views.HISTORY_PERIODS or path.startswith(views.HISTORY_SERIES + "/"):
+            self._series_get(path, query)
+            return
+        traced = _RUN_TRACE.match(path)
+        if traced is not None:
+            # Расчёты и решения сигнала или сделки прогона истории (add-decision-trace-api).
+            run_id, signal, trade = traced.groups()
+            if history is None:
+                self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"Прогона {run_id!r} нет.")
+            else:
+                self._reply(*history.trace(run_id, "signal" if signal is not None else "trade", signal or trade))
+            return
         run = _RUN.match(path)
         if run is None or run.group(2) == "stop":
             self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Эндпоинт не найден.")
             return
-        run_id, part = run.groups()
+        run_id, part, stats, binding_id = run.groups()
         if part == "log":
             tail = self._tail(query)
             if tail is None:
@@ -355,16 +411,81 @@ class _Handler(BaseHTTPRequestHandler):
         if part == "report":
             self._reply(*history.report(run_id))
             return
+        if stats is not None:
+            # Статистика прогона по связкам (add-run-binding-stats).
+            self._reply(*history.stats(run_id, binding_id))
+            return
         payload = history.run(run_id)
         if payload is None:
             self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"Прогона {run_id!r} нет.")
         else:
             self._json(HTTPStatus.OK, payload)
 
+    def _series_get(self, path: str, query: dict[str, list[str]]) -> None:
+        """Серии прогонов и тронутые периоды инструмента (add-history-series)."""
+        from src.assembly.history_runs import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
+
+        history = self.export_server.control.history
+        if path == views.HISTORY_PERIODS:
+            self._periods_get(history, query)
+            return
+        if path == views.HISTORY_SERIES:
+            limit = _integer(query, "limit", default=LIST_LIMIT_DEFAULT, minimum=1)
+            if set(query) - {"limit"} or limit is None or limit > LIST_LIMIT_MAX:
+                self._problem(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST", f"limit — целое от 1 до {LIST_LIMIT_MAX}.")
+                return
+            self._json(HTTPStatus.OK, {"items": history.series_list(limit) if history is not None else [],
+                                       "_links": views.links(self=views.HISTORY_SERIES, history=views.HISTORY)})
+            return
+        match = _SERIES.match(path)
+        payload = None if match is None or match.group(2) or history is None else history.series(match.group(1))
+        if payload is None:
+            self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Серии нет." if match and not match.group(2)
+                          else "Эндпоинт не найден.")
+        else:
+            self._json(HTTPStatus.OK, payload)
+
+    def _periods_get(self, history, query: dict[str, list[str]]) -> None:
+        from urllib.parse import urlencode
+
+        unknown = set(query) - {"instrument", "from", "to"}
+        instrument = _one(query, "instrument")
+        if unknown or instrument is None or not instrument.strip():
+            self._problem(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST",
+                          "instrument обязателен (код семейства или тикер); другие параметры — from и to."
+                          if not unknown else f"Неизвестные параметры: {', '.join(sorted(unknown))}.")
+            return
+        start, end = (None, None)
+        if "from" in query or "to" in query:
+            start, end = _period_moment(_one(query, "from")), _period_moment(_one(query, "to"))
+            if start is None or end is None or start >= end:
+                self._problem(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST",
+                              "from и to — вместе, ГГГГ-ММ-ДД ЧЧ:ММ (UTC) или ISO 8601 с поясом; from раньше to.")
+                return
+        body = history.periods(instrument, start, end) if history is not None else {
+            "instrument": instrument.strip(), "attempts": [], "touched": [], "untouched": [{"from": None, "to": None}],
+            "check": None}
+        if start is not None and history is None:
+            body["check"] = {"from": _utc(start), "to": _utc(end), "runs": 0, "attempts": 0, "same_period": 0,
+                             "clean": True}
+        params = {"instrument": instrument.strip(), **({"from": _one(query, "from"), "to": _one(query, "to")}
+                                                        if start is not None else {})}
+        self._json(HTTPStatus.OK, {**body, "_links": views.links(self=views.HISTORY_PERIODS + "?" + urlencode(params),
+                                                                  history=views.HISTORY)})
+
     def _trading_get(self, path: str, query: dict[str, list[str]]) -> bool:
         """Позиции, сделки, итоги и счёт контура по журналу (add-contour-trades-api); False — маршрут не этот."""
         from src.bot.trades_view import TradesError
 
+        traced = _TRACE.match(path)
+        if traced is not None and traced.group(1) in self.export_server.trading:
+            # Расчёты и решения сигнала или сделки журнала контура (add-decision-trace-api).
+            what, ref = ("signal", traced.group(2)) if traced.group(2) is not None else ("trade", traced.group(3))
+            try:
+                self._json(HTTPStatus.OK, self.export_server.trading[traced.group(1)].trace(what, ref))
+            except TradesError as exc:
+                self._problem(exc.status, exc.code, exc.detail)
+            return True
         base, _, part = path.rpartition("/")
         trading = self.export_server.trading.get(base)
         if trading is None or part not in trading.parts:
@@ -397,6 +518,48 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, (comparison or self.export_server.comparison).report(query))
         except TradesError as exc:
             self._problem(exc.status, exc.code, exc.detail)
+
+    def _catalog_get(self, path: str, query: dict[str, list[str]]) -> None:
+        """Справочник инструментов и привязок (add-binding-catalog-store): только чтение, ``ETag`` — ревизия."""
+        from src.bot.catalog_view import CatalogViewError
+
+        catalog = self.export_server.catalog
+        if catalog is None:
+            self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Справочник недоступен в этом процессе.")
+            return
+        try:
+            payload, revision = catalog.get(path, query)
+        except CatalogViewError as exc:
+            self._problem(exc.status, exc.code, exc.detail, exc.extra)
+            return
+        headers = views.etag(revision)
+        if path.rstrip("/") == views.CATALOG_EXPORT:
+            # Файл выгрузки справочника (add-binding-catalog-export): имя — ревизия и дата выгрузки.
+            day = str(payload.get("exported_at") or "")[:10].replace("-", "")
+            headers["Content-Disposition"] = f'attachment; filename="catalog-r{revision}-{day}.json"'
+        self._json(HTTPStatus.OK, payload, headers=headers)
+
+    def _catalog_command(self, path: str) -> None:
+        """Команды справочника (add-binding-catalog-edit): ``If-Match`` — ревизия, ответ — ресурс с ``ETag``."""
+        from src.bot.catalog_view import CatalogViewError
+
+        catalog = self.export_server.catalog
+        commands = None if catalog is None else catalog.commands
+        if commands is None:
+            self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Правка справочника недоступна в этом процессе.")
+            return
+        expected = _if_match(self.headers.get("If-Match"))
+        try:
+            body = self._read_json()
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+            self._problem(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST", "Тело команды — JSON-объект.")
+            return
+        try:
+            status, payload, headers = commands.handle(self.command, path, body, expected)
+        except CatalogViewError as exc:
+            self._problem(exc.status, exc.code, exc.detail, exc.extra)
+            return
+        self._json(HTTPStatus(status), payload, headers=headers)
 
     def _candles_get(self, path: str, query: dict[str, list[str]]) -> None:
         """Свечи рыночной базы ядра (add-candles-api): только чтение, без брокера."""
@@ -483,16 +646,16 @@ class _Handler(BaseHTTPRequestHandler):
                 status, payload = resource.reset_guards(parse_guards_reset(body))
                 headers = None
             elif path == base + "/target":
-                mode, bindings, confirm = parse_account_target(body)
-                status, payload = resource.put_account_target(mode, bindings, confirm, expected)
+                mode, bindings, confirm, drift = parse_account_target(body)
+                status, payload = resource.put_account_target(mode, bindings, confirm, expected, drift=drift)
                 headers = views.etag((payload.get("target") or {}).get("revision")) if status < 400 else None
                 if status == HTTPStatus.ACCEPTED:
                     headers = {**(headers or {}), "Location": base}
             else:
                 remove = path == base + "/bindings/remove"
-                ids, mode, confirm = parse_account_bindings(body, remove=remove)
+                ids, mode, confirm, drift = parse_account_bindings(body, remove=remove)
                 status, payload = resource.change_account_bindings(ids, remove=remove, mode=mode, confirm=confirm,
-                                                                   expected=expected)
+                                                                   expected=expected, drift=drift)
                 headers = views.etag(payload.get("revision")) if status < 400 else None
         except BadCommand as exc:
             self._problem(HTTPStatus.BAD_REQUEST, exc.code, exc.message)
@@ -552,9 +715,17 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _control_command(self, path: str) -> None:
         """Команды управления: режим эмуляции, состав пачкой, прогон истории и его остановка."""
-        from src.bot.launch_control import BadCommand, parse_add, parse_history, parse_remove, parse_target
+        from src.bot.launch_control import (
+            BadCommand, parse_add, parse_history, parse_remove, parse_series, parse_target,
+        )
 
         control = self.export_server.control
+        if path == views.CATALOG or path.startswith(views.CATALOG + "/"):
+            self._catalog_command(path)
+            return
+        if self.command == "PATCH":
+            self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Эндпоинт не найден.")
+            return
         if path == views.SANDBOX or path.startswith(views.SANDBOX + "/"):
             self._sandbox_command(path)
             return
@@ -564,6 +735,15 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if _live_path(path):
             self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Контур недоступен в этом процессе.")
+            return
+        series = _SERIES.match(path)
+        if series is not None and series.group(2) and self.command == "POST":
+            # Стоп серии (add-history-series): тело не нужно и не читается.
+            history = control.history
+            if history is None:
+                self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"Серии {series.group(1)!r} нет.")
+            else:
+                self._reply(*history.stop_series(series.group(1)))
             return
         run = _RUN.match(path)
         if run is not None and run.group(2) == "stop" and self.command == "POST":
@@ -575,7 +755,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._reply(*history.stop(run.group(1)))
             return
         routes = {("PUT", views.EMULATION_TARGET), ("POST", views.EMULATION_INSTRUMENTS),
-                  ("POST", views.EMULATION_REMOVE), ("POST", views.HISTORY), ("POST", views.HISTORY_PREFLIGHT)}
+                  ("POST", views.EMULATION_REMOVE), ("POST", views.HISTORY), ("POST", views.HISTORY_PREFLIGHT),
+                  ("POST", views.HISTORY_SERIES)}
         if (self.command, path) not in routes:
             self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Эндпоинт не найден.")
             return
@@ -597,6 +778,15 @@ class _Handler(BaseHTTPRequestHandler):
                     self._problem(HTTPStatus.CONFLICT, "HISTORY_UNAVAILABLE", "Очередь прогонов истории не запущена.")
                     return
                 self._reply(*control.history.preflight(request))
+                return
+            if path == views.HISTORY_SERIES:
+                series_request = parse_series(body)
+                if control.history is None:
+                    self._problem(HTTPStatus.CONFLICT, "HISTORY_UNAVAILABLE", "Очередь прогонов истории не запущена.")
+                    return
+                status, payload = control.history.submit_series(series_request)
+                headers = {"Location": views.series_href(payload["id"])} if status == HTTPStatus.ACCEPTED else None
+                self._reply(status, payload, headers)
                 return
             if path == views.HISTORY:
                 request = parse_history(body)
@@ -695,6 +885,10 @@ class _Handler(BaseHTTPRequestHandler):
         if self._control_allowed():
             self._control_command(parsed.path)
 
+    def do_PATCH(self) -> None:  # noqa: N802
+        """Правка справочника (add-binding-catalog-edit); других маршрутов ``PATCH`` нет."""
+        self.do_POST()
+
     def _authorised(self) -> bool:
         return _bearer_matches(self.headers.get("Authorization", ""), self.export_server.token)
 
@@ -754,6 +948,29 @@ def _if_match(header: str | None) -> int | None:
 def _bearer_matches(header: str, token: str | None) -> bool:
     prefix = "Bearer "
     return bool(token) and header.startswith(prefix) and hmac.compare_digest(header[len(prefix):], token)
+
+
+def _period_moment(text: str | None):
+    """Граница периода (add-history-series): ``ГГГГ-ММ-ДД ЧЧ:ММ`` (UTC) или ISO 8601 с поясом; иначе ``None``."""
+    from datetime import datetime, timezone
+
+    if text is None:
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    except ValueError:
+        pass
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _utc(moment) -> str:
+    from datetime import timezone
+
+    return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _one(query: dict[str, list[str]], key: str) -> str | None:

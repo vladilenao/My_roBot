@@ -7,6 +7,7 @@ from typing import TypeVar
 from src.strategies.contracts import Assignment, Strategy
 from src.strategies.base_strategy import StrategyConfig
 from src.logging_setup import get_logger
+from src.part_about import StrategyAbout, check_about
 
 log = get_logger(__name__)
 
@@ -22,6 +23,8 @@ def register(cls: type[T]) -> type[T]:
         raise ValueError("У класса стратегии должен быть атрибут NAME")
     if name in _registry:
         raise ValueError(f"Стратегия '{name}' уже зарегистрирована")
+    # Описание для людей обязательно (add-strategy-parts-api): без него робот не стартует.
+    check_about(name, getattr(cls, "ABOUT", None), StrategyAbout)
     _registry[name] = cls  # type: ignore[assignment]
     return cls
 
@@ -62,6 +65,40 @@ def all_strategies() -> list[Strategy]:
 def strategy_names() -> list[str]:
     _discover_strategies()
     return sorted(_registry)
+
+
+def strategy_about(name: str) -> StrategyAbout:
+    """Описание стратегии для людей (атрибут ``ABOUT`` её класса)."""
+    return _known(name).ABOUT  # type: ignore[attr-defined]
+
+
+def strategy_capabilities(name: str) -> frozenset[str]:
+    """Возможности стратегии — только из её ``ABOUT.capabilities``."""
+    return frozenset(strategy_about(name).capabilities)
+
+
+def default_config(name: str) -> StrategyConfig | None:
+    """Конфигурация стратегии по умолчанию — ``DEFAULT_CONFIG`` модуля её класса (индикаторы и окно)."""
+    module = importlib.import_module(_known(name).__module__)
+    config = getattr(module, "DEFAULT_CONFIG", None)
+    return config if isinstance(config, StrategyConfig) else None
+
+
+def strategy_window(name: str) -> int | None:
+    """Окно подтверждения в свечах: ``ABOUT.window``, иначе ``strategy_window`` конфигурации; нет окна — ``None``."""
+    window = strategy_about(name).window
+    if window is None:
+        config = default_config(name)
+        window = config.strategy_window if config is not None else None
+    return window or None
+
+
+def _known(name: str) -> type[Strategy]:
+    _discover_strategies()
+    if name not in _registry:
+        available = ", ".join(sorted(_registry)) or "нет зарегистрированных"
+        raise ValueError(f"Неизвестная стратегия '{name}'. Доступны: {available}")
+    return _registry[name]
 
 
 def validate_assignments(

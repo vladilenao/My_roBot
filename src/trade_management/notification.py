@@ -19,7 +19,7 @@ def plan_data(plan, quantity):
     allocations = {} if economics is None else economics.target_quantities
     if not allocations and quantity > 0 and plan.targets:
         allocation = allocate_target_quantities(quantity, plan.targets,
-            retain_remainder_for_trailing=plan.profile.name == "atr_trend")
+            retain_remainder_for_trailing=plan.profile.kind == "atr_trend")
         allocations = {t.target_id: t.quantity for t in allocation.targets}
     return {"entry": plan.reference_entry, "stop": plan.stop_price, "quantity": quantity,
             "targets": tuple({"id": t.target_id, "number": i + 1, "price": t.price,

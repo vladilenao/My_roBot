@@ -8,6 +8,7 @@ import pytest
 
 import run
 from src.assembly import contour, core
+from src.catalog import BindingCatalog
 from src.data.cache import MarketDataCache
 from src.data.ingestion import IngestionWorker
 from src.data.ingestion_settings import MarketDataSettings
@@ -28,11 +29,11 @@ def test_core_start_opens_market_data_then_attaches_export(monkeypatch, tmp_path
     store = object()
     monkeypatch.setattr(core, "MARKET_DATA_SETTINGS", MarketDataSettings(independent_lanes=lanes))
     monkeypatch.setattr(core, "_start_early_market_data",
-                        lambda state_dir, provider: order.append("early") or SimpleNamespace(market_store=store))
+                        lambda state_dir, provider, timeframes: order.append("early") or SimpleNamespace(market_store=store))
     monkeypatch.setattr(core, "_build_market_data",
                         lambda **kw: order.append("data") or (None, store, None, None, None, object()))
-    monkeypatch.setattr(core, "_cluster_report", lambda market_store, state_dir: "report")
-    live = core.LiveCore(tmp_path, SimpleNamespace())
+    monkeypatch.setattr(core, "_cluster_report", lambda market_store, state_dir, catalog: "report")
+    live = core.LiveCore(tmp_path, SimpleNamespace(), catalog=BindingCatalog())
     live.export_server = SimpleNamespace(attach_market=lambda market, report: order.append(("attach", market, report)))
     live.start_market()
     assert order == [started, ("attach", store, "report")]

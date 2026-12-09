@@ -179,7 +179,7 @@ def first_fixation(plan: TradePlan, state: TradeState) -> bool:
     """Первая фиксация прибыли: цель tp-1; у ma_cloud без целей — частичный выход в плюс."""
     if "tp-1" in state.completed_target_ids:
         return True
-    return (plan.profile.name == "ma_cloud" and state.realized_pnl > 0
+    return (plan.profile.kind == "ma_cloud" and state.realized_pnl > 0
             and 0 < state.quantity < state.max_quantity)
 
 

@@ -7,8 +7,7 @@ from functools import partial
 from uuid import uuid4
 import pandas as pd
 
-from src.config import (ANALYSIS_DEPTH, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS, TIMEFRAMES, CATCH_UP_BARS,
-                        CLEARING_TIMES)
+from src.config import ANALYSIS_DEPTH, TIMEFRAMES, CATCH_UP_BARS, CLEARING_TIMES
 from src.data.analysis_window import analysis_window
 from src.data.live_state import LivePairState, StatusCadence
 from src.events.event import Event
@@ -61,7 +60,7 @@ class LiveAnalysis:
         if binding.id not in self.requirements:
             self.requirements[binding.id] = binding_requirements(binding,
                 self.bot._strategy_cache[binding.strategy, binding.timeframe],
-                TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS, tuple(TIMEFRAMES))
+                self.bot.management_profiles, self.bot.triple_screens, tuple(TIMEFRAMES))
         return self.requirements[binding.id]
 
     def _depths(self, binding):
@@ -546,6 +545,11 @@ class LiveAnalysis:
                 self._guard_sessions(instrument, needs, managed, execution_complete)
                 for tf in sorted({a.timeframe for a in self.bot._strategies_for(instrument)} | set(needs)):
                     bindings = self._bindings(instrument, tf)
+                    if bindings and self._key(instrument, tf) not in self.states:
+                        # Привязка с новой парой добавлена на ходу и ещё в прогреве
+                        # (fix-binding-warmup-tick): состояние пары заведёт стартовый
+                        # обзор при допуске (bootstrap_instrument), до него пару не обходим.
+                        continue
                     if not bindings and self._key(instrument, tf) not in self.states:
                         self._prime_management_pair(instrument, tf, needs[tf])
                     frame = self.cache.frame_for(instrument, tf)

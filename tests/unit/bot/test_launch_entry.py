@@ -67,8 +67,8 @@ def test_waits_for_command_until_accepted(capsys):
             if control._accepting:
                 break
             threading.Event().wait(0.01)
-        send({"mode": "on", "instruments": ["AFLT"]})
-        send({"mode": "on", "instruments": ["NG-12.26"]})
+        send({"mode": "on"})
+        send({"mode": "on"})
 
     thread = threading.Thread(target=client, daemon=True)
     with patch.object(run, "_resolve_request", side_effect=lambda *a, **k: next(results)):
@@ -79,7 +79,8 @@ def test_waits_for_command_until_accepted(capsys):
     assert answers == [422, 202]
     out = capsys.readouterr().out
     assert "Робот ждёт команду запуска: PUT http://127.0.0.1:8101/api/v1/emulation/target" in out
-    assert 'Повторить запуск: PUT /api/v1/emulation/target {"mode": "on", "instruments": ["NG-12.26"]}' in out
+    # Состав задаёт справочник (add-binding-catalog-emulation): повтор запуска — без списка.
+    assert 'Повторить запуск: PUT /api/v1/emulation/target {"mode": "on"}' in out
 
 
 def test_control_api_starts_before_market_data_with_control_key_only(monkeypatch, capsys):

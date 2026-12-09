@@ -12,6 +12,7 @@ import pytest
 from src.broker.journal_broker import JournalBroker
 from src.broker.port import ExecutionStatus, ExecutionEvent, FeeSource
 from src.data.cache import MarketDataCache
+from src.catalog import BindingCatalog
 from src.history.contract_lifecycle import RolloverLifecycle, ContractLifecycleError
 from src.history.report import RunMetrics, collect_result, collect_rollover, write_report
 from src.history.selection import HistorySelection
@@ -32,10 +33,17 @@ from src.market_context.models import MarketContext, SRLevel, SRType, TrendResul
 from src.strategies.contracts import Assignment, Decision, SignalType
 from src.trade_management.intraday_settings import IntradaySettings
 from src.assembly import contour
+from tests.unit.catalog.support import with_management
 
 D = Decimal
 START = datetime(2026, 1, 1, 10)
 END = START+timedelta(minutes=16)
+
+
+# Профиль снимка справочника (add-binding-catalog-profiles): параметры — снимком, не глобалом конфигурации.
+PROFILES = with_management({"levels_rr": {
+    "target_R": [3, 4], "shares": [.5, .5], "min_stop_atr": 0,
+    "min_stop_ticks": 1, "stop_beyond_bar": 0, "max_stop_atr": None}})
 
 
 def selected():
@@ -280,19 +288,16 @@ def test_actual_bot_runtime_trades_three_contracts_without_live_requests(tmp_pat
         selection = replace(selection, catalog=selection.catalog[::-1]).planned(START, END, {}, 2)
     session.contract_selection = selection
     bindings = {"NG": [Assignment("binding", "macd_rsi_stoch", "levels_rr", "raw", timeframe="1m")]}
-    monkeypatch.setattr(contour, "_family_warmup", lambda family: {"1m": 2})
-    monkeypatch.setattr(contour, "FUTURE_STRATEGIES", bindings)
+    monkeypatch.setattr(contour, "family_warmup", lambda catalog: lambda family: {"1m": 2})
     monkeypatch.setattr(contour, "RISK_LIMITS", {"max_qty": 1, "commission": 1, "slippage": 0})
     # Проверяется переход контрактов без расписания торгов: сессионная защита выключена.
     monkeypatch.setattr(contour, "INTRADAY_SETTINGS", IntradaySettings(enabled=False))
-    monkeypatch.setattr(contour, "TRADE_MANAGEMENT_PROFILES", {"levels_rr": {
-        "target_R": [3, 4], "shares": [.5, .5], "min_stop_atr": 0,
-        "min_stop_ticks": 1, "stop_beyond_bar": 0, "max_stop_atr": None}})
     monkeypatch.setattr(contour, "trading_enabled", lambda: False)  # Уточнение пользователя: история всё равно симулирует.
     monkeypatch.setattr(contour, "_token_client_context", lambda: pytest.fail("История обратилась к боевому API"))
     monkeypatch.setattr("src.scheduler.clock.system_now", lambda: datetime(2040, 1, 1))
     bus = EventBus()
-    runtime = contour._build_runtime(selection.instruments, cache, bus, tmp_path, clock=clock, session=session)
+    runtime = contour._build_runtime(selection.instruments, cache, bus, tmp_path, clock=clock, session=session,
+                                     catalog=BindingCatalog.from_mappings({}, bindings, profiles=PROFILES))
 
     class EntryStrategy:
         def required_history(self):

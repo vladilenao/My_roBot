@@ -1,10 +1,16 @@
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import pandas as pd
 
+from src.part_about import StrategyAbout
 from src.strategies.names import StrategyName
+
+if TYPE_CHECKING:
+    from src.strategies.evidence import SignalEvidence
 
 DEFAULT_FILTER_PROFILE = "basic_levels"
 
@@ -42,11 +48,15 @@ class Decision:
     strategy_name: str | None = None
     indicator_values: dict[str, float] | None = None
     idea_references: dict[str, float | str] | None = None
+    # Доказательство сигнала (add-decision-trace-api): правило, окно, условия и их свечи; у HOLD — None.
+    evidence: SignalEvidence | None = None
 
 
 class Strategy(Protocol):
     NAME: str
     STRATEGY_WINDOW: int
+    # Описание для людей (add-strategy-parts-api); register() без него отказывает.
+    ABOUT: StrategyAbout
 
     def compute(self, df: pd.DataFrame) -> pd.DataFrame: ...
 

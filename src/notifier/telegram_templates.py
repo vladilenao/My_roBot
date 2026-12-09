@@ -198,6 +198,15 @@ def _money(value) -> str:
     return text.replace(",", " ") + " ₽"
 
 
+def catalog_change_text(event) -> str:
+    """Правка привязки состава в справочнике (add-binding-catalog-edit): ревизия и изменённые поля."""
+    before, after = event.get("revision_before"), event.get("revision_after")
+    revision = f" — ревизия {before} → {after}" if before is not None and after is not None else \
+        f" — ревизия справочника {event.get('catalog_revision')}"
+    changes = "; ".join(str(item) for item in event.get("changes") or ()) or "настройки изменены"
+    return f"Справочник: привязка {event.get('binding')}{revision}: {changes}"
+
+
 def render_broker_account(event) -> str:
     """Сообщение контура на брокере (add-sandbox-contour): старт, сверка, остановка."""
     title = CONTOUR_TITLES.get(event.get("contour"), escape(str(event.get("contour"))).upper())
@@ -259,13 +268,20 @@ def render_broker_account(event) -> str:
             lines.append(f"Отказов брокера подряд: {detail.get('count', 0)}")
             lines.extend(escape(f"  {reason}") for reason in detail.get("reasons") or ())
             lines.append("Новые входы и доборы запрещены. Выходы и стопы работают.")
-            resource = "account" if event.get("contour") == "account" else "sandbox"
+            resource = event.get("contour") or "sandbox"     # путь ресурса API = номер контура на брокере
             lines.append(f"Снять: разобраться с причиной и отправить POST /api/v1/{resource}/guards/reset.")
     elif kind == "guard_cleared":
         guard = event.get("guard")
         why = "новый торговый день" if event.get("reason") == "new-day" else "командой сброса"
         lines = [f"<b>{title} · Предохранитель снят: {GUARD_TITLES.get(guard, escape(str(guard)))}</b>",
                  f"Причина: {why}. Новые входы разрешены."]
+    elif kind == "drift":
+        lines = [f"<b>{title} · ⚠️ Правило отключения: {escape(str(event.get('binding')))}</b>",
+                 escape(str(event.get("text") or "")),
+                 "Робот ничего не выключает. Снять привязку — в составе контура или в паспорте."]
+    elif kind == "catalog_changed":
+        lines = [f"<b>{title} · Правка привязки</b>", escape(catalog_change_text(event)),
+                 "Действует на новые входы; открытые сделки идут по своему плану."]
     elif kind == "reconcile_cleared":
         lines = [f"<b>{title} · Расхождение устранено</b>", f"Счёт {account} совпадает с журналом контура."]
         if event.get("unfrozen"):

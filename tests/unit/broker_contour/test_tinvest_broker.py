@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -12,6 +12,7 @@ from src.broker_contour.port import OrderFailure
 from src.broker_contour.broker import ExitPolicy
 from src.broker_contour.orders import CANCELLED, CANCELLING, OrderLedger, order_key
 from src.broker_contour.prices import PriceCard, entry_limit, executed_lots, exit_limit, trade_lots
+from src.broker_contour.tinvest.api import OrderReport
 from src.broker_contour.tinvest.prices import fill_average, points_from_rub
 from src.events.types import EventType
 from src.trade_management.actions import CancelEntry, CloseTrade, EntryOrderType, MoveStop, OpenTrade, ReduceTrade
@@ -270,7 +271,7 @@ def test_not_found_resent_with_same_key_or_cancelled_when_stale(tmp_path):
     h = Harness(tmp_path)
     h.api.failures.append(OrderFailure("unknown", "UNAVAILABLE"))
     action, _ = h.open()
-    h.broker.service(h.clock.advance(5))
+    h.broker.service(h.clock.advance(15))
     keys = [call[2] for call in h.api.posts()]
     assert keys == [order_key(action.command_id)] * 2 and h.kinds()[-1] == "resent"
 
@@ -281,6 +282,82 @@ def test_not_found_resent_with_same_key_or_cancelled_when_stale(tmp_path):
     events = other.drain()
     assert [(e.status, e.reason) for e in events] == [(ExecutionStatus.CANCEL, "entry-undelivered")]
     assert len(other.api.posts()) == 1
+
+
+def _late(h, action, lots=2):
+    """Брокер зарегистрировал заявку уже после потерянного ответа — как MOEX 01.12 в песочнице."""
+    key = order_key(action.command_id)
+    h.api.orders[key] = OrderReport("broker-order-late", key, "new", lots, 0, NG)
+    return key
+
+
+def test_order_registered_after_empty_lookup_is_not_sent_again(tmp_path):
+    h = Harness(tmp_path)
+    h.api.failures.append(OrderFailure("unknown", "UNAVAILABLE"))
+    action, answer = h.open()
+    assert answer.reason == "broker-unknown"
+    h.broker.service(h.clock.advance(1))                    # брокер ещё обрабатывает: по ключу пусто
+    assert len(h.api.posts()) == 1 and h.kinds() == ["sent", "unknown"]
+    key = _late(h, action)
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == 1 and h.kinds()[-1] == "found"
+    h.broker.ingest(h.api.fill(key, 2, "2.845"))
+    h.drain()
+    assert h.broker.trade_state("trade-ng-1").position == 2
+
+
+def test_second_lost_answer_waits_again(tmp_path):
+    h = Harness(tmp_path)
+    h.api.failures += [OrderFailure("unknown", "UNAVAILABLE"), OrderFailure("unknown", "UNAVAILABLE")]
+    action, _ = h.open()
+    h.broker.service(h.clock.advance(14))
+    assert len(h.api.posts()) == 1
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == 2                          # повтор, ответ снова потерян
+    h.broker.service(h.clock.advance(14))
+    assert len(h.api.posts()) == 2                          # отсчёт — от последней отправки
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == 3
+    assert {call[2] for call in h.api.posts()} == {order_key(action.command_id)}
+
+
+def test_cancelled_entry_is_not_undelivered_while_broker_may_register_it(tmp_path):
+    h = Harness(tmp_path)
+    h.api.failures.append(OrderFailure("unknown", "UNAVAILABLE"))
+    action, _ = h.open()
+    h.broker.submit(CancelEntry("cancel-1", "trade-ng-1", 1, "entry-timeout"), h.clock())
+    h.broker.service(h.clock.advance(1))
+    assert h.ledger.get(order_key(action.command_id)).state == "unknown" and not h.drain()
+    _late(h, action)
+    h.broker.service(h.clock.advance(1))                    # нашлась — снимается, а не бросается
+    assert ("cancel", "broker-order-late") in h.api.calls and len(h.api.posts()) == 1
+
+    other = Harness(tmp_path / "gone")
+    other.api.failures.append(OrderFailure("unknown", "UNAVAILABLE"))
+    other.open()
+    other.broker.submit(CancelEntry("cancel-1", "trade-ng-1", 1, "entry-timeout"), other.clock())
+    other.broker.service(other.clock.advance(15))
+    events = other.drain()                                  # итог входа и итог команды снятия
+    assert {event.status for event in events} == {ExecutionStatus.CANCEL} and len(other.api.posts()) == 1
+
+
+def test_lost_exit_is_not_sent_twice(tmp_path):
+    h = Harness(tmp_path)
+    h.filled()
+    h.broker.service(h.clock())                             # цели стоят
+    h.broker.submit(CloseTrade("close-1", "trade-ng-1", 2, "signal-exit"), h.clock())
+    for order_id in [call[1] for call in h.api.calls if call[0] == "cancel"]:
+        h.broker.ingest(h.api.cancelled(h.api.key_of(order_id)))
+    h.api.failures.append(OrderFailure("unknown", "UNAVAILABLE"))
+    before = len(h.api.posts())
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == before + 1                 # выход ушёл, ответ потерян
+    lost = h.api.posts()[-1]
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == before + 1
+    h.api.orders[lost[2]] = OrderReport("broker-order-late", lost[2], "new", lost[4], 0, NG)
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == before + 1 and h.ledger.get(lost[2]).state == "accepted"
 
 
 def test_duplicate_key_is_looked_up(tmp_path):
@@ -478,6 +555,75 @@ def test_exit_rejected_alarm_once_and_retry_after_minute(tmp_path):
     assert len(h.api.posts()) == posts + 1 and h.kinds().count("exit_rejected") == 1
 
 
+def _closed() -> OrderFailure:
+    return OrderFailure("market_closed", "INVALID_ARGUMENT", "30079", "Instrument is not available for trading")
+
+
+def test_target_waits_for_session_after_market_closed(tmp_path):
+    """fix-target-retry-closed-market: брокер снял цели ночью — ставим их заново в начале окна торгов, без тревоги."""
+    h = Harness(tmp_path)
+    opens = NOW + timedelta(hours=2, minutes=50)
+    asked = []
+    h.broker.set_order_window(lambda key, now: asked.append(key) or opens.replace(tzinfo=None))
+    h.filled()
+    h.api.failures += [_closed(), _closed()]
+    h.broker.service(h.clock())
+    posts = len(h.api.posts())
+    assert asked == [NG, NG] and "exit_rejected" not in h.kinds()
+    for _ in range(170):                                  # до открытия — ни одной новой заявки
+        h.broker.service(h.clock.advance(60))
+    assert len(h.api.posts()) == posts and h.clock() == opens   # ждём ещё 10 с запаса
+    h.broker.service(h.clock.advance(60))
+    assert len(h.api.posts()) == posts + 2 and "exit_rejected" not in h.kinds()
+    assert [call[5] for call in h.api.posts()[-2:]] == [D("2.912"), D("2.978")]
+
+
+def test_target_closed_without_schedule_retries_every_five_minutes(tmp_path):
+    h = Harness(tmp_path)
+    h.broker.set_order_window(lambda key, now: (_ for _ in ()).throw(RuntimeError("нет базы")))
+    h.filled()
+    h.api.failures += [_closed(), _closed(), _closed()]
+    h.broker.service(h.clock())
+    posts = len(h.api.posts())
+    h.broker.service(h.clock.advance(299))
+    assert len(h.api.posts()) == posts
+    h.broker.service(h.clock.advance(1))
+    assert len(h.api.posts()) == posts + 2 and "exit_rejected" not in h.kinds()
+
+
+def test_target_schedule_wait_capped(tmp_path):
+    """Ошибка расписания задерживает цель не дольше шести часов."""
+    h = Harness(tmp_path)
+    h.broker.set_order_window(lambda key, now: now + timedelta(days=3))
+    h.filled()
+    h.api.failures += [_closed(), _closed()]
+    h.broker.service(h.clock())
+    posts = len(h.api.posts())
+    h.broker.service(h.clock.advance(6 * 3600 - 1))
+    assert len(h.api.posts()) == posts
+    h.broker.service(h.clock.advance(2))
+    assert len(h.api.posts()) == posts + 2
+
+
+def test_target_reject_alarm_again_after_placed(tmp_path):
+    """Тревога об отказе цели — о первом отказе после каждой успешной постановки, ночной «торги закрыты» не в счёт."""
+    h = Harness(tmp_path)
+    rejected = OrderFailure("rejected", "INVALID_ARGUMENT", "30042", "недостаточно средств")
+    h.filled()
+    h.api.failures += [_closed(), rejected]
+    h.broker.service(h.clock())
+    assert h.kinds().count("exit_rejected") == 1
+    first = h.api.posts("limit")[1][2]
+    h.broker.service(h.clock.advance(301))           # обе цели встали
+    targets = [call[2] for call in h.api.posts("limit")[-2:]]
+    assert first not in targets
+    for key in targets:                               # брокер снял их в конце дня
+        h.broker.ingest(h.api.cancelled(key))
+    h.api.failures += [rejected]
+    h.broker.service(h.clock.advance(1))
+    assert h.kinds().count("exit_rejected") == 2
+
+
 def test_consumed_execution_not_emitted_again(tmp_path):
     h = Harness(tmp_path)
     key = h.filled()
@@ -491,6 +637,43 @@ def test_margin_from_futures_margin_replaces_core_card(tmp_path):
     assert h.broker.refresh_margins(NOW) == [NG]
     assert h.broker.contract_for(NG).go_buy == pytest.approx(6228.44)
     assert h.broker.refresh_margins(NOW + timedelta(hours=1)) == []
+
+
+def _margin_calls(h):
+    return [call for call in h.api.calls if call[0] == "margin"]
+
+
+def test_margin_refusal_retries_after_pause_not_every_step(tmp_path):
+    """Финам 03.12: ГО BR-12.26 отклонялось, и контур спрашивал снова на каждом шаге — дважды в секунду."""
+    h = Harness(tmp_path)
+    h.api.margin_failures.append(OrderFailure("rejected", "INVALID_ARGUMENT"))
+    assert h.broker.refresh_margins(NOW) == []
+    for seconds in (1, 2, 60, 299):
+        assert h.broker.refresh_margins(NOW + timedelta(seconds=seconds)) == []
+    assert len(_margin_calls(h)) == 1                          # за 5 минут — один запрос
+    assert h.broker.refresh_margins(NOW + timedelta(minutes=5)) == [NG]
+    assert h.broker.contract_for(NG).go_buy == pytest.approx(6228.44)
+    assert len(_margin_calls(h)) == 2
+
+
+def test_margin_retry_pause_not_longer_than_refresh_period(tmp_path):
+    h = Harness(tmp_path)
+    h.broker = live_broker(h.api, h.ledger, contour="sandbox", clock=h.clock, margin_every=timedelta(minutes=2))
+    h.broker.set_contracts({NG: NG_META})
+    h.api.margin_failures.append(OrderFailure("unavailable", "UNAVAILABLE"))
+    assert h.broker.refresh_margins(NOW) == []
+    assert h.broker.refresh_margins(NOW + timedelta(minutes=2)) == [NG]
+
+
+def test_expired_contract_margin_not_requested(tmp_path):
+    """Карточка истёкшего контракта остаётся у контура, но ГО по ней брокера не спрашивают."""
+    from dataclasses import replace
+
+    h = Harness(tmp_path)
+    h.broker.set_contracts({NG: replace(NG_META, expiration_date=datetime(2026, 10, 30, 9, 0))})
+    assert h.broker.refresh_margins(NOW) == []
+    assert _margin_calls(h) == []
+    assert h.broker.contract_for(NG) is not None
 
 
 def test_sell_side_entry_and_cancel_without_live_orders(tmp_path):

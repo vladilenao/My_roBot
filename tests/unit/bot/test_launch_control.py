@@ -2,6 +2,7 @@
 
 import json
 import threading
+from types import SimpleNamespace
 from datetime import datetime
 from urllib import error, request
 
@@ -52,7 +53,14 @@ class TestParse:
         assert parse_target({"mode": "close_all"}) == ("close_all", None)
 
     def test_if_match_travels_with_launch(self):
-        assert _start({"instruments": ["ng-12.26", "SBER"]}, expected=4)[1].expected_revision == 4
+        assert _start(expected=4)[1].expected_revision == 4
+
+    def test_instruments_list_is_refused(self):
+        """add-binding-catalog-emulation: состав задаёт справочник; принимается только ["all"]."""
+        assert _start({"instruments": ["all"]})[1].instruments == ("ALL",)
+        with pytest.raises(BadCommand) as exc:
+            _start({"instruments": ["NG-12.26", "SBER"]})
+        assert exc.value.code == "INVALID_REQUEST" and "справочник" in exc.value.message
 
     @pytest.mark.parametrize("body", [
         [], {}, {"kind": "emulation"}, {"mode": "pause"}, {"mode": "on", "extra": 1},
@@ -92,7 +100,7 @@ class TestLaunchControl:
         control = LaunchControl()
         control.accept_commands()
         _main_thread(control, "run")
-        status, payload = control.put_target(*_start({"instruments": ["NG-12.26"]}))
+        status, payload = control.put_target(*_start())
         assert status == 202 and payload["state"] == "starting" and payload["launch"]["source"] == "api"
         assert payload["launch"]["request"] == {"mode": "on", "instruments": ["NG-12.26"]}
         assert control.put_target(*_start())[0] == 409
@@ -101,7 +109,7 @@ class TestLaunchControl:
         control = LaunchControl()
         control.accept_commands()
         _main_thread(control, "reject")
-        status, payload = control.put_target(*_start({"instruments": ["AFLT"]}))
+        status, payload = control.put_target(*_start())
         assert status == 422 and payload["rejections"][0]["token"] == "AFLT"
         view = control.emulation()
         assert view["state"] == "waiting_command"
@@ -124,7 +132,7 @@ class TestLaunchControl:
         control = LaunchControl(core_state=store)
         control.accept_commands()
         _main_thread(control, "run", instruments=[NG_TUPLE])
-        status, payload = control.put_target(*_start({"instruments": ["NG-12.26"]}))
+        status, payload = control.put_target(*_start())
         assert status == 202 and payload["target"] == {"mode": "on", "revision": 1}
         assert [member.name for member in store.desired("emulation").members] == ["NG-12.26"]
         assert control.launch_recorded()
@@ -237,7 +245,7 @@ class TestEmulationApi:
         control.accept_commands()
         _main_thread(control, "run")
         status, payload, headers = _call(srv, "PUT", "/api/v1/emulation/target", CONTROL_KEY,
-                                         {"mode": "on", "instruments": ["NG-12.26"]})
+                                         {"mode": "on"})
         assert status == 202 and headers["Location"] == "/api/v1/emulation"
         _check(payload, {"$ref": "#/components/schemas/Emulation"})
         assert payload["instruments"][0]["name"] == "NG-12.26" and payload["instruments"][0]["days_to_expiry"] == 52
@@ -250,7 +258,7 @@ class TestEmulationApi:
         control.accept_commands()
         _main_thread(control, "reject")
         status, payload, headers = _call(srv, "PUT", "/api/v1/emulation/target", CONTROL_KEY,
-                                         {"mode": "on", "instruments": ["AFLT"]})
+                                         {"mode": "on"})
         assert status == 422
         _problem(status, payload, headers, "INSTRUMENTS_REJECTED")
         assert payload["rejections"] == [{"instrument": "AFLT", "reason": "У инструмента нет привязок в robot.toml."}]
@@ -368,7 +376,7 @@ def test_server_needs_some_key(tmp_path):
 
 class TestContract:
     def test_version_and_control_routes(self):
-        assert SPEC["info"]["version"] == "2.14.0"   # add-finam-contour
+        assert SPEC["info"]["version"] == "2.27.0"   # add-history-series, add-launch-guard
         put = SPEC["paths"]["/api/v1/emulation/target"]["put"]
         assert put["security"] == [{"ControlToken": []}]
         assert set(put["responses"]) >= {"200", "202", "400", "401", "403", "409", "412", "422"}
@@ -379,7 +387,9 @@ class TestContract:
         """Ни одной операции контракта, на которую сервер ответил бы «Эндпоинт не найден»."""
         srv, _, _ = history_server
         samples = {"{name}": "NG-12.26", "{run_id}": "20261024-101500", "{consumer_id}": "emulator",
-                   "{instrument}": "NG-12.26", "{timeframe}": "15m"}
+                   "{instrument}": "NG-12.26", "{timeframe}": "15m",
+                   "{type}": "future", "{key}": "NG", "{binding_id}": "future-ng-macd",
+                   "{series_id}": "series-20261024-101500"}
         for path, item in SPEC["paths"].items():
             for method in ("get", "put", "post"):
                 if method not in item or path in ("/openapi.yaml", "/docs"):
@@ -404,7 +414,7 @@ class TestContract:
         srv, _ = server
         address, port = srv.address
         with request.urlopen(f"http://{address}:{port}/openapi.yaml", timeout=5) as response:
-            assert "version: 2.14.0" in response.read().decode("utf-8")
+            assert "version: 2.27.0" in response.read().decode("utf-8")
 
     def test_schemas_use_only_openapi_keywords(self):
         """Запятая в описании без кавычек превращает хвост фразы в ключ схемы — такой контракт невалиден."""
@@ -479,7 +489,7 @@ class TestStopAndRelaunch:
         control.accept_commands()
         assert control.emulation()["state"] == "stopped"
         _main_thread(control, "run")
-        status, payload = control.put_target(*_start({"instruments": ["NG-12.26"]}))
+        status, payload = control.put_target(*_start())
         assert status == 202 and payload["state"] == "starting"
 
     def test_core_restart_shows_previous_target_and_waits(self, tmp_path):
@@ -507,7 +517,8 @@ class TestStopAndRelaunch:
                                                  "members": [{"key": "NG-12.26", "state": "trading"}]})
         control.put_target("no_entries", None)
         view = control.emulation()
-        assert view["current"] == {"state": "running", "applied_revision": 1, "open_positions": 2,
+        assert view["current"] == {"state": "running", "applied_revision": 1, "catalog_revision": None,
+                                   "open_positions": 2,
                                    "pending_entries": 0, "last_tick_at": "2026-10-24T10:00:00Z", "core_link": "lost"}
         assert view["target"]["revision"] == 2 and view["state"] == "stopping_no_entries"
         (directory / "status.json").write_text("{broken", encoding="utf-8")
@@ -531,8 +542,14 @@ class TestActionsMatchCommands:
 
     def test_running(self, tmp_path):
         control, _ = _controlled(tmp_path)
-        assert self._names(control) == ["stop", "stop-close-all", "add-instruments"]
+        # Возвращать нечего — add-instruments нет (add-binding-catalog-emulation).
+        assert self._names(control) == ["stop", "stop-close-all"]
         assert control.put_target(*_start())[0] == 409
+        _, store = control, control._core_state
+        store.record_membership("emulation", exclude=[("future", "NG")])
+        actions = control.emulation()["_actions"]
+        assert [action["name"] for action in actions] == ["stop", "stop-close-all", "add-instruments"]
+        assert actions[-1]["body"] == {"instruments": ["NG"]} and actions[-1]["title"] == "Вернуть исключённые"
 
     @pytest.mark.parametrize("first, names", [("no_entries", ["stop-close-all"]), ("close_all", [])])
     def test_stopping(self, tmp_path, first, names):
@@ -562,10 +579,15 @@ class TestActionsMatchCommands:
         assert [action["name"] for action in member["_actions"]] == ["remove", "remove-close-all"]
         assert member["_actions"][0]["body"] == {"instruments": ["NG-12.26"], "mode": "no_entries"}
         key = store.desired("emulation").members[0].key
+        assert member["catalog"] == {"type": "future", "key": "NG"}
+        # Снят без исключения (переход, справочник) — только закрыть; с исключением — и вернуть.
         store.record_membership("emulation", remove=[key])
         [member] = control.emulation()["instruments"]
         assert (member["target"], [action["name"] for action in member["_actions"]]) == (
-            "removed", ["remove-close-all", "restore"])
+            "removed", ["remove-close-all"])
+        store.record_membership("emulation", remove=[key], exclude=[("future", "NG")])
+        [member] = control.emulation()["instruments"]
+        assert [action["name"] for action in member["_actions"]] == ["remove-close-all", "restore"]
         store.record_membership("emulation", remove=[key], mode="close_all")
         assert [action["name"] for action in control.emulation()["instruments"][0]["_actions"]] == ["restore"]
         control.put_target("no_entries", None)
@@ -747,7 +769,11 @@ class TestCoreApi:
              "quotas": {"quotes": {"per_minute": 3, "ceiling": 180, "lanes": {"live": 3}, "retry_after": None}},
              "lanes": {"live": {"state": "stalled", "step_started_at": "2026-10-24T08:50:00Z", "last_step_at": None},
                        "evidence": {"state": "ok", "step_started_at": None,
-                                    "last_step_at": "2026-10-24T09:00:04Z"}}}
+                                    "last_step_at": "2026-10-24T09:00:04Z"}},
+             # Справочник привязок (add-binding-catalog-store).
+             "catalog": {"revision": 1, "edited": False,
+                         "legacy_config": {"sections": ["[strategies.share.*]"], "migrated": False,
+                                           "message": "Секции [strategies.share.*] в robot.toml игнорируются"}}}
 
     def test_state_matches_contract(self, controlled_server):
         srv, _, _ = controlled_server
@@ -964,3 +990,46 @@ class TestHistoryPreflightApi:
         status, payload, _ = _call(srv, "GET", f"/api/v1/history/{run_id}/report", CONTROL_KEY)
         assert status == 200 and payload["bindings"] is None
         _check(payload, {"$ref": "#/components/schemas/HistoryReport"})
+
+
+class TestCatalogBindings:
+    """add-binding-catalog-emulation: привязки и исключения в ресурсе эмуляции."""
+
+    def test_bindings_states_and_exclusions(self, tmp_path):
+        control, store = _controlled(tmp_path)
+        directory = tmp_path / "contours" / "emulation"
+        directory.mkdir(parents=True)
+        key = store.desired("emulation").members[0].key
+        write_status(directory / "status.json", {"state": "running", "applied_generation": 1,
+                                                 "members": [{"key": key, "state": "trading"}]})
+        view = control.emulation()
+        _check(view, {"$ref": "#/components/schemas/Emulation"})
+        [binding] = view["bindings"]
+        assert (binding["id"], binding["member"], binding["state"], binding["status"]) == (
+            "future-ng-macd", "NG-12.26", "trading", "active")
+        assert binding["instrument"] == {"type": "future", "key": "NG"} and view["exclusions"] == []
+        control.composer = SimpleNamespace(unresolved=lambda: {("future", "NG"): "Брокер молчит."})
+        store.record_membership("emulation", remove=[key], exclude=[("future", "NG")])
+        view = control.emulation()
+        _check(view, {"$ref": "#/components/schemas/Emulation"})
+        assert view["bindings"][0]["state"] == "excluded"
+        [exclusion] = view["exclusions"]
+        assert (exclusion["type"], exclusion["key"], exclusion["mode"]) == ("future", "NG", "no_entries")
+        assert exclusion["_actions"][0]["body"] == {"instruments": ["NG"]}
+        store.record_membership("emulation", include=[("future", "NG")])
+        assert control.emulation()["bindings"][0]["state"] == "unresolved"
+        assert control.emulation()["bindings"][0]["reason"] == "Брокер молчит."
+        members = control.members()
+        _check(members, {"$ref": "#/components/schemas/MemberList"})
+
+    def test_draining_draft_is_listed(self, tmp_path):
+        control, store = _controlled(tmp_path)
+        draft = {"id": "future-ng-old", "instrument": "NG", "instrument_type": "future", "strategy": "levels",
+                 "management": "levels_rr", "filter": "raw", "timeframe": "1h"}
+        control._all_catalog = {**control._catalog, "future-ng-old": draft}
+        directory = tmp_path / "contours" / "emulation"
+        directory.mkdir(parents=True)
+        write_status(directory / "status.json", {"state": "running", "applied_generation": 1, "members": [],
+                                                 "draining_bindings": ["future-ng-old"]})
+        states = {item["id"]: item["state"] for item in control.emulation()["bindings"]}
+        assert states == {"future-ng-macd": "pending", "future-ng-old": "draining"}

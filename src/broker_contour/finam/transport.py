@@ -8,7 +8,8 @@
   пока стрима нет и JWT старше 10 минут — новый ``Auth`` перед вызовом. Каждый JWT — секрет лога
   до того, как станет текущим.
 - ``RESOURCE_EXHAUSTED``: подсказки повтора Финам не даёт, поэтому пауза — до ``reset_time`` квоты метода
-  из ``GetUsageMetrics``; повторов не больше двух. Других повторов по лимиту в адаптере нет.
+  из ``GetUsageMetrics``; повторов не больше двух. ``PlaceOrder`` и ``CancelOrder`` не повторяются
+  (add-finam-orders): отказ «лимит» сразу. Других повторов по лимиту в адаптере нет.
 - Недоступность с 05:00 до 06:15 МСК — плановое окно обслуживания API: ``BrokerOutage``.
 """
 
@@ -22,10 +23,12 @@ from typing import Any
 
 import grpc
 
+from src import bundle_resources
 from src.broker_contour.port import BrokerCallError, BrokerOutage, mask_account
 from src.finam.proto.grpc.tradeapi.v1.accounts import accounts_service_pb2_grpc
 from src.finam.proto.grpc.tradeapi.v1.assets import assets_service_pb2_grpc
 from src.finam.proto.grpc.tradeapi.v1.auth import auth_service_pb2, auth_service_pb2_grpc
+from src.finam.proto.grpc.tradeapi.v1.marketdata import marketdata_service_pb2_grpc
 from src.finam.proto.grpc.tradeapi.v1.metrics import usage_metrics_service_pb2, usage_metrics_service_pb2_grpc
 from src.finam.proto.grpc.tradeapi.v1.orders import orders_service_pb2_grpc
 from src.logging_setup import get_logger, register_secrets
@@ -45,18 +48,23 @@ MSK = timezone(timedelta(hours=3))
 MAINTENANCE = (clock_time(5, 0), clock_time(6, 15))     # ежедневное окно обслуживания API, МСК
 OUTAGE_CODES = frozenset({"UNAVAILABLE", "DEADLINE_EXCEEDED"})
 AUTH_SERVICE = "auth"               # AuthService: секрет или JWT — только в теле запроса, без заголовка
+# Заявки по лимиту не ждут сброса квоты (add-finam-orders, решение 5): их ставят под замком исполнителя, а пауза
+# до 2 × 65 с остановила бы стрим и всю торговлю. Отказ «лимит» сразу, повтор — циклами исполнителя.
+NO_RATE_RETRY = frozenset({"orders.PlaceOrder", "orders.CancelOrder"})
 
 STUBS = {
     "auth": auth_service_pb2_grpc.AuthServiceStub,
     "accounts": accounts_service_pb2_grpc.AccountsServiceStub,
     "orders": orders_service_pb2_grpc.OrdersServiceStub,
     "assets": assets_service_pb2_grpc.AssetsServiceStub,
+    "marketdata": marketdata_service_pb2_grpc.MarketDataServiceStub,
     "metrics": usage_metrics_service_pb2_grpc.UsageMetricsServiceStub,
 }
 
 
 def _secure_channel(target: str):
-    return grpc.secure_channel(target, grpc.ssl_channel_credentials())
+    # Корни TLS — из памяти процесса: временная распаковка сборки может пропасть (fix-onefile-bundle-resources).
+    return grpc.secure_channel(target, bundle_resources.grpc_ssl_credentials())
 
 
 def _stubs(channel) -> dict[str, Any]:
@@ -134,7 +142,7 @@ class FinamTransport:
         return getattr(self._stubs[service], name)
 
     def call(self, method: str, request):
-        """Унарный вызов; лимит — пауза до сброса квоты (до двух повторов); окно — ``BrokerOutage``."""
+        """Унарный вызов; лимит — пауза до сброса квоты (до двух повторов, кроме заявок); окно — ``BrokerOutage``."""
         for attempt in range(RATE_LIMIT_RETRIES + 1):
             try:
                 return self._stub_method(method)(request, metadata=self._metadata(method), timeout=DEADLINE_SECS)
@@ -142,7 +150,7 @@ class FinamTransport:
                 raise                               # ошибка JwtSource уже разобрана
             except Exception as exc:  # noqa: BLE001 — любой сбой вызова становится BrokerCallError
                 error = self.error(method, exc)
-            if error.code == RATE_LIMITED and attempt < RATE_LIMIT_RETRIES:
+            if error.code == RATE_LIMITED and attempt < RATE_LIMIT_RETRIES and method not in NO_RATE_RETRY:
                 delay = self._reset_wait(method)
                 log.warning("Финам: %s — лимит запросов, повтор %d из %d через %.0f с", method, attempt + 1,
                             RATE_LIMIT_RETRIES, delay)

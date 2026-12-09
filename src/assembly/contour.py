@@ -16,12 +16,9 @@ from src.bot import TradingBot
 from src.config import (
     ANALYSIS_DEPTH,
     MARKET_DATA_SETTINGS,
-    FUTURE_STRATEGIES,
     HEARTBEAT_EVERY_TICKS,
-    SHARE_STRATEGIES,
     TICK_POLL_SECS,
     TICK_TIMEOUT_SECS,
-    TRIPLE_SCREEN_PARAMS,
     CLEARING_TIMES,
     INITIAL_DEPOSIT,
     DATABASE_FILE,
@@ -31,7 +28,6 @@ from src.config import (
     AUDIT_FILE,
     AUDIT_MAX_BYTES,
     AUDIT_BACKUP_COUNT,
-    TRADE_MANAGEMENT_PROFILES,
     CONTRACT_EXPIRY_BLOCK_DAYS,
     CONTRACT_EXPIRY_CLOSE_BEFORE_END_MIN,
     TRADING_DIRECTIONS,
@@ -57,7 +53,7 @@ from src.history.report import (
 )
 from src.scheduler.clock import HistoricalClock, as_aware
 from src.data.htf_provider import HtfFrameProvider
-from src.decision.filters import PROFILES
+from src.decision.filters import install as install_filters
 from src.decision.filters.triple_screen import TripleScreenFilter
 from src.events.bus import EventBus
 from src.events.event import Event
@@ -71,6 +67,7 @@ from src.notifier import build_channels, close_channels
 from dataclasses import dataclass
 
 from src.assembly.services import ContourDemand
+from src.catalog import BindingCatalog
 # Общее с ядром — в нейтральном модуле; имена здесь, чтобы подмены в тестах
 # и вызовы контура шли через этот модуль.
 from src.assembly.contracts import (  # noqa: F401
@@ -122,9 +119,14 @@ def _journal_pair_uid(data_cache, identity):
     return found.pop() if len(found) == 1 else None
 
 
-def _family_warmup(family):
-    return warmup_requirements(family, FUTURE_STRATEGIES, _strategy_map(),
-                              TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS, tuple(TIMEFRAMES))
+def _family_warmup(family, catalog: BindingCatalog):
+    return warmup_requirements(family, catalog.future, _strategy_map(),
+                              catalog.management_profiles(), catalog.triple_screens(), tuple(TIMEFRAMES))
+
+
+def family_warmup(catalog: BindingCatalog):
+    """Прогрев семейства фьючерса по привязкам справочника — для цепочек контрактов истории."""
+    return lambda family: _family_warmup(family, catalog)
 
 
 def _calendar_schedule(data_cache) -> CalendarScheduleMetadata | None:
@@ -216,8 +218,9 @@ def _finish_history(
 
 def _run_bot(instruments, bus, runtime, data_cache, timeline, session=None, live_waiter=None,
              update_obligations=None, after_tick=None, control=None, forget=None, strategies=None,
-             poll=None) -> None:
-    share_strategies, future_strategies = strategies or (SHARE_STRATEGIES, FUTURE_STRATEGIES)
+             poll=None, *, catalog: BindingCatalog) -> None:
+    # Свои словари стратегий у контура на брокере (состав привязок); иначе — все привязки справочника.
+    share_strategies, future_strategies = strategies or catalog.strategies
 
     def post_tick(ready_tfs):
         # Желаемое ядра применяется на границе тика, до сопровождения и исполнения (add-control-api).
@@ -268,6 +271,7 @@ def _run_bot(instruments, bus, runtime, data_cache, timeline, session=None, live
         action_executor=runtime.action_executor,
         run=session,
         poll=poll,
+        catalog=catalog,
     )
     if control is not None:
         control.start(runtime.trade_manager, _Roster(bot, runtime, data_cache, forget))
@@ -318,6 +322,69 @@ class _Roster:
             live.bootstrap_instrument(instrument)
         if instrument_key(instrument) not in self.keys():
             self._bot._instruments.append(instrument)
+
+    def forget(self, ids) -> None:
+        """Требования привязок новой ревизии считаются заново (add-binding-catalog-edit)."""
+        self._bot.forget_bindings(ids)
+
+    def reprofile(self, catalog) -> None:
+        """Профили и фильтры новой ревизии справочника (add-binding-catalog-profiles, design.md решение 9):
+        менеджер сделок — для новых входов и доборов, бот — для требований прогрева, реестр фильтров — заново.
+        Открытые сделки ведёт снимок профиля в плане."""
+        from src.decision.filters import install
+
+        self._bot.set_profiles(catalog)
+        manager = getattr(self._runtime, "trade_manager", None)
+        if manager is not None and hasattr(manager, "set_profiles"):
+            manager.set_profiles(catalog.management_profiles(), catalog.profile_versions())
+        install(catalog.filter_profiles())
+
+    def assignment_ids(self) -> set[str]:
+        """``id`` привязок в словарях бота (add-binding-catalog-emulation)."""
+        bot = self._bot
+        return {item.id for items in (*bot._share_strategies.values(), *bot._future_strategies.values())
+                for item in items}
+
+    def keep(self, kind: str, key: str, assignment) -> None:
+        """Привязка вне активных снимка остаётся в словарях бота, пока эмуляция доводит её сделки."""
+        target = self._bot._share_strategies if kind == "share" else self._bot._future_strategies
+        items = target.setdefault(key, [])
+        if all(item.id != assignment.id for item in items):
+            items.append(assignment)
+            self.forget({assignment.id})
+
+    def drop(self, kind: str, key: str, binding_id: str) -> None:
+        """Доведённая привязка уходит из словарей бота."""
+        target = self._bot._share_strategies if kind == "share" else self._bot._future_strategies
+        items = [item for item in target.get(key, []) if item.id != binding_id]
+        if items:
+            target[key] = items
+        else:
+            target.pop(key, None)
+        self.forget({binding_id})
+
+    def rebind(self, catalog, *, everything: bool, keep=(), touched=()) -> list[tuple[object, bool]]:
+        """Новая ревизия справочника в словарях бота (add-binding-catalog-edit, design.md решение 8).
+
+        Кэши требований изменённых привязок сбрасываются. Возвращает инструменты состава, чьи привязки
+        изменились, с признаком «появился новый ТФ» — такой инструмент проходит прогрев и обзор заново.
+        """
+        from src.catalog.live import replace_assignments
+
+        bot = self._bot
+        before = {instrument_key(item): {a.timeframe for a in bot._strategies_for(item)} for item in bot._instruments}
+        assigned = {instrument_key(item): list(bot._strategies_for(item)) for item in bot._instruments}
+        changed = replace_assignments((bot._share_strategies, bot._future_strategies), catalog,
+                                      everything=everything, keep=keep, touched=touched)
+        self.forget(changed)
+        affected = []
+        for item in bot._instruments:
+            key = instrument_key(item)
+            now = list(bot._strategies_for(item))
+            # Привязка с изменённым профилем (``touched``) — тоже изменение: требования и прогрев заново.
+            if now != assigned[key] or any(binding.id in changed for binding in now):
+                affected.append((item, bool({a.timeframe for a in now} - before[key])))
+        return affected
 
     def retire(self, instrument) -> None:
         key = instrument_key(instrument)
@@ -457,12 +524,14 @@ class BrokerTrading:
     poll: object = None
     # ``execution_alarm(raised, resumed, holds)`` — тревога сторожа исполнения 1m (fix-sandbox-restart-safety).
     execution_alarm: object = None
+    # ``commission_rate(инструмент, сейчас)`` — ставка комиссии инструмента (fix-finam-fee-estimate); None — процент контура.
+    commission_rate: object = None
 
 
 def _build_runtime(
     instruments, data_cache, bus, state_dir, clock=None, session=None, client_provider=None, cluster_gate=None,
     contracts=None, broker_trading: BrokerTrading | None = None, portfolio_pct: float | None = None,
-    commission_pct: float | None = None,
+    commission_pct: float | None = None, *, catalog: BindingCatalog,
 ) -> _Runtime:
     """Compose notification-only or SQLite-backed simulated runtime services.
 
@@ -502,6 +571,8 @@ def _build_runtime(
         if broker_trading is not None:
             broker = broker_trading.broker_factory(storage)
             broker.set_names(_instrument_names(instruments))
+            if hasattr(broker, "set_order_window"):
+                broker.set_order_window(_order_window_provider(data_cache, instruments))
         else:
             broker = create_addressable_journal_broker(
                 INITIAL_DEPOSIT,
@@ -557,12 +628,14 @@ def _build_runtime(
         capital_provider=None if broker_trading is None else broker_trading.capital,
         budget_observer=lambda details: bus.publish(Event.broker_event(EventType.RISK_LIMIT_HIT, risk_scope="portfolio", **details)),
         execution_observer=publish_execution,
-        profiles_config=TRADE_MANAGEMENT_PROFILES,
+        profiles_config=catalog.management_profiles(),
+        profile_versions=catalog.profile_versions(),
         risk_limits=risk_limits,
         max_qty=RISK_LIMITS.get("max_qty"),
         commission=RISK_LIMITS.get("commission", costs.get("commission")),
         # Своя комиссия контура, % стоимости контракта (add-commission-pct); None — общий [trading.risk_limits].
         commission_pct=RISK_LIMITS.get("commission_pct") if commission_pct is None else commission_pct,
+        commission_rate=None if broker_trading is None else broker_trading.commission_rate,
         slippage=RISK_LIMITS.get("slippage", costs.get("slippage")),
         slippage_tolerance=RISK_LIMITS.get("slippage_tolerance"),
         min_trade_risk_pct=RISK_LIMITS.get("min_trade_risk_pct"),
@@ -613,8 +686,9 @@ def _build_runtime(
     print_contract_metadata(contracts, _instrument_names(instruments))
     lifecycle = ConstantContractLifecycle(instruments)
     if isinstance(selection, HistorySelection) and selection.families:
-        lifecycle = RolloverLifecycle(selection, storage, trade_manager, data_cache, _family_warmup, session.end,
-            work_timeframes=lambda instrument: {pair.timeframe for pair in active_pairs([instrument], SHARE_STRATEGIES, FUTURE_STRATEGIES)})
+        share, future = catalog.strategies
+        lifecycle = RolloverLifecycle(selection, storage, trade_manager, data_cache, family_warmup(catalog), session.end,
+            work_timeframes=lambda instrument: {pair.timeframe for pair in active_pairs([instrument], share, future)})
         trade_manager.contract_lifecycle = lifecycle
         broker.increase_allowed = lifecycle.execution_increase_allowed
         lifecycle.configure_cache()
@@ -849,6 +923,29 @@ def _session_calendar_provider(data_cache):
     return provider
 
 
+def _order_window_provider(data_cache, instruments):
+    """Начало ближайшего окна торгов инструмента по сохранённому расписанию (fix-target-retry-closed-market).
+
+    Ключ — адрес инструмента контура (UID или тикер); состав читается на каждом вызове, он меняется на ходу.
+    """
+    from src.market_calendar import next_order_window
+
+    def provider(key, now):
+        calendar = getattr(data_cache, "market_calendar", None)
+        if calendar is None:
+            return None
+        instrument = next((item for item in instruments if instrument_key(item) == key), None)
+        if instrument is not None:
+            uid = data_cache.instrument_uid(instrument)
+        else:   # вне состава (прежний контракт): ключ — UID, если режим торгов по нему уже известен
+            uid = key if calendar.exchange_for(key) is not None else None
+        if not uid:
+            return None
+        schedule = calendar.calendar_for(uid, now)
+        return None if schedule is None else next_order_window(schedule, now)
+    return provider
+
+
 def _dispatch_evidence(data_cache, instruments, storage, intent_since):
     """Готовность входа для допуска доставки; без сети и без stream-reader.
 
@@ -969,7 +1066,7 @@ def _strategy_map():
     }
 
 
-def build_demand(runtime, instruments, data_cache) -> ContourDemand:
+def build_demand(runtime, instruments, data_cache, catalog: BindingCatalog) -> ContourDemand:
     """Потребности контура для рыночных служб; финансовая база читается главным потоком.
 
     Состав учитывает роли жизненного цикла контрактов: инструменты исполнения
@@ -983,7 +1080,7 @@ def build_demand(runtime, instruments, data_cache) -> ContourDemand:
         for instrument in (extra() if callable(extra) else ()):
             if instrument_key(instrument) not in {instrument_key(item) for item in roster}:
                 roster.append(instrument)
-    patterns = _pattern_pairs(instruments)
+    patterns = _pattern_pairs(instruments, catalog)
     storage = getattr(runtime, "storage", None)
     if storage is None:
         return ContourDemand(tuple(roster), pattern_pairs=patterns)
@@ -1020,12 +1117,15 @@ class ContourSettings:
     session: object
     client_provider: object
     instruments: list
+    # Снимок справочника привязок (refactor-binding-catalog): пары паттернов, ТФ цепочек, связки отчёта.
+    catalog: BindingCatalog
     market_data_sync: MarketDataSync | None = None
     # Карточки контрактов от ядра (launch.json); None — контур грузит их сам (история).
     contracts: dict | None = None
     # Желаемое состояние ядра (add-control-api); None — процесс без управления (история).
     control: object = None
-    # Контур на брокере (add-tinvest-orders): стратегии привязок и подстановки торговой части.
+    # Контур на брокере (add-tinvest-orders): свои словари стратегий состава и подстановки торговой
+    # части; None — бот торгует всеми привязками справочника.
     strategies: tuple | None = None
     broker_trading: BrokerTrading | None = None
     # Готовая шина со своими каналами (контур на брокере); None — каналы эмуляции по настройкам.
@@ -1062,8 +1162,10 @@ class TradingContour:
             self.bus = EventBus()
             self.bus.subscribe_all(self.channels)
         htf_provider = HtfFrameProvider(cache=services.data_cache, timeline=services.timeline)
-        PROFILES["triple_screen"] = TripleScreenFilter(provider=htf_provider, params=TRIPLE_SCREEN_PARAMS,
-                                                       depth=ANALYSIS_DEPTH)
+        # Фильтры справочника (add-binding-catalog-profiles): имя → экземпляр типа с параметрами профиля.
+        install_filters(settings.catalog.filter_profiles(),
+                        triple_screen=lambda params: TripleScreenFilter(provider=htf_provider, params=params,
+                                                                         depth=ANALYSIS_DEPTH))
         cluster_gate = services.cluster_gate(settings.state_dir)
         self.runtime = _build_runtime(
             settings.instruments, services.data_cache, self.bus, settings.state_dir, clock=settings.clock,
@@ -1071,11 +1173,12 @@ class TradingContour:
             contracts=settings.contracts, broker_trading=settings.broker_trading,
             portfolio_pct=settings.portfolio_pct,
             commission_pct=settings.commission_pct,
+            catalog=settings.catalog,
         )
         return self
 
     def demand(self) -> ContourDemand:
-        return build_demand(self.runtime, self.settings.instruments, self.services.data_cache)
+        return build_demand(self.runtime, self.settings.instruments, self.services.data_cache, self.settings.catalog)
 
     def run(self, live_waiter=None) -> None:
         services = self.services
@@ -1084,6 +1187,7 @@ class TradingContour:
                  update_obligations=services.update_obligations if services.tracks_obligations else None,
                  after_tick=services.acknowledge_tick, control=self.settings.control,
                  forget=getattr(services, "forget_instrument", None), strategies=self.settings.strategies,
+                 catalog=self.settings.catalog,
                  poll=None if self.settings.broker_trading is None else self.settings.broker_trading.poll)
 
     def finish(self) -> None:
@@ -1096,7 +1200,7 @@ class TradingContour:
         """Связки, по которым торговал прогон, — в ``report.json`` (add-history-preflight-api)."""
         from src.history.bindings import selection_bindings
 
-        share, future = self.settings.strategies or (SHARE_STRATEGIES, FUTURE_STRATEGIES)
+        share, future = self.settings.strategies or self.settings.catalog.strategies
         selection = getattr(self.settings.session, "contract_selection", None)
         try:
             return selection_bindings(selection or self.settings.instruments, share, future)

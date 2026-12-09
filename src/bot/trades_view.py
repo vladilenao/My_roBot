@@ -21,17 +21,19 @@ import hashlib
 import logging
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from http import HTTPStatus
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Collection
 from urllib.parse import urlencode
 
 from src.bot import control_views as views
 from src.data.market_store import SOURCE_TBANK
 from src.trade_journal.export import CsvExporter
 from src.trade_journal.reasons import reason_label
+from src.trade_journal.stats import TradeOutcome
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +77,18 @@ GROUP BY f.trade_id
 """.format(entry="(o.action_type LIKE 'OPEN%' OR o.action_type LIKE 'ADD%')")
 
 
+# Незакрытые сделки по привязкам (add-binding-catalog-store) — те же фазы, что у индекса
+# active_trade_per_assignment_instrument журнала.
+_OPEN_BY_BINDING = """
+SELECT t.assignment_id,
+       SUM(CASE WHEN COALESCE(p.quantity, 0) > 0 THEN 1 ELSE 0 END) AS opened,
+       SUM(CASE WHEN COALESCE(p.quantity, 0) > 0 THEN 0 ELSE 1 END) AS pending
+FROM trades t LEFT JOIN positions p ON p.trade_id = t.trade_id
+WHERE t.phase NOT IN ('CLOSED', 'CANCELLED', 'REJECTED', 'ERROR')
+GROUP BY t.assignment_id
+"""
+
+
 class TradesError(Exception):
     """Отказ ресурса торговли: код HTTP, код ошибки, причина."""
 
@@ -99,8 +113,10 @@ class ContourTrades:
 
     def __init__(self, *, base: str, journal: Callable[[], Path | None], catalog: dict[str, dict],
                  initial_deposit: object | None = None, clock: Callable[[], datetime] | None = None,
-                 broker_db: Callable[[], Path | None] | None = None) -> None:
+                 broker_db: Callable[[], Path | None] | None = None, account_fees: bool = False) -> None:
         self.base = base
+        # Расходы счёта без сделки в итогах (add-finam-compare): у «Счёта Финам» — дневная комиссия брокера.
+        self.has_account_fees = account_fees and broker_db is not None
         self._journal = journal
         # ``broker.sqlite3`` контура на брокере: стоп-заявки для ``broker_stop`` позиций; None — эмуляция.
         self._broker_db = broker_db
@@ -123,7 +139,7 @@ class ContourTrades:
         instrument = _instrument_filter(query)
         with self._snapshot() as journal:
             items = [] if journal is None else journal.positions(_prices(store), self._broker_stops())
-        items = [item for item in items if _matches(item, instrument)]
+        items = [self._traced(item) for item in items if _matches(item, instrument)]
         unrealized, complete = _unrealized_total(items)
         return {"currency": CURRENCY, "as_of": _iso(self._clock()), "items": items,
                 "unrealized": _money(unrealized), "unrealized_complete": complete,
@@ -147,7 +163,7 @@ class ContourTrades:
                 edge = page[-1]["closed_at"]
                 page += [row for row in closed[limit:] if row["closed_at"] == edge]
             earlier = len(closed) > len(page)
-            items = [journal.closed_card(row) for row in page]
+            items = [self._traced(journal.closed_card(row)) for row in page]
             etag = f'"{journal.revision()}"'
         return self._page(items, earlier, lower, upper, limit, instrument, page[-1]["closed_at"] if page else None), etag
 
@@ -171,6 +187,11 @@ class ContourTrades:
         trades_query = {"from": [_iso(lower)]} if lower is not None else {}
         if name == "custom":
             trades_query["to"] = [_iso(upper)]
+        extra = {}
+        if self.has_account_fees:
+            fees = self.account_fees(lower, upper)
+            extra = {"account_fees": fees,
+                     "net_after_account_fees": _money(sum(nets, _ZERO) - Decimal(fees["amount"]))}
         return {
             "currency": CURRENCY,
             "period": {"name": name, "from": _iso(lower), "to": _iso(upper)},
@@ -187,8 +208,17 @@ class ContourTrades:
                      "unrealized": _money(open_unrealized), "unrealized_complete": complete},
             "curve": [{"at": _iso(at), "net": _money(net)} for at, net in _thin(full)],
             "curve_now": {"at": _iso(now), "net": _money(full[-1][1] + open_realized + open_unrealized)},
+            **extra,
             "_links": views.links(self=self._href("performance", query), trades=self._href("trades", trades_query)),
         }
+
+    def account_fees(self, lower: datetime | None, upper: datetime) -> dict:
+        """Расход счёта без сделки за ``[lower, upper)`` из ``broker.sqlite3`` контура (add-finam-compare)."""
+        from src.broker_contour.store import read_account_fees
+
+        total = read_account_fees(self._broker_db() if self._broker_db is not None else None, lower, upper)
+        return {"amount": _money(total.amount), "count": total.count, "last_at": _iso(total.last_at),
+                "source": "broker"}
 
     def account(self) -> dict:
         """Виртуальный счёт эмуляции; ``equity`` журнала без переоценки позиций — не отдаётся."""
@@ -203,6 +233,37 @@ class ContourTrades:
                 "updated_at": None if row is None else _iso(_utc(row["updated_at"])),
                 "_links": views.links(self=f"{self.base}/account", performance=f"{self.base}/performance")}
 
+    def outcomes(self, assignments: Collection[str] | None = None) -> JournalOutcomes | None:
+        """Исходы закрытых сделок привязок по журналу контура для статистики (add-binding-stats-api);
+        ``None`` — журнала нет. Сбой чтения — ``TradesError`` ``JOURNAL_UNAVAILABLE``."""
+        return read_outcomes(self._journal(), assignments)
+
+    @property
+    def stage(self) -> str:
+        """Ступень контура в «Расчётах и решениях»: ``emulation``, ``sandbox``, ``account``, ``finam``."""
+        return self.base.rsplit("/", 1)[-1]
+
+    def journal_path(self) -> Path | None:
+        return self._journal()
+
+    def trace(self, what: str, ref: str) -> dict:
+        """Расчёты и решения сигнала (``what = signal``) или сделки (``trade``) журнала контура
+        (add-decision-trace-api); нет — ``TradesError`` ``404``, журнал не читается — ``503``."""
+        from src.bot.decision_trace import read_trace
+
+        return read_trace(self._journal(), base=self.base, stage=self.stage, run=None, strategies=self.strategy_of,
+                          what=what, ref=ref)
+
+    def strategy_of(self, assignment_id: str) -> str | None:
+        card = self._catalog.get(assignment_id)
+        return None if card is None else card.get("strategy")
+
+    def binding_trades(self) -> dict[str, dict[str, int]] | None:
+        """Незакрытые сделки по привязкам (add-binding-catalog-store): ``open`` — с позицией, ``pending`` — позиции
+        ещё нет; ``None`` — журнала нет. Сбой чтения — ``TradesError`` ``JOURNAL_UNAVAILABLE``."""
+        with self._snapshot() as journal:
+            return None if journal is None else journal.binding_trades()
+
     # --- журнал -----------------------------------------------------------
     def _broker_stops(self) -> dict[str, list] | None:
         """Стоп-заявки контура на брокере по сделке; ``None`` — у контура их не бывает (эмуляция)."""
@@ -216,6 +277,10 @@ class ContourTrades:
         for row in rows:
             result.setdefault(row.trade_id, []).append(row)
         return result
+
+    def _traced(self, card: dict) -> dict:
+        """Карточка сделки со ссылкой на её расчёты и решения (add-decision-trace-api)."""
+        return {**card, "_links": views.links(trace=f"{self.base}/trades/{card['id']}/trace")}
 
     def _snapshot(self) -> _Snapshot:
         return _Snapshot(self._journal(), self._binding)
@@ -238,6 +303,49 @@ class ContourTrades:
             links["earlier"] = self._href("trades", {**query, "to": [_iso(edge)], "limit": [str(limit)]})
         return {"currency": CURRENCY, "from": _iso(lower), "to": _iso(upper), "items": items,
                 "_links": views.links(**links)}
+
+
+@dataclass(frozen=True)
+class JournalOutcomes:
+    """Закрытые и открытые сделки журнала по привязкам — для статистики (add-run-binding-stats)."""
+
+    closed: dict[str, list[TradeOutcome]]
+    open: dict[str, int]
+
+
+def read_outcomes(path: Path | None, assignments: Collection[str] | None = None) -> JournalOutcomes | None:
+    """Исходы закрытых сделок журнала по ``assignment_id`` и число открытых позиций по привязкам.
+
+    ``assignments`` — только эти привязки (add-binding-stats-api): карточки других сделок не строятся.
+    Журнал открывается только на чтение одной транзакцией; ``None`` — журнала нет. Сбой чтения —
+    ``TradesError`` ``JOURNAL_UNAVAILABLE`` (в лог — только тип исключения).
+    """
+    with _Snapshot(path, _bare_binding) as journal:
+        if journal is None:
+            return None
+        chosen = None if assignments is None else set(assignments)
+        return JournalOutcomes(closed=journal.outcomes(chosen),
+                               open={key: value["open"] for key, value in journal.binding_trades().items()
+                                     if value["open"] and (chosen is None or key in chosen)})
+
+
+def journal_assignments(path: Path | None) -> set[str]:
+    """``assignment_id`` всех сделок журнала одним запросом, без карточек (add-binding-stats-api): пусто — журнала
+    нет. Сбой чтения — ``TradesError`` ``JOURNAL_UNAVAILABLE``."""
+    if path is None or not path.is_file():
+        return set()
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as connection:
+            if connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trades'").fetchone() is None:
+                return set()
+            return {str(row[0]) for row in connection.execute("SELECT DISTINCT assignment_id FROM trades")}
+    except sqlite3.Error as exc:
+        raise _unavailable(exc) from None
+
+
+def _bare_binding(assignment_id: str, trade_id: str) -> dict:
+    return {"id": assignment_id}
 
 
 class _Snapshot:
@@ -406,6 +514,33 @@ class _Journal:
             "fees": _money(fees),
             "fees_source": _fees_source(tuple((sources or "unknown").split(","))),
         }
+
+    def outcomes(self, assignments: set[str] | None = None) -> dict[str, list[TradeOutcome]]:
+        """Закрытые сделки по ``assignment_id`` для статистики (add-run-binding-stats): та же карточка, что
+        у ``…/trades`` и CSV «Позиции» — R, MAE/MFE, вид и подпись выхода; ``assignments`` — только эти."""
+        result: dict[str, list[TradeOutcome]] = {}
+        for row in self.closed():
+            trade = self.rows()[row["trade_id"]]
+            if assignments is not None and str(trade["assignment_id"]) not in assignments:
+                continue
+            card = self._exporter.trade_card(trade)
+            last, summary = card["exits"][-1], card["summary"]
+            head = self._head(trade)
+            result.setdefault(str(trade["assignment_id"]), []).append(TradeOutcome(
+                ref=head["id"], instrument=head["instrument"], side=head["side"],
+                opened_at=row["opened_at"], closed_at=row["closed_at"],
+                result_r=_decimal(summary["result_r"]), mae_r=_decimal(summary["mae_r"]),
+                mfe_r=_decimal(summary["mfe_r"]), risk=_decimal(summary["initial_risk"]),
+                gross=row["gross"], fees=row["fees"], net=row["net"],
+                exit_kind=exit_kind(last["action_type"], last["code"]), exit_code=str(last["code"]),
+                exit_label=reason_label(last["reason"])))
+        return result
+
+    def binding_trades(self) -> dict[str, dict[str, int]]:
+        """Незакрытые сделки по ``assignment_id``: с позицией и без неё."""
+        rows = self._connection.execute(_OPEN_BY_BINDING).fetchall()
+        return {str(binding): {"open": int(opened or 0), "pending": int(pending or 0)}
+                for binding, opened, pending in rows}
 
     def query(self, sql: str, params: tuple = ()) -> list[tuple]:
         """Запрос внутри той же транзакции чтения."""

@@ -12,6 +12,8 @@ hiddenimports = []
 NAME = os.environ.get('PYINSTALLER_NAME') or 'run'
 # Вшитые дефолты конфигурации (распаковываются в sys._MEIPASS при старте)
 datas += [(os.path.join(SPECPATH, 'default.toml'), '.')]
+# Стартовый набор справочника привязок (add-binding-catalog-export): импорт при первом старте с пустым core.sqlite3.
+datas += [(os.path.join(SPECPATH, 'default-catalog.json'), '.')]
 # Единый OpenAPI локального API: сервер отдаёт его по /openapi.yaml и /docs.
 datas += [(os.path.join(SPECPATH, 'docs', 'api', 'openapi.yaml'), os.path.join('docs', 'api'))]
 datas += collect_data_files('matplotlib', includes=['mpl-data/fonts/ttf/DejaVuSans.ttf', 'mpl-data/matplotlibrc'])

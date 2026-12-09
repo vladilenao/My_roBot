@@ -11,7 +11,7 @@ from typing import Callable, Mapping, Sequence
 from uuid import uuid4
 from contextlib import contextmanager
 
-from src.broker.port import BrokerPort, ExecutionEvent, ExecutionStatus, FeeAdjustment, resolve_execution_fee
+from src.broker.port import BrokerPort, CommissionRate, ExecutionEvent, ExecutionStatus, FeeAdjustment, resolve_execution_fee
 from src.logging_setup import get_logger
 from src.market_calendar.expiry import expiry_cutoff
 from src.portfolio.risk import PortfolioRiskManager, RiskLimits, RiskTrade
@@ -275,6 +275,7 @@ class TradeManager:
         budget_observer: Callable[[Mapping[str, object]], None] | None = None,
         execution_observer: Callable[[ExecutionEvent, Mapping[str, object]], None] | None = None,
         profiles_config: Mapping[str, Mapping[str, object]] | None = None,
+        profile_versions: Mapping[str, int] | None = None,
         risk_limits: RiskLimits | None = None,
         max_qty: int | None = None,
         commission: Decimal | float | str | None = None,
@@ -298,6 +299,7 @@ class TradeManager:
         session_calendar: Callable[[object, datetime], object] | None = None,
         protection_timeframe: str = "1m",
         capital_provider: Callable[[], Decimal | None] | None = None,
+        commission_rate: Callable[[object, datetime], CommissionRate | None] | None = None,
     ) -> None:
         self._storage = storage
         self._broker = broker
@@ -316,11 +318,15 @@ class TradeManager:
         self._minute_source = None   # (инструмент, с, по) → закрытые минутки для незакрытой свечи графика
         self._last_budget_alert = None
         self._profiles_config = dict(profiles_config or {})
+        # Ревизии профилей справочника (add-binding-catalog-profiles): версия профиля в плане новой сделки.
+        self._profile_versions = dict(profile_versions or {})
         self._risk_limits = risk_limits or _DEFAULT_RISK_LIMITS
         self._max_qty = max_qty if isinstance(max_qty, int) and max_qty > 0 else 10
         self._commission = Decimal(str(commission)) if commission is not None else Decimal("0")
         # Комиссия за сторону, % стоимости контракта (add-commission-pct); None — ``commission`` ₽ за контракт.
         self._commission_pct = Decimal(str(commission_pct)) if commission_pct is not None else None
+        # Ставка инструмента вместо общего процента (fix-finam-fee-estimate); None — всегда ``commission_pct``.
+        self._commission_rate = commission_rate
         self._slippage = Decimal(str(slippage)) if slippage is not None else Decimal("0")
         self._slippage_tolerance = (
             Decimal(str(slippage_tolerance)) if slippage_tolerance is not None else DEFAULT_SLIPPAGE_TOLERANCE
@@ -1271,9 +1277,62 @@ class TradeManager:
 
         Returns admitted actions plus the reasons why a tradable signal was not
         admitted. HOLD yields an empty admission without reasons (no signal).
+
+        BUY/SELL записывают трассу сигнала стратегии до допуска и итог допуска
+        ``signal.admission`` после (add-decision-trace-api); HOLD трасс не пишет.
         """
         if decision.signal_type is SignalType.HOLD:
             return SignalAdmission()
+        self._record_signal_trace(assignment, decision)
+        admission = self._admit_signal(assignment, decision, instrument, frame, context, timeframe=timeframe)
+        self._record_admission(assignment, decision, admission, timeframe or assignment.timeframe)
+        return admission
+
+    def _record_signal_trace(self, assignment, decision) -> None:
+        """Трасса ``strategy.<имя>.signal`` из доказательства стратегии; сбой записи допуск не останавливает."""
+        from src.strategies.evidence import signal_trace
+
+        try:
+            trace = signal_trace(decision, assignment_id=assignment.id, signal_id=decision.event_id)
+            if trace is not None:
+                self._traces.record(trace)
+        except Exception as exc:  # трасса — аудит, а не решение
+            log.warning("Трасса сигнала %s не записана: %s", assignment.id, type(exc).__name__)
+
+    def _record_admission(self, assignment, decision, admission: SignalAdmission, timeframe: str | None) -> None:
+        """Итог допуска ``signal.admission``: судьба есть у любого сигнала, включая отказы без своей трассы."""
+        codes = [reason.code for reason in admission.rejections]
+        trade_id = admission.plan.trade_id if admission.plan is not None else None
+        reason = codes[0] if codes else "admitted"
+        if not codes and admission.plan is None:
+            owned = next((action.trade_id for action in admission.actions), None)
+            trade_id = owned or self._owned_trade_id(assignment.id)
+            reason = "in-position"
+        try:
+            self._traces.record(calculation_trace(
+                "signal.admission",
+                inputs={"signal": MeasuredValue(decision.signal_type.value, "signal"),
+                        "timeframe": MeasuredValue(timeframe, "timeframe"),
+                        "rejections": MeasuredValue(codes, "codes"),
+                        "planned": MeasuredValue(admission.plan is not None, "flag")},
+                result=MeasuredValue(not codes, "admitted"),
+                reason=reason,
+                formula="first refusal stops admission; no refusal -> plan and entry order or management of the own trade",
+                links=TraceLinks(assignment_id=assignment.id, signal_id=decision.event_id, trade_id=trade_id),
+                outcome=TraceOutcome.REJECTED if codes else TraceOutcome.ACCEPTED,
+            ))
+        except Exception as exc:  # итог пересказывает уже принятое решение
+            log.warning("Итог допуска сигнала %s не записан: %s", assignment.id, type(exc).__name__)
+
+    def _owned_trade_id(self, assignment_id: str) -> str | None:
+        row = self._storage.connection.execute(
+            "SELECT trade_id FROM trades WHERE assignment_id=? AND phase NOT IN ('CLOSED','CANCELLED','REJECTED','ERROR') "
+            "ORDER BY created_at DESC LIMIT 1", (assignment_id,)).fetchone()
+        return None if row is None else str(row[0])
+
+    def _admit_signal(self, assignment, decision, instrument, frame, context=None, *,
+                      timeframe: str | None = None) -> SignalAdmission:
+        """Допуск сигнала BUY/SELL: сделка привязки, контракт, сессия, занятость, затем план входа."""
         timeframe = timeframe or assignment.timeframe
         self._session_instruments[instrument_key(instrument)] = instrument
         strategy = getattr(assignment, "strategy", None)
@@ -1386,7 +1445,7 @@ class TradeManager:
                 continue
             if self._open_order(plan.trade_id, "CLOSE", reason=session_guard.SESSION_END):
                 continue
-            profile_cls = PROFILE_CLASSES.get(plan.profile.name)
+            profile_cls = PROFILE_CLASSES.get(plan.profile.kind)
             if profile_cls is None:
                 continue
             if not _known_timeframe(plan.timeframe):
@@ -1401,7 +1460,7 @@ class TradeManager:
                 profile_parameters=dict(plan.profile.parameters),
                 signal=False,
                 commission=self._commission,
-                commission_pct=self._commission_pct,
+                commission_pct=self._commission_percent(instrument)[0],
                 slippage=self._slippage,
             )
             self._enrich_owned_market(recovered, market)
@@ -1583,6 +1642,13 @@ class TradeManager:
     def contour_stop(self) -> str | None:
         return self._contour_stop
 
+    def set_profiles(self, profiles: Mapping[str, Mapping[str, object]],
+                     versions: Mapping[str, int] | None = None) -> None:
+        """Профили новой ревизии справочника (add-binding-catalog-profiles): действуют на новые входы и доборы;
+        открытые сделки ведёт снимок профиля в их плане."""
+        self._profiles_config = dict(profiles)
+        self._profile_versions = dict(versions or {})
+
     def stop_contour(self, mode: str | None) -> tuple[TradeAction, ...]:
         """Режим остановки контура: запрет входов и доборов, снятие входов, при ``close_all`` — закрытие.
 
@@ -1736,6 +1802,16 @@ class TradeManager:
             elif state.phase in _MANAGEABLE and state.quantity > 0:
                 positions += 1
         return positions, entries
+
+    def open_assignments(self) -> set[str]:
+        """``id`` привязок с открытой позицией или неисполненным входом (add-binding-catalog-emulation)."""
+        found = set()
+        for recovered in self.restore():
+            state = recovered.state
+            if state.phase is TradePhase.ENTRY_PENDING or (state.phase in _MANAGEABLE and state.quantity > 0):
+                if recovered.plan.assignment_id:
+                    found.add(str(recovered.plan.assignment_id))
+        return found
 
     def _entry_block(self, key: str, assignment_id: str | None = None) -> str | None:
         """Причина отказа новому входу или добору: остановка контура, снятие инструмента или привязки,
@@ -2021,7 +2097,7 @@ class TradeManager:
 
     def _manage_owned(self, owned, assignment, decision, instrument, frame, context, meta, timeframe) -> tuple[TradeAction, ...]:
         plan, state = owned.plan, owned.state
-        profile_cls = PROFILE_CLASSES.get(plan.profile.name)
+        profile_cls = PROFILE_CLASSES.get(plan.profile.kind)
         if profile_cls is None:
             return ()
         if plan.timeframe != timeframe:
@@ -2049,7 +2125,7 @@ class TradeManager:
             price=decision.price,
             signal=True,
             commission=self._commission,
-            commission_pct=self._commission_pct,
+            commission_pct=self._commission_percent(instrument)[0],
             slippage=self._slippage,
         )
         self._enrich_owned_market(owned, market)
@@ -2153,6 +2229,11 @@ class TradeManager:
             assignment, decision, instrument, frame, context, meta, timeframe)
         return admission if cluster is None else replace(admission, cluster=cluster)
 
+    def _commission_percent(self, instrument) -> tuple[Decimal | None, CommissionRate | None]:
+        """Процент комиссии за сторону: ставка инструмента от контура, без неё — ``commission_pct``."""
+        rate = None if self._commission_rate is None else self._commission_rate(instrument, as_aware(self._clock.now()))
+        return (self._commission_pct, None) if rate is None else (rate.pct, rate)
+
     def _plan_new_entry(self, assignment, decision, instrument, frame, context, meta, timeframe) -> SignalAdmission:
         live_market = None
         if self._live_market_provider is not None:
@@ -2175,15 +2256,17 @@ class TradeManager:
                 return SignalAdmission(
                     rejections=(rejection_reason("direction-not-allowed"),),
                 )
-        profile_cls = PROFILE_CLASSES.get(assignment.management)
+        profile_parameters = self._profiles_config.get(assignment.management, {})
+        profile_cls = PROFILE_CLASSES.get(str(profile_parameters.get("type") or assignment.management))
         if profile_cls is None:
             log.warning("Неизвестный профиль управления %r", assignment.management)
             return SignalAdmission(
                 rejections=(rejection_reason("unknown-profile", message=f"Неизвестный профиль управления {assignment.management!r}"),),
             )
         snapshot = build_profile_snapshot(
-            assignment.management, self._profiles_config.get(assignment.management, {})
+            assignment.management, profile_parameters, self._profile_versions.get(assignment.management, 1)
         )
+        commission_pct, commission_source = self._commission_percent(instrument)
         market = build_management_market(
             contract=meta,
             frame=frame,
@@ -2192,7 +2275,7 @@ class TradeManager:
             price=decision.price,
             signal=False,
             commission=self._commission,
-            commission_pct=self._commission_pct,
+            commission_pct=commission_pct,
             slippage=self._slippage,
             admission_snapshot={
                 "portfolio_pct": self._budget_policy.portfolio_pct,
@@ -2204,6 +2287,20 @@ class TradeManager:
                 **({"max_entry_deviation_r": self._max_entry_deviation_r} if live_market is not None else {}),
             },
         )
+        if self._commission_rate is not None:
+            self._traces.record(calculation_trace(
+                "portfolio.commission-estimate",
+                inputs={"commission_pct": MeasuredValue(commission_pct, "%"),
+                        "source_execution_at": MeasuredValue(
+                            None if commission_source is None else commission_source.at, "timestamp"),
+                        "price": MeasuredValue(None if decision.price is None else Decimal(str(decision.price)), "price"),
+                        "price_step": MeasuredValue(market["price_step"], "price"),
+                        "step_cost": MeasuredValue(market["step_cost"], "RUB")},
+                result=MeasuredValue(market["entry_cost"], "RUB/contract"),
+                reason="commission_pct" if commission_source is None else commission_source.source,
+                formula="ceil(price*step_cost/price_step*commission_pct/100, 0.01)",
+                links=TraceLinks(assignment_id=assignment.id, signal_id=decision.event_id),
+            ))
         trade_id = decision.event_id or f"{assignment.id}:{timeframe}:{decision.signal_type.value}"
         if live_market is not None:
             market["live_market"] = dict(live_market)

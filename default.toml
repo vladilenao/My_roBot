@@ -81,13 +81,21 @@ max_daily_loss_pct = 3.0  # Предел убытка торгового дня,
 max_rejects_in_row = 3  # Отказов брокера подряд до запрета входов; снимается POST /api/v1/account/guards/reset (1–20).
 # portfolio_pct = 2.0  # Свой риск портфеля «Счёта», % капитала (0–100); без ключа — [trading.risk_limits] portfolio_pct.
 
-# «Счёт Финам» — второй реальный брокер (add-finam-contour). Пока только читает счёт: orders = true отклоняется.
+# «Счёт Финам» — второй реальный брокер (add-finam-contour, add-finam-orders). Свечи и анализ — у ядра на Т-Инвест.
 # Секрет и номер счёта — FINAM_SECRET_TOKEN и FINAM_ACCOUNT_ID в .env; ключи и диапазоны — как у [contours.account].
 [contours.finam]
 telegram_bot_env = "TELEGRAM_FINAM_BOT_TOKEN"  # Имя переменной .env с токеном бота контура «Счёт Финам».
 telegram_channel_env = "TELEGRAM_FINAM_CHANNEL_ID"  # Имя переменной .env с id канала «Счёт Финам».
 reconcile_every_min = 1  # Как часто сверять счёт Финама с журналом контура, минут (1–60).
-orders = false  # Только false: заявки на Финаме появятся в следующей версии.
+orders = false  # true — торговать привязками заявками на НАСТОЯЩЕМ счёте Финама; false — только читать. Токен — с правом заявок.
+exit_offset_steps = 5  # Запас лимита выхода в шагах цены, 0–100.
+exit_requote_secs = 15  # Сколько ждать исполнения лимита выхода до перевыставления, секунд (5–300).
+exit_requote_attempts = 3  # Перевыставлений до аварийного выхода по рынку (1–10).
+stop_place_secs = 30  # За сколько секунд стоп-заявка должна стать активной, иначе выход и тревога (5–300).
+max_daily_loss_pct = 3.0  # Предел убытка торгового дня, % капитала на начало дня (0–50); 0 — выключен.
+max_rejects_in_row = 3  # Отказов брокера подряд до запрета входов; снимается POST /api/v1/finam/guards/reset (1–20).
+# portfolio_pct = 2.0  # Свой риск портфеля «Счёта Финам», % капитала (0–100); без ключа — [trading.risk_limits] portfolio_pct.
+# commission_pct = 0.05  # Запасная оценка комиссии до клиринга, % стоимости за сторону: пока у инструмента нет комиссий Финама за 30 дней.
 
 [instruments]
 fallback_type = "future"
@@ -147,206 +155,11 @@ request_timeout = 60
 # или обрыве, пока карточка не подтверждена message_id.
 max_transport_attempts = 2
 
-# Явные привязки с глобальными ID и профилями управления; каскад ТФ: глобальный 1h, timeframe
-# тикера (NG → 15m), точечный tf в инлайне, дубли на разных ТФ.
-[strategies.share.SBER]
-strategies = [
-    { id = "share-sber-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-sber-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-sber-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-sber-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.GAZP]
-strategies = [
-    { id = "share-gazp-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-gazp-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-gazp-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-gazp-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.LKOH]
-strategies = [
-    { id = "share-lkoh-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-lkoh-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-lkoh-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-lkoh-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.GMKN]
-strategies = [
-    { id = "share-gmkn-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-gmkn-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-gmkn-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-gmkn-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.ROSN]
-strategies = [
-    { id = "share-rosn-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-rosn-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-rosn-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-rosn-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-
-[strategies.share.NVTK]
-strategies = [
-    { id = "share-nvtk-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-nvtk-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-nvtk-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-nvtk-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.YDEX]
-strategies = [
-    { id = "share-ydex-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-ydex-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-ydex-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-ydex-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.TCSG]
-strategies = [
-    { id = "share-tcsg-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-tcsg-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-tcsg-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-tcsg-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.VTBR]
-strategies = [
-    { id = "share-vtbr-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-vtbr-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-vtbr-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-vtbr-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.MTSS]
-strategies = [
-    { id = "share-mtss-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-mtss-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-mtss-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-mtss-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.PHOR]
-strategies = [
-    { id = "share-phor-macd-15m-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "15m", priority = 10, clusters = "shadow" },
-    { id = "share-phor-macd-15m-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "15m", priority = 10, clusters = "shadow" },
-    { id = "share-phor-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-phor-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.ALRS]
-strategies = [
-    { id = "share-alrs-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-alrs-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-alrs-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-alrs-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.MOEX]
-strategies = [
-    { id = "share-moex-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-moex-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-moex-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-moex-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.PLZL]
-strategies = [
-    { id = "share-plzl-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-plzl-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-plzl-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-plzl-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.share.TATN]
-strategies = [
-    { id = "share-tatn-macd-4h-triple", name = "macd_rsi_stoch", management = "levels_rr", filter = "triple_screen", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-tatn-macd-4h-levels", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", tf = "4h", priority = 10, clusters = "shadow" },
-    { id = "share-tatn-flat", name = "flat_triangle", management = "levels_rr", priority = 5 },
-    { id = "share-tatn-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", priority = 10 },
-]
-
-[strategies.future.NG]
-timeframe = "15m"        # база тикера: всё без явного tf работает на 15m
-strategies = [
-
-    { id = "future-ng-flat", name = "flat_triangle", management = "levels_rr", filter = "raw", priority = 5, clusters = "shadow" },
-    { id = "future-ng-macd", name = "macd_rsi_stoch", management = "levels_rr", tf = "15m", filter = "triple_screen", priority = 10, clusters = "shadow" },
-    { id = "future-ng-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", tf = "1h", filter = "basic_levels", priority = 10 },
-]
-
-[strategies.future.BR]
-strategies = [
-    { id = "future-br-macd", name = "macd_rsi_stoch", management = "levels_rr", filter = "raw", tf = "5m", priority = 10, clusters = "shadow" },
-    { id = "future-br-flat", name = "flat_triangle", management = "levels_rr", priority = 5, clusters = "shadow" },
-    { id = "future-br-harmonic", name = "harmonic_abcd", management = "pattern_targets", filter = "raw", priority = 10 },
-    { id = "future-br-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", tf = "15m", priority = 10 },
-]
-
-
-[strategies.future.RTS]
-timeframe = "15m"        # база тикера: всё без явного tf работает на 15m
-strategies = [
-
-    { id = "future-rts-flat", name = "flat_triangle", management = "levels_rr", filter = "raw", priority = 5, clusters = "shadow" },
-    { id = "future-rts-macd", name = "macd_rsi_stoch", management = "levels_rr", tf = "15m", filter = "basic_levels", priority = 10, clusters = "shadow" },
-    { id = "future-rts-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", tf = "1h", filter = "triple_screen", priority = 10 },
-]
-
-[strategies.future.SBRF]
-timeframe = "15m"        # база тикера: всё без явного tf работает на 15m
-strategies = [
-
-    { id = "future-sbrf-flat", name = "flat_triangle", management = "levels_rr", filter = "raw", priority = 5 },
-    { id = "future-sbrf-macd", name = "macd_rsi_stoch", management = "levels_rr", tf = "15m", filter = "basic_levels", priority = 10, clusters = "shadow" },
-    { id = "future-sbrf-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", tf = "1h", filter = "triple_screen", priority = 10 },
-]
-
-[strategies.future.GOLD]
-timeframe = "15m"        # база тикера: всё без явного tf работает на 15m
-strategies = [
-
-    { id = "future-gold-flat", name = "flat_triangle", management = "levels_rr", filter = "raw", priority = 5, clusters = "shadow" },
-    { id = "future-gold-macd", name = "macd_rsi_stoch", management = "levels_rr", tf = "15m", filter = "basic_levels", priority = 10, clusters = "shadow" },
-    { id = "future-gold-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", tf = "1h", filter = "triple_screen", priority = 10 },
-]
-
-
-[strategies.future.SILV]
-timeframe = "15m"        # база тикера: всё без явного tf работает на 15m
-strategies = [
-
-    { id = "future-silv-flat", name = "flat_triangle", management = "levels_rr", filter = "raw", priority = 5 },
-    { id = "future-silv-macd", name = "macd_rsi_stoch", management = "levels_rr", tf = "15m", filter = "basic_levels", priority = 10, clusters = "shadow" },
-    { id = "future-silv-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", tf = "1h", filter = "triple_screen", priority = 10 },
-]
-# Сценарий сравнения привязок: SI — один инструмент, один ТФ (5m), две
-# привязки ma_cloud_rsi_macd с разными профилями фильтрации (raw / triple_screen).
-# Сценарий пришёл на смену дубликату имени стратегии на 1h (перекрёстный ТФ
-# с дефолтным профилем) и стратегиям macd_rsi_stoch/flat_triangle на 1h.
-# Обе привязки делят один инстанс стратегии и выдают одинаковое решение;
-# расхождение возможно только после фильтра. Повторный вход того же бара
-# отсекает брокер: в журнале причина `duplicate`.
-[strategies.future.SI]
-strategies = [
-    { id = "future-si-ma-raw", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "raw", tf = "5m", priority = 10 },
-    { id = "future-si-ma-triple", name = "ma_cloud_rsi_macd", management = "ma_cloud", filter = "triple_screen", tf = "5m", priority = 10 },
-    { id = "future-si-macd", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", priority = 10, clusters = "shadow" },
-    { id = "future-si-harmonic", name = "harmonic_abcd", management = "pattern_targets", priority = 10 },
-    { id = "future-si-flat", name = "flat_triangle", management = "levels_rr", filter = "raw", tf = "15m", priority = 5 }
-]
-
-[strategies.future.ED]
-strategies = [
-    { id = "future-ed-flat", name = "flat_triangle", management = "levels_rr", filter = "raw", tf = "15m", priority = 5 },
-    { id = "future-ed-macd", name = "macd_rsi_stoch", management = "levels_rr", filter = "basic_levels", priority = 10, clusters = "shadow" },
-    { id = "future-ed-harmonic", name = "harmonic_abcd", management = "pattern_targets", priority = 10 },
-    { id = "future-ed-ma", name = "ma_cloud_rsi_macd", management = "ma_cloud", priority = 10 },
-]
+# Инструменты, привязки, профили управления и фильтры сигналов задаются не здесь, а в справочнике
+# робота (core.sqlite3): правка — через API и UI, перенос между роботами и резервная копия —
+# выгрузка GET /api/v1/catalog/export и загрузка POST /api/v1/catalog/import. Новая установка
+# получает стартовый набор default-catalog.json. Старые секции [strategies.*] и
+# [trade_management.profiles.*] в robot.toml больше не читаются (см. README.txt).
 
 # Кластерный фильтр входа «Кластеры» на событиях ClusterSource (Redis Stream
 # cluster.events; подключение — из [market_structure], пароль —
@@ -365,25 +178,6 @@ strategies = [
 # sigma_days = 10                  # торговых дней 1m истории для σ15
 # max_consumer_lag_sec = 60        # чтение Redis отстаёт сильнее — вердикт unknown
 # enforce_level = "veto"           # в enforce запрещает veto и veto_strong; "veto_strong" — только сильный
-
-# Профиль фильтрации triple_screen (методика Элдера):
-# множитель иерархии ТФ, параметры MACD/Stochastic, пороги зон %K.
-# Используется привязками с filter = "triple_screen".
-#
-# Три экрана: 1) направление тренда на старшем ТФ — наклон гистограммы MACD;
-# 2) фаза коррекции на среднем ТФ — положение %K Stochastic относительно зон;
-# 3) входящий сигнал базовой стратегии на рабочем ТФ.
-[strategies.filter.triple_screen]
-multiplier = 5        # множитель иерархии ТФ Элдера (>= 2): средний ТФ ≈ работа × множитель,
-                      # старший ТФ ≈ средний × множитель (берётся ближайший больший стандартный)
-macd_fast = 12        # быстрая EMA MACD на старшем ТФ (экран 1); должна быть < macd_slow
-macd_slow = 26        # медленная EMA MACD на старшем ТФ
-macd_signal = 9       # сигнальная EMA гистограммы MACD; должна быть < macd_slow
-stoch_k = 14          # период %K Stochastic на среднем ТФ (экран 2); >= stoch_d
-stoch_d = 3           # период сглаживания %D Stochastic (сигнальная линия)
-stoch_smooth_k = 3    # внутреннее сглаживание %K до расчёта %D
-oversold = 20         # порог перепроданности %K (0..100): ниже него коррекция допускает лонг; < overbought
-overbought = 80       # порог перекупленности %K (0..100): выше него коррекция допускает шорт
 
 [logging]
 service_uid = "b7e3a1c4-92f8-4d5e-a016-7f8b2c3d4e5a"  # идентификатор экземпляра робота в строках лога
@@ -445,64 +239,3 @@ min_trade_risk_pct = 0.0   # минимальный риск сделки, % о�
 min_risk_cost_ratio = 2.0 # минимум риска до стопа / оценки круговых издержек; 0 выключает
 min_net_payoff = 1.5      # минимум чистой плановой прибыли / риска полного выхода; 0 выключает
 max_slippage_r = 0.25     # максимум запаса проскальзывания / риска; 0 выключает ограничение
-
-# Профили управления открытой позицией. Привязка происходит в [strategies.*] через
-# ключ management; параметры читаются на этапе планирования и на закрытии каждого бара
-# таймфрейма сделки: стоп и сигнальные выходы считаются только по барам этого таймфрейма.
-[trade_management.profiles.levels_rr]
-type = "levels_rr"  # профиль: риск-доходность от уровней поддержки/сопротивления
-buffer_ticks = 1    # отступ стопа от S/R в шагах цены
-target_R = [1.0, 2.0]     # тейки в долях риска (R): 1.0×R и 2.0×R от точки входа
-shares = [0.5, 0.5]       # доля позиции, закрываемая на каждом тейке (сумма ≤ 1)
-max_adds = 0              # максимум докуток (пирамидинга) на прибыльном движении
-min_be_r = 1.5            # BE после TP1 только при текущем продвижении не меньше 1.5 исходных R
-min_stop_atr = 1.5        # общая геометрия стопа (одна и та же во всех профилях, см. комментарий ниже)
-min_stop_ticks = 10
-stop_beyond_bar = 1.0
-max_stop_atr = 6.0
-
-[trade_management.profiles.atr_trend]
-type = "atr_trend"  # профиль: стоп по ATR, фиксация TP1, далее трейлинг остатка
-atr_period = 14       # период ATR (прогрев индикатором; фрейм должен быть длиннее)
-initial_k = 2.0       # начальный стоп = K × ATR от точки входа
-trail_k = 2.0         # трейлинг-стоп = K × ATR от экстремума движения
-target_R = [1.0, 2.0] # возрастающая лестница целей в исходных R
-shares = [0.25, 0.25] # целые floor-доли на целях; остаток продолжает трейлинг
-max_adds = 2          # максимум докуток в фазе пирамидинга (до срабатывания TP1)
-add_fraction = 0.5    # размер докутки как доля от текущего объёма позиции
-advance_R = 0.5       # минимальное продвижение цены (в R) от последнего входа для докутки
-min_stop_atr = 1.5        # общая геометрия стопа: собственная формула профиля (initial_k × ATR)
-min_stop_ticks = 10      # подчиняется тому же полу, что и остальные профили
-stop_beyond_bar = 1.0
-max_stop_atr = 6.0
-
-[trade_management.profiles.ma_cloud]
-type = "ma_cloud"      # профиль: стоп по облаку скользящих средних, частичный выход и ретест-докутка
-ma_fast_period = 10    # быстрая MA (верхняя граница облака для BUY)
-ma_slow_period = 40    # медленная MA (нижняя граница облака; пробой — принудительный выход)
-buffer_ticks = 1       # отступ стопа от границы облака в шагах цены
-max_adds = 2           # максимум докуток на возврате цены к облаку
-add_fraction = 0.5     # размер докутки как доля от текущего объёма позиции
-min_stop_atr = 1.5        # общая геометрия стопа: стоп за границей облака тоже ограничен волатильностью
-min_stop_ticks = 10
-stop_beyond_bar = 1.0
-max_stop_atr = 6.0
-
-[trade_management.profiles.pattern_targets]
-type = "pattern_targets"  # профиль: цели AB=CD (паттерн гармоники), стоп за точкой C
-min_be_r = 1.5            # порог текущего продвижения для BE всей сделки после TP1
-buffer_ticks = 1          # отступ стопа от точки C в шагах цены
-fractions_to_D = [0.5, 1.0]  # доли расстояния до цели D: 0.5 — мидпоинт, 1.0 — сама D
-shares = [0.5, 0.5]          # доля позиции, закрываемая на каждой из двух целей
-max_adds = 0
-min_stop_atr = 1.5        # общая геометрия стопа: стоп за точкой C тоже расширяется до волатильности,
-min_stop_ticks = 10      # но цели мидпоинта и D остаются на своих абсолютных ценах
-stop_beyond_bar = 1.0
-max_stop_atr = 6.0
-
-# Общая геометрия стопа применяется в одной точке планирования ко всем профилям:
-# пол = max(min_stop_atr × ATR, min_stop_ticks × tick, stop_beyond_bar × диапазон бара),
-# потолок = max_stop_atr × ATR. Значения подобраны по реальным барам NG 15m:
-# медианный ATR(14) ≈ 0.009 (9 тиков), медианный диапазон бара ≈ 0.008 (8 тиков),
-# поэтому пол в 10 тиков держит стоп шире медианного бара, а потолок в 6 × ATR
-# на реальном корпусе не срабатывает ни разу и остаётся страховкой.

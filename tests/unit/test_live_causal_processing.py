@@ -10,6 +10,7 @@ import sqlite3
 import pandas as pd
 
 from src.assembly import contour
+from src.catalog import BindingCatalog
 from src.api.market_data_stream import StreamCandle
 from src.data.cache import MarketDataCache
 from src.data.live_state import StreamClosureEvidence
@@ -74,7 +75,7 @@ def runtime_for(cache, tmp_path):
     ), patch("src.broker.create_addressable_journal_broker", return_value=broker), patch(
         "src.trade_management.manager.TradeManager", return_value=MagicMock()
     ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch("src.assembly.contour.print_contract_metadata"), patch("src.assembly.contour._risk_limits"):
-        runtime = contour._build_runtime([ITEM], cache, MagicMock(), tmp_path)
+        runtime = contour._build_runtime([ITEM], cache, MagicMock(), tmp_path, catalog=BindingCatalog())
     return runtime, broker
 
 
@@ -298,7 +299,7 @@ def runtime_with_manager(cache, tmp_path):
     ), patch("src.broker.create_addressable_journal_broker", return_value=broker), patch(
         "src.trade_management.manager.TradeManager", return_value=manager
     ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch("src.assembly.contour.print_contract_metadata"), patch("src.assembly.contour._risk_limits"):
-        runtime = contour._build_runtime([ITEM], cache, MagicMock(), tmp_path)
+        runtime = contour._build_runtime([ITEM], cache, MagicMock(), tmp_path, catalog=BindingCatalog())
     return runtime, manager
 
 

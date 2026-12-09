@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly import core as core_module
 from src.assembly.core_state import CoreStateStore
 from src.bot.launch import Chosen, Rejection, Resolution, SOURCE_API
@@ -46,10 +47,11 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(core_module, "_load_contracts_metadata", lambda instruments, **kw: {
         item.ticker: ContractMeta(item.ticker, 0.001, 8.2, 6500.0, 6500.0) for item in instruments})
     live = core_module.LiveCore.__new__(core_module.LiveCore)
+    live.catalog = BINDING_CATALOG
     live.client_provider = live.request_budget = None
     pairs = []
     live._pattern_trigger = SimpleNamespace(add_pairs=pairs.extend)
-    monkeypatch.setattr(core_module, "_pattern_pairs", lambda instruments: tuple((item, "1h") for item in instruments))
+    monkeypatch.setattr(core_module, "_pattern_pairs", lambda instruments, catalog: tuple((item, "1h") for item in instruments))
     added = []
     poller = SimpleNamespace(add_instruments=added.extend)
     resolutions = {"NG-12.26": Resolution([NG], [Chosen("NG-12.26", "NG-12.26", "future", 52, "NG")]),
@@ -151,8 +153,52 @@ class TestChangeMembership:
             process.running = False
 
         live = core_module.LiveCore.__new__(core_module.LiveCore)
+
+        live.catalog = BINDING_CATALOG
         live.market_store = SimpleNamespace(consumer_checkpoint=lambda consumer: None)
         threading.Thread(target=lambda: env.control.change_membership(MembershipCommand(add=("NG-12.26",))),
                          daemon=True).start()
         live._supervise(process, kind="emulation", control=env.control, poll_secs=0.05, membership=membership)
         assert handled == [("NG-12.26",)]
+
+
+class TestCatalogComposer:
+    """add-binding-catalog-emulation: команды состава идут сверщику, надзор сверяет состав между командами."""
+
+    def test_commands_go_to_composer(self, env):
+        calls = []
+        composer = SimpleNamespace(
+            include=lambda names, expected: calls.append(("include", names, expected)) or SimpleNamespace(
+                status=202, payload={"revision": 2}),
+            exclude=lambda names, mode, expected: calls.append(("exclude", names, mode)) or SimpleNamespace(
+                status=422, payload={"code": "INSTRUMENTS_REJECTED", "message": "Состав не изменён.",
+                                     "rejections": []}))
+        live = core_module.LiveCore.__new__(core_module.LiveCore)
+        add = MembershipCommand(add=("NG",), expected=1)
+        live._membership_command(add, kind="emulation", control=env.control, core_state=env.store, poller=None,
+                                 resolve=None, composer=composer)
+        remove = MembershipCommand(remove=("SBER",), mode="close_all")
+        live._membership_command(remove, kind="emulation", control=env.control, core_state=env.store, poller=None,
+                                 resolve=None, composer=composer)
+        assert calls == [("include", ("NG",), 1), ("exclude", ("SBER",), "close_all")]
+        assert (add.status, remove.status) == (202, 422)
+
+    def test_supervise_syncs_between_commands(self, env):
+        process = SimpleNamespace(running=True)
+        synced = []
+
+        def idle():
+            synced.append(True)
+            if len(synced) == 2:
+                process.running = False
+
+        live = core_module.LiveCore.__new__(core_module.LiveCore)
+        live.market_store = SimpleNamespace(consumer_checkpoint=lambda consumer: None)
+        live._supervise(process, kind="emulation", control=env.control, poll_secs=0.01, idle=idle)
+        assert synced == [True, True]
+
+    def test_sync_failure_does_not_stop_supervision(self):
+        def boom():
+            raise RuntimeError("брокер")
+
+        core_module._sync_composition(SimpleNamespace(sync=boom))

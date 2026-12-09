@@ -235,6 +235,13 @@ def test_reconnect_backoff_is_bounded_with_jitter_and_permanent_errors_are_slow(
     assert supervisor._delay(quota, False) >= 1
 
 
+def test_reconnect_delay_survives_a_night_without_network(tmp_path):
+    _, _, _, supervisor, _, _, _ = setup(tmp_path, settings=MarketDataSettings(
+        stream_reconnect_initial_secs=0.5, stream_reconnect_max_secs=30))
+    supervisor._failures = 5000   # прежняя формула: 0.5 · 2 ** 4999 не переводится в float
+    assert supervisor._delay(RuntimeError("UNAVAILABLE"), False) == 30
+
+
 def test_permanent_error_is_not_retried_fast(tmp_path):
     cache, _, worker, supervisor, sessions, sleeps, _ = setup(tmp_path)
     def failing():

@@ -56,6 +56,13 @@ class FinamSymbols:
         self.check(card, found.symbol)
         return found.symbol
 
+    def card_by_uid(self, uid: str) -> InstrumentCard | None:
+        """Карточка ядра по UID журнала (add-finam-orders)."""
+        return self._catalog.by_uid(uid)
+
+    def card_by_ticker(self, ticker: str, kind: str) -> InstrumentCard | None:
+        return self._catalog.by_ticker(ticker, kind)
+
     def card_for(self, symbol: str) -> InstrumentCard | None:
         """Карточка ядра по ``symbol`` Финама; площадка не Мосбиржи или карточки нет — ``None``."""
         ticker, _, mic = symbol.partition("@")
