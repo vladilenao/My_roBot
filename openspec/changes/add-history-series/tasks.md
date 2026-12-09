@@ -49,4 +49,5 @@
 
 ## 5. План UI
 
-- [ ] 5.1 `~/PycharmProjects/UI/docs/plans/strategies-path.md`, «Ход»: П9 (робот) — состояние, ветка, коммиты, API 2.26.0.
+- [x] 5.1 `~/PycharmProjects/UI/docs/plans/strategies-path.md`, «Ход»: П9 (робот) — состояние, ветка, коммиты, API 2.26.0.
+  Отмечено 09.12.2026 в рабочей копии UI (ветка `feature/ui-decision-trace`), не закоммичено — строку коммитит сессия UI.
