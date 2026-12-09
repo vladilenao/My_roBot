@@ -1080,7 +1080,7 @@ API ДОЛЖЕН называть состояние словами операт
 
 `current` ДОЛЖЕН содержать поля `current` песочницы (включая `guards`) и `admission`: `access_level` (`full_access` или `read_only`), `qualified_for_work_with`, `derivatives`, `tariff`, `limits`, `warnings`. В `bindings` у привязок конфигурации ДОЛЖНА быть отметка `account`, когда привязка в составе «Счёта».
 
-**Состав.** Запуск с `bindings` и добавление привязки ДОЛЖНЫ принимать только привязки, которые в момент команды стоят в составе песочницы с `target = active`. Иначе — `422 BINDINGS_REJECTED`, причина «Привязки нет в составе песочницы: путь эмуляция → песочница → счёт», состав не меняется. Остальные проверки и коды — как у песочницы (неизвестная привязка, нет инструмента, `412 REVISION_CHANGED`). При `[contours.account] orders = false` команды состава ДОЛЖНЫ отвечать `409 ACCOUNT_READ_ONLY`.
+**Состав.** Запуск с `bindings` и добавление привязки ДОЛЖНЫ принимать любую активную привязку справочника с проверками и кодами песочницы (неизвестная привязка, черновик, архив, нет инструмента, `412 REVISION_CHANGED`). Состав песочницы и отложенную проверку истории (`historical-mode`) робот НЕ ДОЛЖЕН требовать (add-launch-guard, решение 1). Команды состава принимают поле `drift` — правило отключения (требование «Правило отключения в API»). При `[contours.account] orders = false` команды состава ДОЛЖНЫ отвечать `409 ACCOUNT_READ_ONLY`.
 
 **Подтверждение.** `PUT …/target` с `mode = close_all` и `POST …/bindings/remove` с `mode = close_all` без `confirm: true` ДОЛЖНЫ отвечать `409 CONFIRM_REQUIRED` без записи ревизии. Запуск, добавление привязки, `no_entries` и сброс предохранителя подтверждения НЕ ТРЕБУЮТ; `confirm` в их теле допустим и не влияет. `confirm` не логического типа — `400`.
 
@@ -1096,14 +1096,19 @@ API ДОЛЖЕН называть состояние словами операт
 - **THEN** ответ `202` с `target.revision`, ядро запускает процесс `run.py --contour account` с прежним составом
 
 #### Scenario: Запуск с привязкой из песочницы
-- **GIVEN** `orders = true`, привязка `future-si-ma-raw` в составе песочницы
+- **GIVEN** `orders = true`, активная привязка `future-si-ma-raw` (в песочнице она или нет — неважно)
 - **WHEN** приходит `PUT /api/v1/account/target` с `{"mode": "on", "bindings": ["future-si-ma-raw"]}`
 - **THEN** ответ `202` без подтверждения, в составе «Счёта» одна привязка, ядро запускает процесс `run.py --contour account`
 
 #### Scenario: Привязка не из песочницы
-- **GIVEN** `orders = true`, привязки `future-br-ma` нет в составе песочницы
+- **GIVEN** `orders = true`, активной привязки `future-br-ma` нет в составе песочницы
 - **WHEN** приходит `POST /api/v1/account/bindings` с `{"bindings": ["future-br-ma"]}`
-- **THEN** ответ `422 BINDINGS_REJECTED` с причиной «Привязки нет в составе песочницы», ревизия не меняется
+- **THEN** ответ `202`, привязка в составе «Счёта» с правилом отключения по умолчанию
+
+#### Scenario: Черновик на счёт
+- **GIVEN** `orders = true`, `future-br-ma-wide` — черновик справочника
+- **WHEN** приходит `POST /api/v1/account/bindings` с `{"bindings": ["future-br-ma-wide"]}`
+- **THEN** ответ `422 BINDINGS_REJECTED` с причиной про черновик, ревизия не меняется
 
 #### Scenario: Состав до Р2
 - **GIVEN** `orders = false`
@@ -1209,7 +1214,7 @@ API ДОЛЖЕН называть состояние словами операт
 | `GET /api/v1/finam/positions`, `/trades`, `/performance`, `/account` | ресурсы торговли контура; в позициях — стоп у брокера |
 
 - **Чтение.** При `orders = false` команды состава и `PUT …/target` с `bindings` ДОЛЖНЫ отвечать `409 ACCOUNT_READ_ONLY` с текстом про `[contours.finam] orders = false`.
-- **Состав.** При `orders = true` принимаются только привязки из состава песочницы (как у «Счёта»); привязка может торговать и в другом живом контуре (требование «Одна привязка в нескольких живых контурах»).
+- **Состав.** При `orders = true` принимается любая активная привязка справочника (как у «Счёта»), без условия песочницы; привязка может торговать и в другом живом контуре (требование «Одна привязка в нескольких живых контурах»). Команды состава принимают поле `drift` (требование «Правило отключения в API»).
 - **Маршруты.** Ресурс сам объявляет свои маршруты. Сравнения у «Счёта Финам» нет до Ф4 — `404`.
 - **Факты допуска в `current.admission`** — `access_level`, `limits`, `warnings` (схема `FinamAdmission`). Полей Т-Инвест `qualified_for_work_with`, `derivatives`, `tariff` у Финама нет.
 - **`GET /api/v1`** ДОЛЖЕН называть `finam` среди ресурсов и давать сводку `finam`.
@@ -1229,7 +1234,7 @@ API ДОЛЖЕН называть состояние словами операт
 - **THEN** ответ `409 ACCOUNT_READ_ONLY`, ревизия не меняется
 
 #### Scenario: Состав с заявками
-- **GIVEN** `[contours.finam] orders = true`, `future-si-ma-raw` в составе песочницы
+- **GIVEN** `[contours.finam] orders = true`, активная привязка `future-si-ma-raw`, в песочнице её нет
 - **WHEN** приходит `POST /api/v1/finam/bindings` с `{"bindings": ["future-si-ma-raw"]}`
 - **THEN** ответ `202`, привязка в составе «Счёта Финам»
 
@@ -1247,10 +1252,10 @@ API ДОЛЖЕН называть состояние словами операт
 - **THEN** ответы те же, что до изменения, плюс поле `broker` у «Счёта»
 
 ### Requirement: Одна привязка в нескольких живых контурах
-Нормативный уровень: MUST. Состав контура вида «счёт» (`account`, `finam`) ДОЛЖЕН принимать привязку из состава песочницы независимо от того, торгует ли она в другом живом контуре: у каждого контура свой счёт, журнал и бюджет риска. Каталог `GET …/bindings` НЕ ДОЛЖЕН отмечать в `trades_in` другие живые контуры.
+Нормативный уровень: MUST. Состав контура вида «счёт» (`account`, `finam`) ДОЛЖЕН принимать активную привязку справочника независимо от того, торгует ли она в другом живом контуре: у каждого контура свой счёт, журнал и бюджет риска. Каталог `GET …/bindings` НЕ ДОЛЖЕН отмечать в `trades_in` другие живые контуры.
 
 #### Scenario: Привязка уже на «Счёте»
-- **GIVEN** `future-si-ma-raw` в составе песочницы и активна в составе «Счёта»
+- **GIVEN** `future-si-ma-raw` активна в составе «Счёта»
 - **WHEN** приходит `POST /api/v1/finam/bindings` с `{"bindings": ["future-si-ma-raw"]}`
 - **THEN** ответ `202`, привязка торгует в обоих контурах
 
@@ -1666,3 +1671,47 @@ API ДОЛЖЕН называть состояние словами операт
 #### Scenario: Версия
 - **WHEN** приходит `GET /openapi.yaml`
 - **THEN** `info.version = 2.26.0`, есть пути `/api/v1/history/series` и `/api/v1/history/periods`
+
+### Requirement: Правило отключения в API
+Нормативный уровень: MUST. Контуры вида «счёт» (`account`, `finam`) ДОЛЖНЫ отдавать правило отключения привязки (`broker-contour`, «Правило отключения на счёте»; расчёт — `trade-stats`, «Правило «среднее после N сделок»») и принимать его в командах состава.
+
+- **Команды.** `POST /api/v1/{account,finam}/bindings` и `PUT …/target` с `mode: on` и `bindings` ДОЛЖНЫ принимать необязательное поле `drift`: объект `{min_trades, run}` (оба необязательны; `min_trades` — целое 10…500, по умолчанию 30; `run` — `id` прогона истории) или `null`. Неверный тип, лишнее поле, порог вне границ — `400 INVALID_REQUEST`. `run`, который не завершённый прогон этой привязки, — `422 BINDINGS_REJECTED` с причиной по привязке, состав не меняется.
+- **Новая в составе привязка** ДОЛЖНА получить правило из `drift`, без поля — правило по умолчанию; `"drift": null` — без правила.
+- **Уже активная привязка.** Повтор добавления с полем `drift` ДОЛЖЕН заменить её правило (новый отсчёт и база) и ответить `200` без новой ревизии состава; без поля `drift` — без изменений, как раньше.
+- **Ответ.** У участника состава (`GET …/bindings`, `members[]`) контура вида «счёт» ДОЛЖНО быть поле `drift` — `Drift` или `null`; у песочницы поля нет. `Drift`: `rule {min_trades}`, `since`, `baseline {run, from, to, trades_with_r, mean_r, mean_r_low, mean_r_high}` или `null`, `live {trades, trades_with_r, mean_r, last_closed_at}` или `null`, `state` (`no_baseline`, `collecting`, `ok`, `triggered` или `null`, если журнал не читается), `triggered_at`, `text` — фраза робота для людей. Числа R — строками с двумя знаками после точки.
+- **Точка входа.** Сводки `account` и `finam` в `GET /api/v1` ДОЛЖНЫ содержать `drift_triggered` — сработавшие правила активных участников (`binding`, `triggered_at`), пустой список, если таких нет.
+- Поля введены в версии контракта `2.27.0`.
+
+#### Scenario: Запуск с правилом
+- **GIVEN** `[contours.finam] orders = true`, у `future-br-macd` главный прогон с 260 сделками с R
+- **WHEN** приходит `POST /api/v1/finam/bindings` с `{"bindings": ["future-br-macd"], "drift": {"min_trades": 40}}`
+- **THEN** ответ `202`; в `GET /api/v1/finam/bindings` у участника `drift.rule.min_trades = 40`, `drift.baseline.run` — главный прогон, `drift.state = collecting`
+
+#### Scenario: Без правила
+- **WHEN** приходит `POST /api/v1/finam/bindings` с `{"bindings": ["future-br-macd"], "drift": null}`
+- **THEN** ответ `202`, у участника `drift = null`
+
+#### Scenario: Замена правила
+- **GIVEN** `future-br-macd` активна в составе «Счёта Финам» с правилом от 01.12
+- **WHEN** приходит `POST /api/v1/finam/bindings` с `{"bindings": ["future-br-macd"], "drift": {}}`
+- **THEN** ответ `200`, ревизия состава прежняя, у участника новый `since` и база — текущий главный прогон
+
+#### Scenario: Чужой прогон
+- **WHEN** приходит `POST /api/v1/finam/bindings` с `{"bindings": ["future-br-macd"], "drift": {"run": "20261122-185948"}}`, а в этом прогоне привязки не было
+- **THEN** ответ `422 BINDINGS_REJECTED` с причиной по `future-br-macd`, состав не меняется
+
+#### Scenario: Порог вне границ
+- **WHEN** приходит `POST /api/v1/finam/bindings` с `{"bindings": ["future-br-macd"], "drift": {"min_trades": 5}}`
+- **THEN** ответ `400 INVALID_REQUEST`
+
+#### Scenario: Сработавшее правило на «Обзоре»
+- **GIVEN** правило `future-br-macd` на «Счёте Финам» сработало 05.02.2027
+- **WHEN** приходит `GET /api/v1`
+- **THEN** в сводке `finam` `drift_triggered = [{"binding": "future-br-macd", "triggered_at": "2027-02-05T…"}]`, в сводке `account` — `[]`
+
+### Requirement: Версия контракта 2.27.0
+Нормативный уровень: MUST. `docs/api/openapi.yaml` ДОЛЖЕН иметь `info.version = 2.27.0` и описывать поле `drift` команд состава контуров вида «счёт», `drift` участника состава и ступени статистики, `drift_triggered` сводок; `/openapi.yaml` робота — ту же версию.
+
+#### Scenario: Версия
+- **WHEN** приходит `GET /openapi.yaml`
+- **THEN** `info.version = 2.27.0`, у `AccountBindingsAddRequest` есть свойство `drift`
