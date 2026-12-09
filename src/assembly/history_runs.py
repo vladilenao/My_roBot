@@ -671,11 +671,13 @@ class HistoryRuns:
         """Серия в форме ``HistorySeries`` контракта."""
         from src.bot import control_views as views
 
+        # Очередь — раньше прогонов серии: прогон, ушедший из очереди между чтениями, будет уже не ``queued``,
+        # и места у него не будет (а не ``queued`` без места).
+        queued = [item.run_id for item in self._store.history_runs(active=True) if item.state == RUN_QUEUED]
         runs = self._store.series_runs(found.series_id)
         counts: dict[str, int] = {"total": len(runs)}
         for run in runs:
             counts[run.state] = counts.get(run.state, 0) + 1
-        queued = [item.run_id for item in self._store.history_runs(active=True) if item.state == RUN_QUEUED]
         href = views.series_href(found.series_id)
         state = series_state([run.state for run in runs])
         return {
@@ -695,7 +697,8 @@ class HistoryRuns:
         if not run.active and (run_dir(self._data_dir, run.run_id) / REPORT_JSON).is_file():
             links["stats"] = {"href": views.stats_href(run_id)}
         return {"id": run_id, "binding": (run.bindings or [None])[0], "state": run.state, "reason": run.reason,
-                "queue_position": queued.index(run.run_id) + 1 if run.run_id in queued else None,
+                "queue_position": queued.index(run.run_id) + 1
+                if run.state == RUN_QUEUED and run.run_id in queued else None,
                 "fraction": None if status is None else _progress(status), "_links": links}
 
     def _free_series(self, moment: datetime) -> str:

@@ -309,3 +309,18 @@ def test_robot_restart_cancels_queued_runs_of_series(queue):
     queue.recover()
     payload = queue.series(series["id"])
     assert payload["state"] == "failed" and {item["reason"] for item in payload["runs"]} == {"робот перезапущен"}
+
+
+def test_run_that_left_the_queue_between_reads_has_no_position(queue, env):  # noqa: F811
+    """Прогон серии запущен между чтением очереди и чтением серии: не ``queued`` без места, а ``starting``."""
+    series = queue.submit_series(parse_series({**PERIOD, "bindings": ["future-br-macd", "future-ng-macd"]}))[1]
+    first = "history-" + series["runs"][0]["id"]
+    original = env.core.series_runs
+
+    def started_meanwhile(series_id):
+        env.core.update_history_run(first, state="starting")
+        return original(series_id)
+
+    env.core.series_runs = started_meanwhile
+    runs = queue.series(series["id"])["runs"]
+    assert [(item["state"], item["queue_position"]) for item in runs] == [("starting", None), ("queued", 2)]
