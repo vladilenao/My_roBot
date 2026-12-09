@@ -32,7 +32,8 @@ FULL, PARTIAL = "full", "partial"
 OUTCOMES = ("trade", "filter", "clusters", "risk", "other")
 OUTCOME_TITLES = {"trade": "Сделка", "filter": "Отсеял фильтр", "clusters": "Не пустили кластеры",
                   "risk": "Не пустил риск", "other": "Другое"}
-# Время в signal_id — закрытие бара по МСК без зоны (strategy-contract «Событие входной стратегии»).
+# Время закрытия бара в signal_id без зоны: прогон истории (``TradingBot``) пишет его по МСК, живые контуры
+# (``LiveAnalysis``) — по UTC. Надёжнее — ``bar_close`` трассы сигнала стратегии (UTC), он берётся первым.
 _MSK = timezone(timedelta(hours=3))
 
 # Судьба по коду отказа (design, решение 6); прочие коды — ``other``.
@@ -137,6 +138,20 @@ _INPUT_TITLES = {
     "commission_pct": "Ставка комиссии", "price_step": "Шаг цены", "step_cost": "Стоимость шага",
     "source_execution_at": "Исполнение-источник ставки", "current_side": "Сторона сделки",
     "quantity": "Лотов в позиции", "rejections": "Отказы", "planned": "План построен", "trade": "Сделка",
+    # Фильтр «Старшие ТФ».
+    "screen1": "Экран 1 (старший ТФ)", "screen2": "Экран 2 (промежуточный ТФ)", "tf_htf": "Старший ТФ",
+    "tf_int": "Промежуточный ТФ", "macd_hist": "Гистограмма MACD", "overbought": "Перекупленность",
+    "oversold": "Перепроданность", "screen1_bars": "Свечей экрана 1", "screen2_bars": "Свечей экрана 2",
+    # Кластеры, сессия, план и издержки.
+    "mode": "Режим", "evidence": "Признаки", "thresholds": "Пороги", "range_position": "Положение в диапазоне",
+    "range_2h": "Диапазон за 2 ч", "pre_move_sigma": "Ход до сигнала, σ", "entry_sessions": "Сессии входа",
+    "entry_cutoff": "Последний вход", "flatten_at": "Закрыть до", "trading_date": "Торговый день",
+    "cap": "Предел стопа", "floor": "Минимум стопа", "targets": "Цели", "parameters": "Параметры профиля",
+    "reward_amount": "Плановая прибыль", "costs_amount": "Издержки", "slippage_amount": "Запас проскальзывания",
+    "payoff_ratio": "Прибыль к риску", "min_risk": "Минимальный риск", "min_net_payoff": "Порог чистой прибыли",
+    "min_risk_cost_ratio": "Порог риска к издержкам", "max_slippage_r": "Предел проскальзывания, R",
+    "signal_price": "Цена сигнала", "confirmed_stop": "Подтверждённый стоп", "market_close": "Закрытие свечи",
+    "blocking_trades": "Мешающие сделки", "exposure_key": "Контракт или семья", "side": "Сторона",
 }
 _STEP_TITLES = {
     "filter.cluster": "Кластеры", "session.intraday": "Сессия", "contour.stop": "Остановка контура",
@@ -267,7 +282,8 @@ class SignalKey:
     side: str | None
 
 
-def parse_signal_id(signal_id: str) -> SignalKey:
+def parse_signal_id(signal_id: str, zone: timezone = timezone.utc) -> SignalKey:
+    """``zone`` — пояс времени в ``signal_id``: МСК у журнала прогона истории, UTC у контуров."""
     parts = signal_id.split(":")
     if len(parts) < 7 or parts[-1] not in ("BUY", "SELL"):
         side = parts[-1] if parts and parts[-1] in ("BUY", "SELL") else None
@@ -277,7 +293,7 @@ def parse_signal_id(signal_id: str) -> SignalKey:
     except ValueError:
         moment = None
     if moment is not None:
-        moment = (moment.replace(tzinfo=_MSK) if moment.tzinfo is None else moment).astimezone(timezone.utc)
+        moment = (moment.replace(tzinfo=zone) if moment.tzinfo is None else moment).astimezone(timezone.utc)
     return SignalKey(":".join(parts[:-6]) or None, parts[-6], parts[-5], moment, parts[-1])
 
 
@@ -350,6 +366,7 @@ class TraceReader:
         self._stage = stage
         self._run = run
         self._strategies = strategies or (lambda assignment_id: None)
+        self._zone = _MSK if stage == "history" else timezone.utc
         connection = journal._connection
         self._names: dict[str, str] = dict(journal._names)
         self._trades = {row[0]: _Trade(str(row[0]), str(row[1]), row[2], row[3], str(row[4]), int(row[5] or 0),
@@ -394,7 +411,7 @@ class TraceReader:
             grouped.setdefault(row.signal_id, []).append(row)
         result = []
         for signal_id, rows in grouped.items():
-            key = parse_signal_id(signal_id)
+            key = parse_signal_id(signal_id, self._zone)
             if key.side is None:
                 continue
             trade = self._by_signal.get(signal_id)
@@ -405,7 +422,7 @@ class TraceReader:
             fate = self._fate(rows, trade)
             price = next((row.inputs.get("price", {}).get("value") for row in rows if is_signal_algorithm(row.algorithm)),
                          None)
-            result.append({"signal_id": signal_id, "at": key.at, "side": key.side, "price": _decimal_text(price),
+            result.append({"signal_id": signal_id, "at": _bar_close(rows) or key.at, "side": key.side, "price": _decimal_text(price),
                            "fate": fate, "steps": len(steps)})
         result.sort(key=lambda item: (item["at"] or datetime.min.replace(tzinfo=timezone.utc), item["signal_id"]),
                     reverse=True)
@@ -420,7 +437,7 @@ class TraceReader:
 
     # --- сборка --------------------------------------------------------------
     def _trace(self, signal_id: str, rows: list[_Row], trade: _Trade | None) -> dict:
-        key = parse_signal_id(signal_id)
+        key = parse_signal_id(signal_id, self._zone)
         own = self._by_signal.get(signal_id)
         fate = self._fate([row for row in rows if row.signal_id == signal_id], own)
         signal_rows = [row for row in rows if row.signal_id == signal_id and _signal_step(row)]
@@ -449,7 +466,7 @@ class TraceReader:
         if trade is not None:
             links["signal"] = f"{self._base}/signals/{ref}"
         payload = {
-            "signal": {"id": ref, "at": _iso(key.at), "side": key.side, "price": _decimal_text(price),
+            "signal": {"id": ref, "at": _iso(_bar_close(rows) or key.at), "side": key.side, "price": _decimal_text(price),
                        "timeframe": key.timeframe, "strategy": binding["strategy"], "binding": binding,
                        "instrument": self._name(instrument_id)},
             "outcome": self._outcome_payload(fate),
@@ -614,6 +631,27 @@ def _value(name: str, item) -> dict:
 def _real_rounding(item: dict) -> bool:
     rule = str(item.get("rule") or "")
     return rule != "no rounding" or (item.get("unrounded") or {}).get("value") != (item.get("rounded") or {}).get("value")
+
+
+def _bar_close(rows: list[_Row]) -> datetime | None:
+    """Закрытие сигнальной свечи из трассы сигнала стратегии (UTC); у сигналов до 2.25.0 её нет."""
+    for row in rows:
+        if is_signal_algorithm(row.algorithm):
+            text = (row.inputs.get("bar_close") or {}).get("value")
+            moment = _parse(text)
+            if moment is not None:
+                return moment
+    return None
+
+
+def _parse(text) -> datetime | None:
+    if not text:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def _decimal_text(value) -> str | None:
