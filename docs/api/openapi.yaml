@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.26.0
+  version: 2.27.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -115,6 +115,14 @@ info:
       отметка «отложенная проверка» у прогона одной привязки: чиста ли
       она или период уже тронут; `/api/v1/history/periods` — попытки на
       инструменте, тронутые и нетронутые отрезки времени.
+    * Запуск на счёте и критерий отключения (2.27.0, add-launch-guard) —
+      «Счёт» и «Счёт Финам» принимают любую активную привязку справочника,
+      состав песочницы больше не нужен; `drift` в командах состава —
+      правило «среднее после N сделок» (порог и прогон-база истории);
+      `drift` у участника состава и у ступени контура в статистике
+      привязки — правило, база, жизнь, состояние и фраза робота;
+      `drift_triggered` в сводках `account` и `finam` точки входа.
+      Сработавшее правило только предупреждает, выключает оператор.
     Общие части (целевое и текущее состояние, процесс, участник
     состава, ошибки) — общие схемы. Будущий контур «Счёт» встанет рядом на
     них же.
@@ -172,7 +180,7 @@ tags:
   - name: Песочница
     description: Контур на брокере в песочнице Т-Инвест — один, состав из привязок, сверка счёта.
   - name: Счёт
-    description: Контур на брокерском счёте робота (2.11.0, add-account-contour); с 2.12.0 (enable-live-trading) — заявки по привязкам из состава песочницы, если [contours.account] orders = true.
+    description: Контур на брокерском счёте робота (2.11.0, add-account-contour); с 2.12.0 (enable-live-trading) — заявки по привязкам, если [contours.account] orders = true; с 2.27.0 состав песочницы для этого не нужен.
   - name: Счёт Финам
     description: Контур на счёте робота у брокера Финам (2.14.0, add-finam-contour; 2.15.0, add-finam-orders) — тот же ресурс, что «Счёт»; при `[contours.finam] orders = false` только читает счёт и команды состава отвечают 409 ACCOUNT_READ_ONLY, при `orders = true` торгует привязками.
   - name: Справочник
@@ -1434,10 +1442,19 @@ paths:
         '403': {$ref: '#/components/responses/ForbiddenHost'}
     post:
       tags: [Счёт]
-      summary: Добавить привязки из состава песочницы
+      summary: Добавить привязки и задать правило отключения
       description: |
-        Принимаются только привязки, которые сейчас в составе песочницы
-        (путь эмуляция → песочница → счёт); иначе `422 BINDINGS_REJECTED`.
+        Принимается любая активная привязка справочника (2.27.0: состав
+        песочницы не нужен); черновик, архив, неизвестная привязка, не
+        определённый инструмент — `422 BINDINGS_REJECTED`.
+
+        `drift` (2.27.0) — правило отключения «среднее после N сделок»
+        для новых в составе привязок: без поля — по умолчанию
+        (`min_trades = 30`, база — главный прогон истории), `null` — без
+        правила. Уже активной привязке поле `drift` заменяет правило (новый
+        отсчёт и база) — ответ `200` без новой ревизии; без поля повтор
+        ничего не меняет. `drift.run` — не завершённый прогон этой
+        привязки — `422 BINDINGS_REJECTED`.
         Подтверждение не нужно. При `[contours.account] orders = false` —
         `409 ACCOUNT_READ_ONLY`.
       operationId: addAccountBindings
@@ -1459,7 +1476,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/BindingsView'}
         '200':
-          description: Без изменений.
+          description: Без изменений или (2.27.0) заменено правило отключения уже активной привязки — ревизия прежняя.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/BindingsView'}
@@ -1823,10 +1840,19 @@ paths:
         '403': {$ref: '#/components/responses/ForbiddenHost'}
     post:
       tags: [Счёт Финам]
-      summary: Добавить привязки из состава песочницы
+      summary: Добавить привязки и задать правило отключения
       description: |
-        Принимаются только привязки, которые сейчас в составе песочницы
-        (путь эмуляция → песочница → счёт); иначе `422 BINDINGS_REJECTED`.
+        Принимается любая активная привязка справочника (2.27.0: состав
+        песочницы не нужен); черновик, архив, неизвестная привязка, не
+        определённый инструмент — `422 BINDINGS_REJECTED`.
+
+        `drift` (2.27.0) — правило отключения «среднее после N сделок»
+        для новых в составе привязок: без поля — по умолчанию
+        (`min_trades = 30`, база — главный прогон истории), `null` — без
+        правила. Уже активной привязке поле `drift` заменяет правило (новый
+        отсчёт и база) — ответ `200` без новой ревизии; без поля повтор
+        ничего не меняет. `drift.run` — не завершённый прогон этой
+        привязки — `422 BINDINGS_REJECTED`.
         Привязка может одновременно торговать и в «Счёте».
         Подтверждение не нужно. При `[contours.finam] orders = false` —
         `409 ACCOUNT_READ_ONLY`.
@@ -1855,7 +1881,7 @@ paths:
             application/json:
               schema: {$ref: '#/components/schemas/BindingsView'}
         '200':
-          description: Без изменений.
+          description: Без изменений или (2.27.0) заменено правило отключения уже активной привязки — ревизия прежняя.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/BindingsView'}
@@ -5420,6 +5446,10 @@ components:
             frozen: {type: integer, minimum: 0}
             reconcile: {type: string, nullable: true, enum: [ok, mismatch, skipped, null]}
             broker: {type: string, nullable: true, enum: [tinvest, finam, null], description: Брокер контура (2.14.0).}
+            drift_triggered:
+              type: array
+              description: Сработавшие правила отключения активных участников (2.27.0).
+              items: {$ref: '#/components/schemas/DriftTriggered'}
         finam:
           type: object
           nullable: true
@@ -5430,6 +5460,10 @@ components:
             frozen: {type: integer, minimum: 0}
             reconcile: {type: string, nullable: true, enum: [ok, mismatch, skipped, null]}
             broker: {type: string, nullable: true, enum: [tinvest, finam, null]}
+            drift_triggered:
+              type: array
+              description: Сработавшие правила отключения активных участников (2.27.0).
+              items: {$ref: '#/components/schemas/DriftTriggered'}
         live:
           type: object
           nullable: true
@@ -6807,6 +6841,10 @@ components:
           enum: [warming, trading, draining, closing, rejected, watching, null]
           description: '`warming` — прогрев инструмента, `trading` — торгует, `draining` и `closing` — снята и доводит свои сделки, `rejected` — не торгует (см. `reason`), `watching` — контур только читает счёт.'
         reason: {type: string, nullable: true, description: Почему привязка не торгует.}
+        drift:
+          allOf: [{$ref: '#/components/schemas/Drift'}]
+          nullable: true
+          description: 'Только у контуров вида «счёт» (2.27.0): правило отключения участника; `null` — правила нет. У песочницы поля нет.'
         _actions: {$ref: '#/components/schemas/Actions'}
     BindingsView:
       type: object
@@ -7144,7 +7182,11 @@ components:
         bindings:
           type: array
           items: {type: string, minLength: 1}
-          description: '`id` привязок из состава песочницы; без поля — текущий состав (2.12.0).'
+          description: '`id` активных привязок справочника (2.27.0: состав песочницы не нужен); без поля — текущий состав (2.12.0).'
+        drift:
+          allOf: [{$ref: '#/components/schemas/DriftRequest'}]
+          nullable: true
+          description: 'Правило отключения для новых в составе привязок (2.27.0), только вместе с `bindings`; как у `AccountBindingsAddRequest`.'
         confirm: {type: boolean, description: Не нужен; допустим.}
     GuardsResetRequest:
       type: object
@@ -7164,7 +7206,79 @@ components:
           type: array
           minItems: 1
           items: {type: string, minLength: 1}
+        drift:
+          allOf: [{$ref: '#/components/schemas/DriftRequest'}]
+          nullable: true
+          description: |
+            Правило отключения (2.27.0). Без поля — новым привязкам правило
+            по умолчанию, активным — без изменений; объект — новым и
+            активным это правило; `null` — новым без правила.
         confirm: {type: boolean, description: Не нужен; допустим.}
+    DriftRequest:
+      type: object
+      additionalProperties: false
+      description: Правило «среднее после N сделок» при запуске (2.27.0, add-launch-guard).
+      properties:
+        min_trades: {type: integer, minimum: 10, maximum: 500, default: 30, description: Сколько сделок с R набрать на счёте до сравнения.}
+        run: {type: string, description: 'Прогон истории — база сравнения; без поля — главный прогон привязки (как в статистике привязки).'}
+    Drift:
+      type: object
+      additionalProperties: false
+      required: [rule, since, baseline, live, state, triggered_at, text]
+      description: |
+        Правило отключения привязки на счёте (2.27.0, add-launch-guard):
+        после `rule.min_trades` закрытых сделок с R средний R жизни ниже
+        `baseline.mean_r_low` (нижняя граница 95 % диапазона среднего R
+        истории) — `triggered`. Сработавшее правило держится, пока его не
+        заменят или не снимут привязку. Только предупреждение: робот
+        ничего не выключает. Числа R — строками, две цифры после точки.
+      properties:
+        rule:
+          type: object
+          additionalProperties: false
+          required: [min_trades]
+          properties:
+            min_trades: {type: integer, minimum: 10, maximum: 500}
+        since: {type: string, format: date-time, description: 'Начало отсчёта — когда записано правило; в жизнь входят сделки, закрытые с этого момента.'}
+        baseline:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [run, from, to, trades_with_r, mean_r, mean_r_low, mean_r_high]
+          description: 'База истории, записанная при запуске; `null` — нет завершённого прогона хотя бы с двумя сделками с R.'
+          properties:
+            run: {type: string}
+            from: {type: string, format: date-time, nullable: true}
+            to: {type: string, format: date-time, nullable: true}
+            trades_with_r: {type: integer, minimum: 2}
+            mean_r: {type: string, example: '0.21'}
+            mean_r_low: {type: string, example: '-0.05'}
+            mean_r_high: {type: string, example: '0.47'}
+        live:
+          type: object
+          nullable: true
+          additionalProperties: false
+          required: [trades, trades_with_r, mean_r, last_closed_at]
+          description: Сделки привязки в журнале контура, закрытые с `since`; `null` — журнал не читается.
+          properties:
+            trades: {type: integer, minimum: 0}
+            trades_with_r: {type: integer, minimum: 0}
+            mean_r: {type: string, nullable: true}
+            last_closed_at: {type: string, format: date-time, nullable: true}
+        state:
+          type: string
+          nullable: true
+          enum: [no_baseline, collecting, ok, triggered, null]
+          description: '`no_baseline` — базы нет, правило не сработает; `collecting` — сделок с R меньше порога; `ok` — порог набран, не сработало; `triggered` — сработало; `null` — журнал не читается.'
+        triggered_at: {type: string, format: date-time, nullable: true, description: 'Закрытие сделки, на которой правило сработало.'}
+        text: {type: string, description: Фраза робота для людей.}
+    DriftTriggered:
+      type: object
+      additionalProperties: false
+      required: [binding, triggered_at]
+      properties:
+        binding: {type: string}
+        triggered_at: {type: string, format: date-time}
     AccountBindingsRemoveRequest:
       type: object
       additionalProperties: false
@@ -7794,6 +7908,10 @@ components:
           type: array
           nullable: true
           items: {$ref: '#/components/schemas/TradeStatsCurvePoint'}
+        drift:
+          allOf: [{$ref: '#/components/schemas/Drift'}]
+          nullable: true
+          description: 'Только у ступеней `account` и `finam` (2.27.0): правило отключения участника этой привязки в составе контура; `null` — правила нет. Период статистики правило не урезает.'
         _links:
           allOf: [{$ref: '#/components/schemas/Links'}]
           description: 'История — `stats` (статистика показанного прогона по привязке); контур — `trades`, `performance`.'
