@@ -59,6 +59,9 @@ class LaunchRequest:
     expected_revision: int | None = None
     # Черновики привязок, которые прогон истории торгует наравне с активными (add-binding-catalog-edit).
     drafts: tuple[str, ...] = ()
+    # Привязки, которые прогон истории торгует одни, и отметка отложенной проверки (add-history-series).
+    bindings: tuple[str, ...] = ()
+    holdout: bool = False
 
 
 @dataclass(frozen=True)

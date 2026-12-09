@@ -929,6 +929,49 @@ class CatalogStore:
         with self._connect() as conn:
             return _state(conn.execute("SELECT * FROM catalog_state WHERE id=1").fetchone())
 
+    def chosen(self, ids: Sequence[str]) -> tuple[BindingCatalog | None, list[tuple[str, str]], tuple[str, ...]]:
+        """Снимок прогона только выбранных привязок (add-history-series, решение 1): ``(снимок или None, отказы
+        (id, причина), черновики среди выбранных)``.
+
+        Привязка — ``active`` или ``draft``, её инструмент не в архиве, одна на инструмент; остальные привязки этих
+        инструментов в снимок не попадают. Профили — все активные. Нет справочника — ``CatalogMissing``.
+        """
+        refused: list[tuple[str, str]] = []
+        picked: dict[tuple[str, str], StoredBinding] = {}
+        with self._connect() as conn, _reading(conn):
+            state = _state(conn.execute("SELECT * FROM catalog_state WHERE id=1").fetchone())
+            if state is None:
+                raise CatalogMissing("Справочника ещё нет: его импортирует ядро при старте робота.")
+            instruments = {(item.instrument_type, item.key): item
+                           for item in map(_instrument, conn.execute(_INSTRUMENTS).fetchall())}
+            for binding_id in ids:
+                row = conn.execute("SELECT * FROM catalog_bindings WHERE binding_id=?", (binding_id,)).fetchone()
+                if row is None:
+                    refused.append((binding_id, "Привязки нет в справочнике."))
+                    continue
+                binding = _binding(row)
+                where = (binding.instrument_type, binding.instrument_key)
+                instrument = instruments.get(where)
+                if binding.status == ARCHIVED:
+                    refused.append((binding_id, "Привязка в архиве справочника."))
+                elif instrument is None or instrument.status == ARCHIVED:
+                    refused.append((binding_id, f"Инструмент {binding.instrument_key} в архиве справочника."))
+                elif where in picked:
+                    refused.append((binding_id, f"На инструменте {binding.instrument_key} в прогоне уже есть привязка "
+                                                f"{picked[where].binding_id}: варианты одного инструмента — разными "
+                                                "прогонами (серия)."))
+                else:
+                    picked[where] = binding
+            profiles = tuple(item.profile() for item in (_profile_rows(conn) or ()) if item.status == ACTIVE)
+        if refused:
+            return None, refused, ()
+        chosen = tuple(
+            CatalogInstrument(item.key, item.instrument_type, item.timeframe,
+                              (picked[(item.instrument_type, item.key)].assignment(),))
+            for item in instruments.values() if (item.instrument_type, item.key) in picked)
+        drafts = tuple(binding.binding_id for binding in picked.values() if binding.status == DRAFT)
+        return BindingCatalog(chosen, state.revision, profiles), [], drafts
+
     def snapshot(self, drafts=()) -> BindingCatalog:
         """Снимок торговли без проверки; ``drafts`` — черновики наравне с активными; нет справочника —
         ``CatalogMissing``."""

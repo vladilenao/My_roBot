@@ -36,7 +36,10 @@ CONTOUR_ID = "emulation"
 REPLY_TIMEOUT_SECS = 60.0
 TARGET_MODES = (views.MODE_ON, views.NO_ENTRIES, views.CLOSE_ALL)
 STOP_MODES = (views.NO_ENTRIES, views.CLOSE_ALL)
-_HISTORY_FIELDS = {"from", "to", "pause", "instruments", "drafts"}
+_HISTORY_FIELDS = {"from", "to", "pause", "instruments", "drafts", "bindings", "holdout"}
+_SERIES_FIELDS = {"from", "to", "pause", "bindings", "title"}
+SERIES_MAX_VARIANTS = 20
+SERIES_TITLE_MAX = 80
 LOG_TAIL_DEFAULT = 200
 LOG_TAIL_MAX = 1000
 
@@ -87,7 +90,67 @@ def parse_history(body) -> LaunchRequest:
     unknown = set(body) - _HISTORY_FIELDS
     if unknown:
         raise BadCommand("INVALID_REQUEST", f"Неизвестные поля: {', '.join(sorted(unknown))}.")
+    start, end, pause = _range(body)
+    holdout = body.get("holdout", False)
+    if not isinstance(holdout, bool):
+        raise BadCommand("INVALID_REQUEST", "holdout — true или false.")
+    if "bindings" in body:
+        # Прогон только выбранных привязок (add-history-series): инструменты — их, черновики — среди них.
+        if "instruments" in body or "drafts" in body:
+            raise BadCommand("INVALID_REQUEST", "Состав прогона задаётся одним способом: bindings — без instruments "
+                                                "и drafts.")
+        bindings = _binding_ids(body["bindings"])
+        if holdout and len(bindings) != 1:
+            raise BadCommand("INVALID_REQUEST", "Отложенная проверка — прогон одной привязки: bindings из одного id.")
+        return LaunchRequest(MODE_HISTORY, SOURCE_API, (ALL,), start=start, end=end, pause=pause, bindings=bindings,
+                             holdout=holdout)
+    if holdout:
+        raise BadCommand("INVALID_REQUEST", "Отложенная проверка — прогон одной привязки: задайте bindings из одного id.")
     tokens = _tokens(body.get("instruments"))
+    drafts = body.get("drafts", [])
+    if not isinstance(drafts, list) or any(not isinstance(item, str) or not item.strip() for item in drafts):
+        raise BadCommand("INVALID_REQUEST", "drafts — список id черновиков привязок.")
+    return LaunchRequest(MODE_HISTORY, SOURCE_API, tokens, start=start, end=end, pause=pause,
+                         drafts=tuple(dict.fromkeys(item.strip() for item in drafts)))
+
+
+@dataclass(frozen=True)
+class SeriesRequest:
+    """Тело ``POST /api/v1/history/series`` (add-history-series): общий период и варианты — по привязке."""
+
+    start: datetime
+    end: datetime
+    pause: float
+    bindings: tuple[str, ...]
+    title: str | None = None
+
+    def run(self, binding_id: str) -> LaunchRequest:
+        """Прогон одного варианта — только этой привязки."""
+        return LaunchRequest(MODE_HISTORY, SOURCE_API, (ALL,), start=self.start, end=self.end, pause=self.pause,
+                             bindings=(binding_id,))
+
+
+def parse_series(body) -> SeriesRequest:
+    """Тело ``POST /api/v1/history/series`` → ``SeriesRequest``, иначе ``BadCommand``; повторы — отказ робота."""
+    if not isinstance(body, dict):
+        raise BadCommand("INVALID_REQUEST", "Тело серии — JSON-объект с полями from, to, pause, bindings и title.")
+    unknown = set(body) - _SERIES_FIELDS
+    if unknown:
+        hint = " Отложенная проверка — один прогон, не серия." if "holdout" in unknown else ""
+        raise BadCommand("INVALID_REQUEST", f"Неизвестные поля: {', '.join(sorted(unknown))}.{hint}")
+    start, end, pause = _range(body)
+    raw = body.get("bindings")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= SERIES_MAX_VARIANTS \
+            or any(not isinstance(item, str) or not item.strip() for item in raw):
+        raise BadCommand("INVALID_REQUEST", f"bindings — список от 1 до {SERIES_MAX_VARIANTS} id привязок.")
+    title = body.get("title")
+    if title is not None and (not isinstance(title, str) or len(title.strip()) > SERIES_TITLE_MAX):
+        raise BadCommand("INVALID_REQUEST", f"title — строка до {SERIES_TITLE_MAX} знаков.")
+    return SeriesRequest(start, end, pause, tuple(item.strip() for item in raw),
+                         (title or "").strip() or None)
+
+
+def _range(body: dict) -> tuple:
     start, end = body.get("from"), body.get("to")
     if not isinstance(start, str) or not isinstance(end, str):
         raise BadCommand("INVALID_REQUEST", "from и to обязательны: строки ГГГГ-ММ-ДД ЧЧ:ММ (UTC).")
@@ -95,14 +158,15 @@ def parse_history(body) -> LaunchRequest:
     if isinstance(pause, bool) or not isinstance(pause, (int, float)) or pause < 0:
         raise BadCommand("INVALID_REQUEST", "pause — число секунд не меньше 0.")
     try:
-        start, end, pause = validate_range(parse_moment(start), parse_moment(end), pause)
+        return validate_range(parse_moment(start), parse_moment(end), pause)
     except (ValueError, RunConfigurationError) as exc:
         raise BadCommand("INVALID_REQUEST", str(exc)) from None
-    drafts = body.get("drafts", [])
-    if not isinstance(drafts, list) or any(not isinstance(item, str) or not item.strip() for item in drafts):
-        raise BadCommand("INVALID_REQUEST", "drafts — список id черновиков привязок.")
-    return LaunchRequest(MODE_HISTORY, SOURCE_API, tokens, start=start, end=end, pause=pause,
-                         drafts=tuple(dict.fromkeys(item.strip() for item in drafts)))
+
+
+def _binding_ids(raw) -> tuple[str, ...]:
+    if not _names(raw):
+        raise BadCommand("INVALID_REQUEST", "bindings — непустой список id привязок.")
+    return tuple(dict.fromkeys(item.strip() for item in raw))
 
 
 def _tokens(raw) -> tuple[str, ...]:

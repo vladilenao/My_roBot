@@ -374,14 +374,6 @@ def test_server_needs_some_key(tmp_path):
         MarketDataExportServer(MarketDataStore(tmp_path / "market.sqlite3"), None)
 
 
-# Контракт add-history-series (2.26.0) утверждён раньше кода: маршруты серии и периодов появятся задачами 2.x
-# change, тогда список опустеет и будет удалён.
-_PENDING_HANDLERS = frozenset({
-    "/api/v1/history/series", "/api/v1/history/series/{series_id}", "/api/v1/history/series/{series_id}/stop",
-    "/api/v1/history/periods",
-})
-
-
 class TestContract:
     def test_version_and_control_routes(self):
         assert SPEC["info"]["version"] == "2.26.0"   # add-history-series
@@ -396,10 +388,11 @@ class TestContract:
         srv, _, _ = history_server
         samples = {"{name}": "NG-12.26", "{run_id}": "20261024-101500", "{consumer_id}": "emulator",
                    "{instrument}": "NG-12.26", "{timeframe}": "15m",
-                   "{type}": "future", "{key}": "NG", "{binding_id}": "future-ng-macd"}
+                   "{type}": "future", "{key}": "NG", "{binding_id}": "future-ng-macd",
+                   "{series_id}": "series-20261024-101500"}
         for path, item in SPEC["paths"].items():
             for method in ("get", "put", "post"):
-                if method not in item or path in ("/openapi.yaml", "/docs") or path in _PENDING_HANDLERS:
+                if method not in item or path in ("/openapi.yaml", "/docs"):
                     continue
                 concrete = path
                 for name, value in samples.items():

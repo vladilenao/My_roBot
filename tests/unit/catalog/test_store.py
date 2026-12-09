@@ -48,15 +48,19 @@ def test_old_core_database_migrates_without_losing_rows(tmp_path):
         for table in ("catalog_profiles", "catalog_changes", "catalog_bindings", "catalog_instruments", "catalog_state"):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("ALTER TABLE history_runs DROP COLUMN catalog_json")
+        conn.execute("ALTER TABLE history_runs DROP COLUMN series_id")      # и без серий (add-history-series)
+        conn.execute("ALTER TABLE history_runs DROP COLUMN holdout_json")
+        conn.execute("DROP TABLE history_series")
         conn.execute("UPDATE metadata SET value='1' WHERE key='schema_version'")
     with pytest.raises(CatalogMissing, match="прежней версии"):
         read_snapshot(path)
 
     reopened = CoreStateStore(path)
-    assert reopened.schema_version == SCHEMA_VERSION == 4
+    assert reopened.schema_version == SCHEMA_VERSION == 5
     assert reopened.desired("emulation").generation == 1
     run = reopened.history_run("history-20261126-100000")
-    assert run.bindings == [{"id": "x"}] and run.catalog is None
+    assert run.bindings == [{"id": "x"}] and run.catalog is None and run.series is None and run.holdout is None
+    assert reopened.history_series_list() == []
     assert CatalogStore(path).state() is None
     with pytest.raises(CatalogMissing):
         read_snapshot(path)

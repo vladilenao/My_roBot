@@ -7,25 +7,26 @@
 
 ## 1. Прогон только выбранных привязок
 
-- [ ] 1.1 `src/bot/launch.py`, `src/bot/launch_control.py`: `LaunchRequest.bindings`, `holdout`; разбор тела (`bindings` без `instruments`/`drafts`, `holdout` только с одной привязкой).
-- [ ] 1.2 `src/catalog/store.py`, `src/catalog/live.py`: снимок только выбранных привязок (`active`/`draft`, инструмент не в архиве, одна на инструмент, все активные профили) с отказами по каждой.
-- [ ] 1.3 `src/assembly/history_runs.py`: `submit` и `preflight` с `bindings` — снимок, `request.instruments` из привязок, `drafts` — черновики среди них, связки — только выбранные.
+- [x] 1.1 `src/bot/launch.py`, `src/bot/launch_control.py`: `LaunchRequest.bindings`, `holdout`; разбор тела (`bindings` без `instruments`/`drafts`, `holdout` только с одной привязкой).
+- [x] 1.2 `src/catalog/store.py`, `src/catalog/live.py`: снимок только выбранных привязок (`active`/`draft`, инструмент не в архиве, одна на инструмент, все активные профили) с отказами по каждой.
+- [x] 1.3 `src/assembly/history_runs.py`: `submit` и `preflight` с `bindings` — снимок, `request.instruments` из привязок, `drafts` — черновики среди них, связки — только выбранные.
 
 ## 2. Серия, отложенная проверка, периоды
 
-- [ ] 2.1 `src/assembly/core_state.py`: таблица `history_series`, колонки `series_id`, `holdout_json` у `history_runs`, схема 5; серия и её прогоны одной транзакцией.
-- [ ] 2.2 `src/history/periods.py`: попытки инструмента (связки постановки → отчёта → инструменты запроса; контракт → семейство), учитываемые состояния, слитые тронутые отрезки, нетронутые промежутки, проверка периода (`same_period` — дни МСК), отметка отложенной проверки (до 20 тронувших, `touched_count`).
-- [ ] 2.3 `HistoryRuns`: постановка серии (всё или ничего, повторы, 1…20), итог и `counts` серии, стоп серии, `holdout` при постановке прогона и в проверке, `series`/`holdout` в `HistoryRun`; `RunOutcomes.series`/`holdout` для `BindingRun`.
-- [ ] 2.4 Маршруты (`src/data/export_api.py`, `src/bot/control_views.py`): `POST/GET /api/v1/history/series`, `GET …/series/{id}`, `POST …/series/{id}/stop`, `GET /api/v1/history/periods`; `_links.series`, `_actions.stop`; `_PENDING_HANDLERS` пуст — удалить; `docs/api/README.md`.
+- [x] 2.1 `src/assembly/core_state.py`: таблица `history_series`, колонки `series_id`, `holdout_json` у `history_runs`, схема 5; серия и её прогоны одной транзакцией.
+- [x] 2.2 `src/history/periods.py`: попытки инструмента (связки постановки → отчёта → инструменты запроса; контракт → семейство), учитываемые состояния, слитые тронутые отрезки, нетронутые промежутки, проверка периода (`same_period` — дни МСК), отметка отложенной проверки (до 20 тронувших, `touched_count`).
+- [x] 2.3 `HistoryRuns`: постановка серии (всё или ничего, повторы, 1…20), итог и `counts` серии, стоп серии, `holdout` при постановке прогона и в проверке, `series`/`holdout` в `HistoryRun`; `RunOutcomes.series`/`holdout` для `BindingRun`.
+- [x] 2.4 Маршруты (`src/data/export_api.py`, `src/bot/control_views.py`): `POST/GET /api/v1/history/series`, `GET …/series/{id}`, `POST …/series/{id}/stop`, `GET /api/v1/history/periods`; `_links.series`, `_actions.stop`; `_PENDING_HANDLERS` пуст — удалить; `docs/api/README.md`.
+  Схема 5: тест миграции `tests/unit/catalog/test_store.py`. Тесты — `tests/unit/bot/test_history_series.py`, `tests/unit/bot/test_history_periods.py`. Проверено скриптом на копии строк 8102 (только чтение): BR — 14 прогонов, 39 попыток, тронуто 01.01–14.10.2026; период 20–29.05 — 8 прогонов, 33 попытки, 30 ровно этого периода (числа — в примере OpenAPI).
 
 ## 3. Тесты
 
-- [ ] 3.1 `tests/unit/`: разбор тел и отказы `400`/`422` (`bindings` с `instruments`, две привязки одного инструмента, архив, `holdout` без одной привязки и в серии).
-- [ ] 3.2 Снимок одной привязки: соседи по инструменту не торгуют, `drafts`, профили.
-- [ ] 3.3 Серия: всё или ничего, порядок и предел очереди, независимость (сбой одного), итоги `active`/`finished`/`partial`/`failed`, стоп, перезапуск робота.
-- [ ] 3.4 Периоды: учитываемые состояния, контракт → семейство, прогоны без связок, слияние смежных, края, `same_period` по дням МСК, отложенная проверка — чистая, тронутая, «сгоревшая», сам прогон не в счёт.
-- [ ] 3.5 API: схемы OpenAPI всех ответов, ключ управления, ссылки и действия, версия `2.26.0`; старые прогоны — `series = null`, `holdout = null`.
-- [ ] 3.6 Полный `pytest` и `ruff check src tests run.py` зелёные.
+- [x] 3.1 `tests/unit/`: разбор тел и отказы `400`/`422` (`bindings` с `instruments`, две привязки одного инструмента, архив, `holdout` без одной привязки и в серии).
+- [x] 3.2 Снимок одной привязки: соседи по инструменту не торгуют, `drafts`, профили.
+- [x] 3.3 Серия: всё или ничего, порядок и предел очереди, независимость (сбой одного), итоги `active`/`finished`/`partial`/`failed`, стоп, перезапуск робота.
+- [x] 3.4 Периоды: учитываемые состояния, контракт → семейство, прогоны без связок, слияние смежных, края, `same_period` по дням МСК, отложенная проверка — чистая, тронутая, «сгоревшая», сам прогон не в счёт.
+- [x] 3.5 API: схемы OpenAPI всех ответов, ключ управления, ссылки и действия, версия `2.26.0`; старые прогоны — `series = null`, `holdout = null`.
+- [x] 3.6 Полный `pytest` и `ruff check src tests run.py` зелёные.
 
 ## 4. Ручные проверки (владелица, тестовый робот 8102)
 

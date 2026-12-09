@@ -119,6 +119,16 @@ class LiveCatalog:
         return catalog, []
 
 
+    def only(self, ids) -> tuple[BindingCatalog | None, list[tuple[str, str]], tuple[str, ...]]:
+        """Снимок прогона только этих привязок (add-history-series): ``(снимок, отказы, черновики)``."""
+        catalog, refused, drafts = self._store.chosen(list(dict.fromkeys(ids)))
+        if refused:
+            return None, refused, ()
+        if self._validate is not None:
+            catalog = self._validate(catalog)
+        return catalog, [], drafts
+
+
 class LiveCards(Mapping):
     """Карточки привязок текущей ревизии справочника как ``Mapping``: ``id`` → карточка.
 

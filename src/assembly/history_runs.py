@@ -42,6 +42,10 @@ STATS_CACHE_RUNS = 32
 LIST_LIMIT_DEFAULT = 20
 LIST_LIMIT_MAX = 200
 OPERATOR_STOP = "остановлено оператором"
+# Серия прогонов (add-history-series): ``id`` — ``series-ГГГГММДД-ЧЧММСС[-N]``, итог по состояниям прогонов.
+SERIES_PREFIX = "series-"
+SERIES_STOP = "серия остановлена"
+SERIES_ACTIVE, SERIES_FINISHED, SERIES_PARTIAL, SERIES_FAILED = "active", "finished", "partial", "failed"
 # Фазы процесса прогона в status.json.
 PHASE_CHECKING, PHASE_RUNNING, PHASE_FINISHING = "checking", "running", "finishing"
 # Что остаётся в папке прогона при повторе после сдвига начала.
@@ -117,10 +121,36 @@ def _pair_payload(pair) -> dict:
 def _request_payload(request) -> dict:
     payload = {"from": f"{request.start:%Y-%m-%d %H:%M}", "to": f"{request.end:%Y-%m-%d %H:%M}",
                "pause": float(request.pause), "instruments": list(request.instruments)}
+    bindings = list(getattr(request, "bindings", ()) or ())
+    if bindings:
+        # Прогон только этих привязок (add-history-series): черновики среди них в теле не названы.
+        payload["bindings"] = bindings
+        if getattr(request, "holdout", False):
+            payload["holdout"] = True
+        return payload
     drafts = list(getattr(request, "drafts", ()) or ())
     if drafts:
         payload["drafts"] = drafts       # черновики привязок прогона (add-binding-catalog-edit)
     return payload
+
+
+def series_state(states) -> str:
+    """Итог серии: ``active`` — хоть один ждёт или идёт; ``finished`` — все завершены; ``partial`` — часть;
+    ``failed`` — ни одного завершённого."""
+    from src.assembly.core_state import RUN_ACTIVE
+
+    states = list(states)
+    if any(state in RUN_ACTIVE for state in states):
+        return SERIES_ACTIVE
+    done = sum(state == RUN_FINISHED for state in states)
+    if states and done == len(states):
+        return SERIES_FINISHED
+    return SERIES_PARTIAL if done else SERIES_FAILED
+
+
+def _bindings_rejected(message: str, refused) -> dict:
+    return {"code": "BINDINGS_REJECTED", "message": message,
+            "rejections": [{"binding": item, "reason": reason} for item, reason in refused]}
 
 
 def _now() -> str:
@@ -248,6 +278,35 @@ class RunOutcomes:
 
 
 @dataclass(frozen=True)
+class _Prepared:
+    """Прогон, проверенный к постановке: запрос с выведенными инструментами, тело, связки, снимок, черновики."""
+
+    request: object
+    body: dict
+    bindings: list
+    catalog: object
+    snapshot: dict | None
+    drafts: tuple[str, ...] = ()
+
+    @property
+    def stored(self) -> dict:
+        """``request`` в журнале: у прогона с ``bindings`` черновики хранятся рядом (в ответе — ``drafts``)."""
+        return {**self.body, "drafts": list(self.drafts)} if "bindings" in self.body and self.drafts else self.body
+
+
+def _echo(request: dict | None) -> dict:
+    """``request`` прогона в ответе: у прогона с ``bindings`` — без служебных ``drafts``."""
+    request = dict(request or {})
+    if "bindings" in request:
+        request.pop("drafts", None)
+    return request
+
+
+def _drafts(request: dict | None) -> list:
+    return list((request or {}).get("drafts") or [])
+
+
+@dataclass(frozen=True)
 class BindingRuns:
     runs: list[RunOutcomes]
     active: set[str]
@@ -310,6 +369,8 @@ class HistoryRuns:
         self._outcomes: dict[str, tuple[tuple, object]] = {}
         # Привязки журнала прогона (add-binding-stats-api): ``run_id`` → (ключ журнала, ``id``).
         self._journal_ids: dict[str, tuple[tuple, frozenset[str]]] = {}
+        # Связки отчётов завершённых прогонов для попыток (add-history-series): отчёт после записи не меняется.
+        self._reports: dict[str, list | None] = {}
 
     # --- запуск и остановка робота -----------------------------------------
     def recover(self) -> None:
@@ -366,17 +427,32 @@ class HistoryRuns:
     # ключ строки ``history_runs`` прежний, поэтому строки прежней версии читаются без миграции.
     def submit(self, request) -> tuple[int, dict]:
         """Прогон из команды API: привязки и конфликт проверяются сразу, остальное — процессом прогона."""
+        prepared, refused = self._prepare_run(request)
+        if refused is not None:
+            return 422, refused
+        mark = self._holdout(prepared) if getattr(prepared.request, "holdout", False) else None
+        with self._lock:
+            name = self._free_name(datetime.now())
+            run = self._store.add_history_run(RUN_PREFIX + name, f"{name}", prepared.stored, bindings=prepared.bindings,
+                                              catalog=prepared.snapshot, holdout=mark)
+        body = prepared.body
+        log.info("Прогон %s принят: %s — %s, %s%s", name, body["from"], body["to"], ",".join(body["instruments"]),
+                 "" if mark is None else (", отложенная проверка " + ("чистая" if mark["clean"] else "не чистая")))
+        self._wake.set()
+        return 202, self.payload(run)
+
+    def _prepare_run(self, request) -> tuple[_Prepared | None, dict | None]:
+        """Снимок, инструменты и связки прогона к постановке; ``(None, отказ)`` — не ставится."""
         from src.bot.launch import classify_tokens
         from src.history.bindings import target_bindings
 
-        catalog, refused = self._run_catalog(request)
+        request, catalog, drafts, refused = self._resolve(request)
         if refused is not None:
-            return 422, refused
+            return None, refused
         share, future = (self._share, self._future) if catalog is None else catalog.strategies
         targets, rejections = classify_tokens(request.instruments, share, future)
         if rejections:
-            return 422, _rejected(rejections, "Прогон не поставлен в очередь.")
-        payload = _request_payload(request)
+            return None, _rejected(rejections, "Прогон не поставлен в очередь.")
         # Связки — на момент постановки: смена конфигурации потом их не меняет (add-history-preflight-api).
         bindings = target_bindings(targets, share, future)
         snapshot = None
@@ -388,14 +464,35 @@ class HistoryRuns:
             full = {item.id: item for item in catalog.bindings()}
             bindings = [{**row, "priority": full[row["id"]].priority, "clusters": full[row["id"]].clusters}
                         if row["id"] in full else row for row in bindings]
-        with self._lock:
-            name = self._free_name(datetime.now())
-            run = self._store.add_history_run(RUN_PREFIX + name, f"{name}", payload, bindings=bindings,
-                                              catalog=snapshot)
-        log.info("Прогон %s принят: %s — %s, %s", name, payload["from"], payload["to"],
-                 ",".join(payload["instruments"]))
-        self._wake.set()
-        return 202, self.payload(run)
+        return _Prepared(request, _request_payload(request), bindings, catalog, snapshot, drafts), None
+
+    def _resolve(self, request):
+        """Снимок прогона и запрос с инструментами: ``(запрос, снимок или None, черновики, отказ или None)``.
+
+        С ``bindings`` (add-history-series) — снимок только этих привязок, инструменты — их; иначе текущая ревизия
+        справочника и черновики запроса (add-binding-catalog-edit).
+        """
+        from dataclasses import replace
+
+        chosen = tuple(getattr(request, "bindings", ()) or ())
+        if not chosen:
+            catalog, refused = self._run_catalog(request)
+            return request, catalog, tuple(getattr(request, "drafts", ()) or ()), refused
+        only = getattr(self._catalog, "only", None)
+        if only is None:
+            return request, None, (), _bindings_rejected("Привязки недоступны: справочника нет.",
+                                                         [(item, "Справочника нет.") for item in chosen])
+        from src.catalog.store import CatalogMissing
+        from src.catalog.validation import CatalogError
+
+        try:
+            catalog, refused, drafts = only(chosen)
+        except (CatalogError, CatalogMissing) as exc:
+            return request, None, (), _bindings_rejected(str(exc), [(item, str(exc)) for item in chosen])
+        if refused:
+            return request, None, (), _bindings_rejected("Прогон не принят: привязки отклонены.", refused)
+        instruments = tuple(item.key for item in catalog.instruments)
+        return replace(request, instruments=instruments), catalog, tuple(drafts), None
 
     def _run_catalog(self, request):
         """Снимок прогона: текущая ревизия справочника и черновики запроса (add-binding-catalog-edit).
@@ -430,7 +527,7 @@ class HistoryRuns:
         from src.bot import control_views as views
         from src.bot.launch import classify_tokens
 
-        catalog, refused = self._run_catalog(request)
+        request, catalog, _, refused = self._resolve(request)
         if refused is not None:
             return 422, refused
         share, future = (self._share, self._future) if catalog is None else catalog.strategies
@@ -443,8 +540,9 @@ class HistoryRuns:
         try:
             with self._sync_lock:
                 sync, _, _ = self._prepare(provider)
-            # Черновики — снимком только этой проверки; без них проверка берёт текущий снимок робота.
-            outcome = self._checker(request, provider, catalog) if getattr(request, "drafts", ()) \
+            # Черновики и выбранные привязки — снимком только этой проверки; без них — текущий снимок робота.
+            outcome = self._checker(request, provider, catalog) \
+                if getattr(request, "drafts", ()) or getattr(request, "bindings", ()) \
                 else self._checker(request, provider)
         except EmulatorError as exc:
             log.warning("Проверка прогона не выполнена: эмулятор данных — %s", exc.code)
@@ -457,6 +555,9 @@ class HistoryRuns:
         body = _request_payload(request)
         report = outcome.report
         ok = outcome.ok
+        mark = None
+        if getattr(request, "holdout", False) and catalog is not None:
+            mark = self._holdout(_Prepared(request, body, [], catalog, None))
         log.info("Проверка прогона %s — %s, %s: %s", body["from"], body["to"], ",".join(body["instruments"]),
                  "пройдена" if ok else outcome.reason)
         return 200, {
@@ -465,10 +566,157 @@ class HistoryRuns:
             "pairs": [_pair_payload(item) for item in getattr(report, "pairs", ()) or ()],
             "problems": outcome.problems(), "notes": outcome.all_notes(),
             "rejections": [{"instrument": item.token, "reason": item.reason} for item in outcome.rejections],
-            "reason": outcome.reason, "bindings": list(outcome.bindings), "holdout": None,
+            "reason": outcome.reason, "bindings": list(outcome.bindings), "holdout": mark,
             "_links": views.links(history=views.HISTORY),
             "_actions": [views.history_start_action(body)] if ok else [],
         }
+
+    # --- отложенная проверка и периоды (add-history-series) ------------------------
+    def _holdout(self, prepared: _Prepared, exclude: str | None = None) -> dict:
+        """Отметка отложенной проверки: тронут ли период прогона на инструменте его привязки."""
+        from src.history import periods
+
+        body = prepared.body
+        start, end = periods.request_moment(body["from"]), periods.request_moment(body["to"])
+        instrument = prepared.catalog.instruments[0].key
+        found = periods.attempts(self._store.history_runs(), instrument, self._report_bindings, exclude=exclude)
+        return periods.holdout_mark(found, start, end, datetime.now(timezone.utc))
+
+    def _report_bindings(self, run) -> list | None:
+        """Связки отчёта завершённого прогона (для попыток прогонов без связок постановки); кэш навсегда."""
+        if run.active:
+            return None
+        with self._lock:
+            if run.run_id in self._reports:
+                return self._reports[run.run_id]
+        report = _read_json(run_dir(self._data_dir, run.run_id) / REPORT_JSON) or {}
+        rows = report.get("bindings") if isinstance(report.get("bindings"), list) else None
+        with self._lock:
+            self._reports[run.run_id] = rows
+        return rows
+
+    def periods(self, instrument: str, start: datetime | None = None, end: datetime | None = None) -> dict:
+        """``HistoryPeriods`` инструмента без ``_links``: попытки, тронутые и нетронутые отрезки, проверка."""
+        from src.history import periods
+
+        return {"instrument": self._instrument_name(instrument),
+                **periods.periods(self._store.history_runs(), instrument, self._report_bindings, start, end)}
+
+    def _instrument_name(self, instrument: str) -> str:
+        """Имя инструмента, как в справочнике (``Si``, ``BR``), если он там есть; иначе как задано."""
+        current = getattr(self._catalog, "current", None)
+        catalog = current() if current is not None else self._catalog
+        for item in getattr(catalog, "instruments", ()) or ():
+            if item.key.casefold() == instrument.strip().casefold():
+                return item.key
+        return instrument.strip()
+
+    # --- серия прогонов (add-history-series) ----------------------------------------
+    def submit_series(self, series) -> tuple[int, dict]:
+        """Серия: все варианты проверяются до постановки; хоть один неверный — ничего не ставится."""
+        refusals: list[dict] = []
+        prepared: list[_Prepared] = []
+        seen: set[str] = set()
+        for binding_id in series.bindings:
+            if binding_id in seen:
+                refusals.append({"binding": binding_id, "reason": "Вариант повторяется в серии."})
+                continue
+            seen.add(binding_id)
+            one, refused = self._prepare_run(series.run(binding_id))
+            if refused is not None:
+                refusals += [{"binding": binding_id, "reason": item.get("reason")}
+                             for item in refused.get("rejections") or [{"reason": refused.get("message")}]]
+                continue
+            prepared.append(one)
+        if refusals:
+            return 422, {"code": "BINDINGS_REJECTED", "message": "Серия не поставлена: варианты отклонены.",
+                         "rejections": refusals}
+        from src.assembly.core_state import NewRun
+
+        request = {"from": prepared[0].body["from"], "to": prepared[0].body["to"],
+                   "pause": prepared[0].body["pause"], "bindings": list(series.bindings)}
+        with self._lock:
+            moment = datetime.now()
+            series_id = self._free_series(moment)
+            names = self._free_names(moment, len(prepared))
+            self._store.add_history_series(
+                series_id, series.title, request,
+                [NewRun(RUN_PREFIX + name, name, item.stored, item.bindings, item.snapshot)
+                 for name, item in zip(names, prepared)])
+        log.info("Серия %s принята: %s — %s, вариантов %s", series_id, request["from"], request["to"], len(prepared))
+        self._wake.set()
+        return 202, self.series_payload(self._store.history_series(series_id))
+
+    def series_list(self, limit: int = LIST_LIMIT_DEFAULT) -> list[dict]:
+        return [self.series_payload(item) for item in self._store.history_series_list(limit)]
+
+    def series(self, series_id: str) -> dict | None:
+        found = self._store.history_series(series_id)
+        return None if found is None else self.series_payload(found)
+
+    def stop_series(self, series_id: str) -> tuple[int, dict]:
+        """Ждущие прогоны серии — ``cancelled``, идущие — остановка с отчётом; нечего — ``409 NOT_RUNNING``."""
+        found = self._store.history_series(series_id)
+        if found is None:
+            return 404, {"code": "NOT_FOUND", "message": f"Серии {series_id!r} нет."}
+        active = [run for run in self._store.series_runs(series_id) if run.active]
+        if not active:
+            return 409, {"code": "NOT_RUNNING", "message": "У серии нет ждущих и идущих прогонов."}
+        for run in active:
+            self.stop(run.run_id.removeprefix(RUN_PREFIX), reason=SERIES_STOP)
+        log.info("Серия %s останавливается командой", series_id)
+        return 202, self.series_payload(found)
+
+    def series_payload(self, found) -> dict:
+        """Серия в форме ``HistorySeries`` контракта."""
+        from src.bot import control_views as views
+
+        runs = self._store.series_runs(found.series_id)
+        counts: dict[str, int] = {"total": len(runs)}
+        for run in runs:
+            counts[run.state] = counts.get(run.state, 0) + 1
+        queued = [item.run_id for item in self._store.history_runs(active=True) if item.state == RUN_QUEUED]
+        href = views.series_href(found.series_id)
+        state = series_state([run.state for run in runs])
+        return {
+            "id": found.series_id, "title": found.title, "request": dict(found.request),
+            "accepted_at": found.accepted_at, "state": state, "counts": counts,
+            "runs": [self._series_run(run, queued) for run in runs],
+            "_links": views.links(self=href, collection=views.HISTORY_SERIES),
+            "_actions": views.series_action_list(found.series_id) if state == SERIES_ACTIVE else [],
+        }
+
+    def _series_run(self, run, queued: list[str]) -> dict:
+        from src.bot import control_views as views
+
+        run_id = run.run_id.removeprefix(RUN_PREFIX)
+        status = read_status(run_dir(self._data_dir, run.run_id) / STATUS_FILE) if run.state != RUN_QUEUED else None
+        links = views.links(self=views.run_href(run_id))
+        if not run.active and (run_dir(self._data_dir, run.run_id) / REPORT_JSON).is_file():
+            links["stats"] = {"href": views.stats_href(run_id)}
+        return {"id": run_id, "binding": (run.bindings or [None])[0], "state": run.state, "reason": run.reason,
+                "queue_position": queued.index(run.run_id) + 1 if run.run_id in queued else None,
+                "fraction": None if status is None else _progress(status), "_links": links}
+
+    def _free_series(self, moment: datetime) -> str:
+        base = SERIES_PREFIX + moment.strftime("%Y%m%d-%H%M%S")
+        name, number = base, 1
+        while self._store.history_series(name) is not None:
+            number += 1
+            name = f"{base}-{number}"
+        return name
+
+    def _free_names(self, moment: datetime, count: int) -> list[str]:
+        """Свободные имена прогонов серии подряд: ``base``, ``base-2``, …"""
+        base = moment.strftime("%Y%m%d-%H%M%S")
+        names: list[str] = []
+        number = 1
+        while len(names) < count:
+            name = base if number == 1 else f"{base}-{number}"
+            number += 1
+            if self._store.history_run(RUN_PREFIX + name) is None and not (history_dir(self._data_dir) / name).exists():
+                names.append(name)
+        return names
 
     def _free_name(self, moment: datetime) -> str:
         base = moment.strftime("%Y%m%d-%H%M%S")
@@ -495,8 +743,8 @@ class HistoryRuns:
                 "running": sum(run.state != RUN_QUEUED for run in active),
                 "queued": sum(run.state == RUN_QUEUED for run in active)}
 
-    def stop(self, run_id: str) -> tuple[int, dict]:
-        """Из очереди — ``cancelled``; идущий — ``stopping``, отчёт пишет процесс; повтор — ``200``."""
+    def stop(self, run_id: str, reason: str = "убран из очереди командой") -> tuple[int, dict]:
+        """Из очереди — ``cancelled`` с ``reason``; идущий — ``stopping``, отчёт пишет процесс; повтор — ``200``."""
         key = RUN_PREFIX + run_id
         run = self._store.history_run(key)
         if run is None:
@@ -504,8 +752,7 @@ class HistoryRuns:
         if not run.active:
             return 409, {"code": "NOT_RUNNING", "message": "Прогон завершён: останавливать нечего."}
         if run.state == RUN_QUEUED:
-            run = self._store.update_history_run(key, state=RUN_CANCELLED, finished_at=_now(),
-                                                 reason="убран из очереди командой")
+            run = self._store.update_history_run(key, state=RUN_CANCELLED, finished_at=_now(), reason=reason)
             log.info("Прогон %s убран из очереди", run_id)
             return 202, self.payload(run)
         if run.stop_requested or run.state == RUN_STOPPING:
@@ -654,7 +901,7 @@ class HistoryRuns:
             result.append(RunOutcomes(
                 run_id=run_id, state=run.state, start=_utc_stamp(span.get("start")), end=_utc_stamp(span.get("end")),
                 finished_at=run.finished_at, bindings={key: bindings.get(key) for key in sorted(listed & wanted)},
-                outcomes=outcomes, unavailable=unavailable))
+                outcomes=outcomes, unavailable=unavailable, series=run.series, holdout=run.holdout is not None))
         return BindingRuns(runs=result, active=active)
 
     def _journal_assignments(self, run_id: str, path: Path) -> set[str]:
@@ -725,16 +972,17 @@ class HistoryRuns:
         if not run.active and (directory / REPORT_JSON).is_file():
             links["report"] = {"href": href + "/report"}
             links["stats"] = {"href": views.stats_href(run_id)}
+        if run.series is not None:
+            links["series"] = {"href": views.series_href(run.series)}
         return {
-            "id": run_id, "state": run.state, "request": run.request,
+            "id": run_id, "state": run.state, "request": _echo(run.request),
             "accepted_at": run.accepted_at, "started_at": run.started_at, "finished_at": run.finished_at,
             "queue_position": position, "reason": run.reason,
             "market_data_sync": None if sync is None else {"status": sync.get("status"),
                                                            "snapshot_generation": sync.get("snapshot_generation")},
             "progress": progress, "process": process, "bindings": run.bindings,
             "catalog_revision": None if run.catalog is None else run.catalog.get("revision"),
-            "drafts": list((run.request or {}).get("drafts") or []),
-            "series": None, "holdout": None,
+            "drafts": _drafts(run.request), "series": run.series, "holdout": run.holdout,
             "_links": links, "_actions": views.run_action_list(run_id, views.run_actions(run.state)),
         }
 

@@ -40,6 +40,8 @@ _CONTOURS = "/api/v1/contours"
 _RUN = re.compile(r"^/api/v1/history/([0-9]{8}-[0-9]{6}(?:-[0-9]+)?)"
                   r"(?:/(stop|report|log)|/(stats)(?:/([a-z0-9][a-z0-9_.-]{1,63}))?)?$")
 _RUN_TRACE = re.compile(r"^/api/v1/history/([0-9]{8}-[0-9]{6}(?:-[0-9]+)?)/(?:signals/([^/]+)|trades/([^/]+)/trace)$")
+# /api/v1/history/series/{series_id}[/stop] (add-history-series).
+_SERIES = re.compile(r"^/api/v1/history/series/(series-[0-9]{8}-[0-9]{6}(?:-[0-9]+)?)(/stop)?$")
 # …/{контур}/signals/{signal} и …/{контур}/trades/{trade}/trace (add-decision-trace-api); id сверяет журнал.
 _TRACE = re.compile(r"^(/api/v1/[a-z]+)/(?:signals/([^/]+)|trades/([^/]+)/trace)$")
 _CONTROL_PREFIXES = (_CONTOURS, views.CORE, views.EMULATION, views.HISTORY, views.SANDBOX, *views.LIVE_BASES,
@@ -376,6 +378,9 @@ class _Handler(BaseHTTPRequestHandler):
                 "items": history.runs(state, limit) if history is not None else [],
                 "_links": views.links(self=views.HISTORY, home=views.HOME)})
             return
+        if path == views.HISTORY_SERIES or path == views.HISTORY_PERIODS or path.startswith(views.HISTORY_SERIES + "/"):
+            self._series_get(path, query)
+            return
         traced = _RUN_TRACE.match(path)
         if traced is not None:
             # Расчёты и решения сигнала или сделки прогона истории (add-decision-trace-api).
@@ -415,6 +420,58 @@ class _Handler(BaseHTTPRequestHandler):
             self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"Прогона {run_id!r} нет.")
         else:
             self._json(HTTPStatus.OK, payload)
+
+    def _series_get(self, path: str, query: dict[str, list[str]]) -> None:
+        """Серии прогонов и тронутые периоды инструмента (add-history-series)."""
+        from src.assembly.history_runs import LIST_LIMIT_DEFAULT, LIST_LIMIT_MAX
+
+        history = self.export_server.control.history
+        if path == views.HISTORY_PERIODS:
+            self._periods_get(history, query)
+            return
+        if path == views.HISTORY_SERIES:
+            limit = _integer(query, "limit", default=LIST_LIMIT_DEFAULT, minimum=1)
+            if set(query) - {"limit"} or limit is None or limit > LIST_LIMIT_MAX:
+                self._problem(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST", f"limit — целое от 1 до {LIST_LIMIT_MAX}.")
+                return
+            self._json(HTTPStatus.OK, {"items": history.series_list(limit) if history is not None else [],
+                                       "_links": views.links(self=views.HISTORY_SERIES, history=views.HISTORY)})
+            return
+        match = _SERIES.match(path)
+        payload = None if match is None or match.group(2) or history is None else history.series(match.group(1))
+        if payload is None:
+            self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Серии нет." if match and not match.group(2)
+                          else "Эндпоинт не найден.")
+        else:
+            self._json(HTTPStatus.OK, payload)
+
+    def _periods_get(self, history, query: dict[str, list[str]]) -> None:
+        from urllib.parse import urlencode
+
+        unknown = set(query) - {"instrument", "from", "to"}
+        instrument = _one(query, "instrument")
+        if unknown or instrument is None or not instrument.strip():
+            self._problem(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST",
+                          "instrument обязателен (код семейства или тикер); другие параметры — from и to."
+                          if not unknown else f"Неизвестные параметры: {', '.join(sorted(unknown))}.")
+            return
+        start, end = (None, None)
+        if "from" in query or "to" in query:
+            start, end = _period_moment(_one(query, "from")), _period_moment(_one(query, "to"))
+            if start is None or end is None or start >= end:
+                self._problem(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST",
+                              "from и to — вместе, ГГГГ-ММ-ДД ЧЧ:ММ (UTC) или ISO 8601 с поясом; from раньше to.")
+                return
+        body = history.periods(instrument, start, end) if history is not None else {
+            "instrument": instrument.strip(), "attempts": [], "touched": [], "untouched": [{"from": None, "to": None}],
+            "check": None}
+        if start is not None and history is None:
+            body["check"] = {"from": _utc(start), "to": _utc(end), "runs": 0, "attempts": 0, "same_period": 0,
+                             "clean": True}
+        params = {"instrument": instrument.strip(), **({"from": _one(query, "from"), "to": _one(query, "to")}
+                                                        if start is not None else {})}
+        self._json(HTTPStatus.OK, {**body, "_links": views.links(self=views.HISTORY_PERIODS + "?" + urlencode(params),
+                                                                  history=views.HISTORY)})
 
     def _trading_get(self, path: str, query: dict[str, list[str]]) -> bool:
         """Позиции, сделки, итоги и счёт контура по журналу (add-contour-trades-api); False — маршрут не этот."""
@@ -658,7 +715,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _control_command(self, path: str) -> None:
         """Команды управления: режим эмуляции, состав пачкой, прогон истории и его остановка."""
-        from src.bot.launch_control import BadCommand, parse_add, parse_history, parse_remove, parse_target
+        from src.bot.launch_control import (
+            BadCommand, parse_add, parse_history, parse_remove, parse_series, parse_target,
+        )
 
         control = self.export_server.control
         if path == views.CATALOG or path.startswith(views.CATALOG + "/"):
@@ -677,6 +736,15 @@ class _Handler(BaseHTTPRequestHandler):
         if _live_path(path):
             self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Контур недоступен в этом процессе.")
             return
+        series = _SERIES.match(path)
+        if series is not None and series.group(2) and self.command == "POST":
+            # Стоп серии (add-history-series): тело не нужно и не читается.
+            history = control.history
+            if history is None:
+                self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", f"Серии {series.group(1)!r} нет.")
+            else:
+                self._reply(*history.stop_series(series.group(1)))
+            return
         run = _RUN.match(path)
         if run is not None and run.group(2) == "stop" and self.command == "POST":
             # Тело остановки прогона не нужно и не читается.
@@ -687,7 +755,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._reply(*history.stop(run.group(1)))
             return
         routes = {("PUT", views.EMULATION_TARGET), ("POST", views.EMULATION_INSTRUMENTS),
-                  ("POST", views.EMULATION_REMOVE), ("POST", views.HISTORY), ("POST", views.HISTORY_PREFLIGHT)}
+                  ("POST", views.EMULATION_REMOVE), ("POST", views.HISTORY), ("POST", views.HISTORY_PREFLIGHT),
+                  ("POST", views.HISTORY_SERIES)}
         if (self.command, path) not in routes:
             self._problem(HTTPStatus.NOT_FOUND, "NOT_FOUND", "Эндпоинт не найден.")
             return
@@ -709,6 +778,15 @@ class _Handler(BaseHTTPRequestHandler):
                     self._problem(HTTPStatus.CONFLICT, "HISTORY_UNAVAILABLE", "Очередь прогонов истории не запущена.")
                     return
                 self._reply(*control.history.preflight(request))
+                return
+            if path == views.HISTORY_SERIES:
+                series_request = parse_series(body)
+                if control.history is None:
+                    self._problem(HTTPStatus.CONFLICT, "HISTORY_UNAVAILABLE", "Очередь прогонов истории не запущена.")
+                    return
+                status, payload = control.history.submit_series(series_request)
+                headers = {"Location": views.series_href(payload["id"])} if status == HTTPStatus.ACCEPTED else None
+                self._reply(status, payload, headers)
                 return
             if path == views.HISTORY:
                 request = parse_history(body)
@@ -870,6 +948,29 @@ def _if_match(header: str | None) -> int | None:
 def _bearer_matches(header: str, token: str | None) -> bool:
     prefix = "Bearer "
     return bool(token) and header.startswith(prefix) and hmac.compare_digest(header[len(prefix):], token)
+
+
+def _period_moment(text: str | None):
+    """Граница периода (add-history-series): ``ГГГГ-ММ-ДД ЧЧ:ММ`` (UTC) или ISO 8601 с поясом; иначе ``None``."""
+    from datetime import datetime, timezone
+
+    if text is None:
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    except ValueError:
+        pass
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _utc(moment) -> str:
+    from datetime import timezone
+
+    return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _one(query: dict[str, list[str]], key: str) -> str | None:
