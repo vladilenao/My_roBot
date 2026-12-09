@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -30,7 +31,9 @@ CORE_DATABASE_FILE = "core.sqlite3"
 # 2 — справочник инструментов и привязок (add-binding-catalog-store): таблицы catalog_* и history_runs.catalog_json.
 # 3 — исключения состава эмуляции (add-binding-catalog-emulation): таблица contour_exclusions.
 # 4 — профили управления и фильтры (add-binding-catalog-profiles): catalog_profiles, сущности журнала профилей.
-SCHEMA_VERSION = 4
+# 5 — серия прогонов и отложенная проверка (add-history-series): history_series, history_runs.series_id/holdout_json.
+# 6 — правило отключения участника контура вида «счёт» (add-launch-guard): contour_members.drift_json.
+SCHEMA_VERSION = 6
 NO_ENTRIES = "no_entries"
 CLOSE_ALL = "close_all"
 STOP_MODES = (NO_ENTRIES, CLOSE_ALL)
@@ -195,6 +198,9 @@ class Member:
     active: bool = True
     remove_mode: str | None = None
     changed_generation: int = 0
+    # Правило отключения у контура вида «счёт» (add-launch-guard): ``drift_rule`` или ``None``. Пишется отдельно
+    # от участника (``write_drift`` записи состава): смена карточки, поколения и снятие его не трогают.
+    drift: dict | None = None
 
     @property
     def name(self) -> str:
@@ -276,7 +282,15 @@ class StopOutcome:
 def _member(row) -> Member:
     return Member(row["instrument_key"], json.loads(row["instrument_json"]), json.loads(row["chosen_json"] or "null"),
                   json.loads(row["contract_json"] or "null"), row["desired"] == "active", row["remove_mode"],
-                  int(row["changed_generation"]))
+                  int(row["changed_generation"]),
+                  json.loads(row["drift_json"] or "null") if "drift_json" in row.keys() else None)
+
+
+def _write_drift(conn, contour_id: str, key: str, rule: dict | None) -> None:
+    """Правило отключения участника (add-launch-guard): отдельно от ``_put_member``, чтобы запись участника его
+    не стирала."""
+    conn.execute("UPDATE contour_members SET drift_json=? WHERE contour_id=? AND instrument_key=?",
+                 (None if rule is None else json.dumps(rule, ensure_ascii=False), contour_id, key))
 
 
 def _members(conn, contour_id) -> tuple:
@@ -440,6 +454,9 @@ class CoreStateStore:
                 conn.execute("ALTER TABLE history_runs ADD COLUMN bindings_json TEXT")
             if "catalog_json" not in runs:         # база ядра до add-binding-catalog-store
                 conn.execute("ALTER TABLE history_runs ADD COLUMN catalog_json TEXT")
+            members = {row[1] for row in conn.execute("PRAGMA table_info(contour_members)")}
+            if "drift_json" not in members:        # база ядра до add-launch-guard
+                conn.execute("ALTER TABLE contour_members ADD COLUMN drift_json TEXT")
             conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES ('schema_version', ?)",
                          (str(SCHEMA_VERSION),))
 
@@ -538,12 +555,15 @@ class CoreStateStore:
             return [_history_run(row) for row in conn.execute(sql, args).fetchall()]
 
     def record_launch(self, contour_id: str, kind: str, instruments, *, source: str = "", command: str = "",
-                      payload: dict | None = None, members=None, expected: int | None = None) -> int:
+                      payload: dict | None = None, members=None, expected: int | None = None,
+                      drift: Mapping[str, dict | None] | None = None, replace_drift: bool = False) -> int:
         """Запуск: желаемое «работает» новым поколением и выбранный состав; возвращает поколение.
 
         ``members`` — участники ``Member`` с карточками контрактов; без них
         состав собирается из карточек ``instruments``. Прежний состав заменяется.
         ``expected`` — поколение из ``If-Match``: не совпало — ``RevisionChanged``.
+        ``drift`` — правила отключения (add-launch-guard): у оставшихся активными участников правило прежнее
+        (с ``replace_drift`` — из ``drift``), у новых — из ``drift``.
         """
         instruments = list(instruments)
         if members is None:
@@ -564,9 +584,14 @@ class CoreStateStore:
                     generation=excluded.generation, instruments_json=excluded.instruments_json,
                     source=excluded.source, command=excluded.command, updated_at=excluded.updated_at""",
                     (contour_id, kind, generation, json.dumps(instruments, ensure_ascii=False), source, command, now))
+                kept = {member.key: member.drift for member in _members(conn, contour_id) if member.active}
                 conn.execute("DELETE FROM contour_members WHERE contour_id=?", (contour_id,))
                 for member in members:
                     self._put_member(conn, contour_id, member, generation, now)
+                    if member.key in kept and not replace_drift:
+                        _write_drift(conn, contour_id, member.key, kept[member.key])
+                    elif drift is not None and member.key in drift:
+                        _write_drift(conn, contour_id, member.key, drift[member.key])
                 self._log(conn, contour_id, "launch", payload if payload is not None else {"instruments": instruments},
                           generation, ACCEPTED, None, now)
                 conn.commit()
@@ -717,11 +742,15 @@ class CoreStateStore:
         return MembershipOutcome(ACCEPTED, generation)
 
     def record_bindings(self, contour_id: str, kind: str, *, add=(), remove=(), mode: str = NO_ENTRIES,
-                        payload: dict | None = None, expected: int | None = None) -> MembershipOutcome:
+                        payload: dict | None = None, expected: int | None = None,
+                        drift: Mapping[str, dict | None] | None = None,
+                        replace_drift: bool = False) -> MembershipOutcome:
         """Состав контура на брокере (add-sandbox-contour): работает и без запущенного процесса.
 
         Контура ещё нет — заводится строка «остановлен» без режима: состав ждёт
         первого запуска. Правила добавления и снятия — как у ``record_membership``.
+        ``drift`` — правила отключения (add-launch-guard) по ключу: новые в составе получают своё, уже активные —
+        только с ``replace_drift``; замена правила поколение не меняет (итог ``ignored``, если других изменений нет).
         """
         if mode not in STOP_MODES:
             raise ValueError(f"Неизвестный режим снятия: {mode!r}")
@@ -752,11 +781,16 @@ class CoreStateStore:
                               now)
                     conn.commit()
                     raise error
+                rules = {}
                 for member in add:
                     old = members.get(member.key)
                     if old is None or not old.active:
                         # Выбор и карточка контракта от ядра (add-tinvest-orders) — вместе с участником.
                         changes.append(Member(member.key, member.instrument, member.chosen, member.contract))
+                        if drift is not None and member.key in drift:
+                            rules[member.key] = drift[member.key]
+                    elif replace_drift and drift is not None and member.key in drift:
+                        rules[member.key] = drift[member.key]
                 for key in remove:
                     old = members.get(key)
                     if old is None:
@@ -772,6 +806,9 @@ class CoreStateStore:
                         self._put_member(conn, contour_id, member, outcome.generation, now)
                     conn.execute("UPDATE contours SET generation=?, updated_at=? WHERE contour_id=?",
                                  (outcome.generation, now, contour_id))
+                if outcome.outcome != CONFLICT:
+                    for key, rule in rules.items():
+                        _write_drift(conn, contour_id, key, rule)
                 self._log(conn, contour_id, action, payload, outcome.generation or None, outcome.outcome,
                           outcome.reason or None, now)
                 conn.commit()

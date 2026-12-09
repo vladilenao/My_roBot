@@ -1772,7 +1772,8 @@ paths:
       summary: Запустить или остановить «Счёт Финам»
       description: |
         **Запустить** `{"mode": "on"}`; с `bindings` — состав, как у «Счёта» (при `orders = false` —
-        `409 ACCOUNT_READ_ONLY`; привязка не из песочницы — `422 BINDINGS_REJECTED`).
+        `409 ACCOUNT_READ_ONLY`; черновик, архив, неизвестная — `422 BINDINGS_REJECTED`; 2.27.0 — без условия
+        песочницы, с `drift` — правило отключения новых в составе привязок).
 
         **Остановить** `{"mode": "no_entries"}` или `{"mode": "close_all", "confirm": true}`.
         Без `confirm` у `close_all` — `409 CONFIRM_REQUIRED`. Оба режима
@@ -6813,7 +6814,7 @@ components:
       type: object
       additionalProperties: false
       required: [id, instrument, strategy, timeframe, filter, management, target, remove_mode, current, reason, _actions]
-      description: Участник состава песочницы — привязка.
+      description: Участник состава песочницы или контура вида «счёт» — привязка.
       properties:
         id: {type: string}
         instrument: {type: string, description: "Короткое имя контракта, который ядро выбрало для привязки, иначе код из конфигурации."}

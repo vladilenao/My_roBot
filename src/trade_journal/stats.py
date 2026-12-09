@@ -221,3 +221,83 @@ def _trade(item: TradeOutcome) -> dict:
             "result_r": _r(item.result_r), "mae_r": _r(item.mae_r), "mfe_r": _r(item.mfe_r),
             "gross": _money(item.gross), "fees": _money(item.fees), "net": _money(item.net),
             "exit": {"kind": item.exit_kind, "code": item.exit_code, "label": item.exit_label}}
+
+
+# --- правило отключения (add-launch-guard) -----------------------------------
+#: Порог правила «среднее после N сделок»: по умолчанию — «мало данных» П1, границы — команды запуска.
+DRIFT_MIN_TRADES, DRIFT_LOWEST, DRIFT_HIGHEST = MIN_TRADES, 10, 500
+DRIFT_NO_BASELINE, DRIFT_COLLECTING, DRIFT_OK, DRIFT_TRIGGERED = "no_baseline", "collecting", "ok", "triggered"
+
+
+def drift_baseline(run_id: str, start: datetime | None, end: datetime | None,
+                   outcomes: Iterable[TradeOutcome]) -> dict | None:
+    """База правила из сделок привязки в прогоне истории: числа на момент запуска; меньше двух сделок с R —
+    ``None`` (диапазона среднего нет)."""
+    summary = trade_stats(outcomes).summary()
+    interval = summary["mean_r_interval"]
+    if interval is None:
+        return None
+    return {"run": run_id, "from": _iso(start), "to": _iso(end), "trades_with_r": summary["trades_with_r"],
+            "mean_r": summary["mean_r"], "mean_r_low": interval["low"], "mean_r_high": interval["high"]}
+
+
+def drift_rule(min_trades: int, since: datetime, baseline: dict | None) -> dict:
+    """Правило, как его хранит участник состава (``contour_members.drift_json``)."""
+    return {"min_trades": min_trades, "since": _iso(since), "baseline": baseline}
+
+
+def drift_place(title: str) -> str:
+    """Где торгует, для текста правила: «Счёт Финам» → «на «Счёте Финам»»."""
+    return "«" + (title.replace("Счёт", "Счёте", 1) if title.startswith("Счёт") else title) + "»"
+
+
+def drift_check(rule: dict, outcomes: Iterable[TradeOutcome] | None, title: str = "счёте") -> dict:
+    """Правило «среднее после N сделок» по сделкам привязки в журнале контура (``trade-stats``).
+
+    ``outcomes`` — закрытые сделки привязки (любые: берутся закрытые не раньше ``since``), ``None`` — журнал не
+    читается. ``title`` — где торгует, для текста («на «Счёте Финам»»). Ответ — схема ``Drift`` API."""
+    min_trades, baseline = int(rule["min_trades"]), rule.get("baseline")
+    since = datetime.fromisoformat(str(rule["since"]).replace("Z", "+00:00"))
+    view = {"rule": {"min_trades": min_trades}, "since": rule["since"], "baseline": baseline}
+    if outcomes is None:
+        return {**view, "live": None, "state": None, "triggered_at": None,
+                "text": "Журнал контура не читается: правило отключения сейчас не проверить."}
+    trades = sorted((item for item in outcomes if item.closed_at >= since), key=lambda item: (item.closed_at, item.ref))
+    rs = [item for item in trades if item.result_r is not None]
+    mean = _mean([item.result_r for item in rs])
+    live = {"trades": len(trades), "trades_with_r": len(rs), "mean_r": _r(mean),
+            "last_closed_at": _iso(trades[-1].closed_at) if trades else None}
+    triggered_at, fired = None, 0
+    if baseline is None:
+        state = DRIFT_NO_BASELINE
+    elif len(rs) < min_trades:
+        state = DRIFT_COLLECTING
+    else:
+        low, total = Decimal(baseline["mean_r_low"]), _ZERO
+        for index, item in enumerate(rs, start=1):
+            total += item.result_r
+            if index >= min_trades and total / index < low:
+                triggered_at, fired = item.closed_at, index
+                break
+        state = DRIFT_OK if triggered_at is None else DRIFT_TRIGGERED
+    return {**view, "live": live, "state": state, "triggered_at": _iso(triggered_at),
+            "text": _drift_text(state, min_trades, live, baseline, title, fired)}
+
+
+def _drift_text(state: str, min_trades: int, live: dict, baseline: dict | None, title: str, fired: int) -> str:
+    def r(value: str | None) -> str:
+        return "—" if value is None else value.replace(".", ",").replace("-", "−") + "R"
+
+    if state == DRIFT_NO_BASELINE:
+        return ("Сравнивать не с чем: у привязки не было завершённого прогона истории хотя бы с двумя сделками. "
+                "Правило не сработает.")
+    floor = f"история даже при невезении давала не меньше {r(baseline['mean_r_low'])} на сделку"
+    if state == DRIFT_COLLECTING:
+        return (f"Набрано {live['trades_with_r']} из {min_trades} сделок на {title}; после {min_trades} средний "
+                f"результат сравнится с историей: {floor}.")
+    if state == DRIFT_OK:
+        return (f"После {live['trades_with_r']} сделок на {title} средний результат {r(live['mean_r'])} на сделку — "
+                f"не хуже истории ({floor}).")
+    return (f"Правило отключения сработало на {fired}-й сделке на {title}: средний результат опустился ниже "
+            f"истории ({floor}). Сейчас {r(live['mean_r'])} на сделку за {live['trades_with_r']} сделок. "
+            f"Связка торгует дальше — выключите её, если согласны.")

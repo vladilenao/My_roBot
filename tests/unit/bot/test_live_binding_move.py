@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from src.assembly.core_state import CoreStateStore, Member
-from src.bot.account_control import NOT_IN_SANDBOX, AccountControl
+from src.bot.account_control import AccountControl
 from tests.unit.bot.test_live_shared_binding import BINDING, NAMES
 from tests.unit.bot.test_sandbox_api import FUTURES, SHARES, FakeSupervisor
 
@@ -17,16 +17,12 @@ def _contours(tmp_path, *, sandbox=(BINDING,), finam_orders=True):
     store.record_launch("sandbox", "sandbox", [], source="api", members=[Member(key, {
         "id": key, "instrument": "NG", "strategy": "macd_rsi_stoch", "timeframe": "15m"}) for key in sandbox])
 
-    def active(kind):
-        desired = store.desired(kind)
-        return set() if desired is None else {m.key for m in desired.members if m.active}
-
     def make(kind, orders):
         supervisor = FakeSupervisor(tmp_path / "contours" / kind)
         supervisor.kind = kind
         return AccountControl(kind=kind, core_state=store, supervisor=supervisor, share_strategies=SHARES,
-                              future_strategies=FUTURES, orders_enabled=orders,
-                              sandbox_members=lambda: active("sandbox"), base=f"/api/v1/{kind}", title=NAMES[kind])
+                              future_strategies=FUTURES, orders_enabled=orders, base=f"/api/v1/{kind}",
+                              title=NAMES[kind])
     return store, make("account", True), make("finam", finam_orders)
 
 
@@ -68,13 +64,21 @@ def test_move_back_from_finam(tmp_path):
     assert _members(store, "finam")[BINDING] == (False, "no_entries")
 
 
-def test_outside_sandbox_changes_nothing(tmp_path):
+def test_outside_sandbox_copied(tmp_path):
+    """Состав песочницы не нужен (add-launch-guard, решение 1): снятая из песочницы привязка копируется."""
     store, account, finam = _contours(tmp_path)
     assert _add(account)[0] == 202
     store.record_bindings("sandbox", "sandbox", remove=[BINDING])            # привязку сняли из песочницы
-    status, payload = _add(finam)
+    assert _add(finam)[0] == 202
+    assert _members(store, "account") == {BINDING: (True, None)} and _members(store, "finam") == {BINDING: (True, None)}
+
+
+def test_refused_first_step_changes_nothing(tmp_path):
+    store, account, finam = _contours(tmp_path)
+    assert _add(account)[0] == 202
+    status, payload = finam.change_account_bindings(("future-ng-unknown",), remove=False, mode="no_entries",
+                                                    confirm=False, expected=None)
     assert status == 422 and payload["code"] == "BINDINGS_REJECTED"
-    assert [item["reason"] for item in payload["rejections"]] == [NOT_IN_SANDBOX]
     assert _members(store, "account") == {BINDING: (True, None)} and _members(store, "finam") == {}
 
 

@@ -53,7 +53,7 @@ def test_old_core_database_migrates_without_losing_rows(tmp_path):
         read_snapshot(path)
 
     reopened = CoreStateStore(path)
-    assert reopened.schema_version == SCHEMA_VERSION == 4
+    assert reopened.schema_version == SCHEMA_VERSION == 6
     assert reopened.desired("emulation").generation == 1
     run = reopened.history_run("history-20261126-100000")
     assert run.bindings == [{"id": "x"}] and run.catalog is None

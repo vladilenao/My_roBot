@@ -405,6 +405,8 @@ def _broker_account(event: Event, stamp: str) -> Block:
         return Block(stamp, label, f"Исполнение возобновлено: {names}", role="muted")
     if kind == "started":
         return Block(stamp, label, f"Контур запущен · счёт {event.get('account')}", role="muted")
+    if kind == "drift":
+        return Block(stamp, label, f"Правило отключения сработало: {event.get('binding')}", role="warning")
     if kind == "catalog_changed":
         from src.notifier.telegram_templates import catalog_change_text
         return Block(stamp, label, catalog_change_text(event), role="muted")

@@ -291,7 +291,9 @@ class SandboxControl:
                                        "Состав песочницы изменился, пока определялись инструменты привязок: "
                                        "повторите команду.")
 
-    def put_target(self, mode: str, bindings: tuple[str, ...] | None, expected: int | None) -> tuple[int, dict]:
+    def put_target(self, mode: str, bindings: tuple[str, ...] | None, expected: int | None, *,
+                   drift: dict | None = None, replace_drift: bool = False) -> tuple[int, dict]:
+        """``drift`` и ``replace_drift`` — правила отключения контура вида «счёт» (add-launch-guard), у песочницы нет."""
         if mode != views.MODE_ON:
             with self._lock:
                 if not self._supervisor.ready:
@@ -336,7 +338,8 @@ class SandboxControl:
             try:
                 self._core_state.record_launch(self.kind, self.kind, [], source=SOURCE_API,
                                                command=json.dumps(request, ensure_ascii=False), payload=request,
-                                               members=members, expected=expected)
+                                               members=members, expected=expected, drift=drift,
+                                               replace_drift=replace_drift)
             except RevisionChanged as exc:
                 return self._problem(HTTPStatus.PRECONDITION_FAILED, "REVISION_CHANGED", str(exc))
             except CatalogStatusRefused as exc:
@@ -381,7 +384,8 @@ class SandboxControl:
             return self._problem(HTTPStatus.CONFLICT, "NOT_RUNNING", "Песочница ещё не запускалась.")
         return int(HTTPStatus.ACCEPTED), self.view()
 
-    def change_bindings(self, ids: tuple[str, ...], *, remove: bool, mode: str, expected: int | None) -> tuple[int, dict]:
+    def change_bindings(self, ids: tuple[str, ...], *, remove: bool, mode: str, expected: int | None,
+                        drift: dict | None = None, replace_drift: bool = False) -> tuple[int, dict]:
         with self._lock:
             rejected = self._rejected(ids)
             if rejected is not None:
@@ -408,7 +412,8 @@ class SandboxControl:
             try:
                 outcome = self._core_state.record_bindings(
                     self.kind, self.kind, add=() if remove else added,
-                    remove=ids if remove else (), mode=mode, expected=expected)
+                    remove=ids if remove else (), mode=mode, expected=expected, drift=drift,
+                    replace_drift=replace_drift)
             except RevisionChanged as exc:
                 return self._problem(HTTPStatus.PRECONDITION_FAILED, "REVISION_CHANGED", str(exc))
             except CatalogStatusRefused as exc:

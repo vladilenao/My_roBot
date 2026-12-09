@@ -55,7 +55,27 @@ class BrokerStore:
                     name TEXT NOT NULL,
                     recorded_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS drift_alerts (
+                    binding TEXT NOT NULL,
+                    since TEXT NOT NULL,
+                    triggered_at TEXT,
+                    notified_at TEXT NOT NULL,
+                    PRIMARY KEY (binding, since)
+                );
             """)
+
+    # --- правило отключения (add-launch-guard) ---------------------------------
+    def drift_notified(self, binding: str, since: str) -> bool:
+        """Сообщено ли о сработавшем правиле привязки с этим началом отсчёта."""
+        with closing(self._connect()) as conn:
+            return conn.execute("SELECT 1 FROM drift_alerts WHERE binding=? AND since=?",
+                                (binding, since)).fetchone() is not None
+
+    def mark_drift(self, binding: str, since: str, triggered_at: str | None) -> None:
+        """Отметка «сообщено» — после передачи события в канал."""
+        with closing(self._connect()) as conn, conn:
+            conn.execute("INSERT OR IGNORE INTO drift_alerts(binding, since, triggered_at, notified_at) "
+                         "VALUES(?,?,?,?)", (binding, since, triggered_at, _now()))
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=10)

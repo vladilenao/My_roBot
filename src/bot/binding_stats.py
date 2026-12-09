@@ -12,11 +12,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http import HTTPStatus
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 from urllib.parse import urlencode
 
 from src.bot import control_views as views
-from src.trade_journal.stats import CURRENCY, MIN_TRADES, TradeOutcome, trade_stats, within
+from src.trade_journal.stats import (CURRENCY, MIN_TRADES, TradeOutcome, drift_baseline, drift_check, drift_place,
+                                     trade_stats, within)
 
 HISTORY = "history"
 HISTORY_TITLE = "История"
@@ -77,6 +78,9 @@ def parse_query(query: Mapping[str, list[str]], allowed: tuple[str, ...]) -> tup
     return Window(lower, upper), run
 
 
+_ABSENT = object()
+
+
 @dataclass
 class _Stage:
     """Ступень одной привязки или стратегии до вывода."""
@@ -92,6 +96,9 @@ class _Stage:
     open_trades: int | None = None
     links: dict = field(default_factory=dict)
     bindings: int | None = None
+    # Правило отключения у ступени контура вида «счёт» (add-launch-guard): ``Drift``, ``None`` — правила нет;
+    # ``_ABSENT`` — у ступени поля нет.
+    drift: object = _ABSENT
 
     def payload(self) -> dict:
         computed = None if self.status == UNAVAILABLE else trade_stats(self.trades)
@@ -105,6 +112,8 @@ class _Stage:
         }
         if self.bindings is not None:
             result["bindings"] = self.bindings
+        if self.drift is not _ABSENT:
+            result["drift"] = self.drift
         return {**result, "_links": views.links(**self.links)}
 
     def brief(self) -> dict:
@@ -127,10 +136,27 @@ class BindingStats:
     """Статистика по ступеням: ``history`` — очередь прогонов (``HistoryRuns``) или ``None``, ``trading`` — контур
     → ``ContourTrades`` в порядке ступеней, ``titles`` — названия контуров."""
 
-    def __init__(self, *, trading: Mapping, titles: Mapping[str, str], history=None) -> None:
+    def __init__(self, *, trading: Mapping, titles: Mapping[str, str], history=None,
+                 drift: Callable[[str], Mapping[str, dict | None] | None] | None = None) -> None:
         self._trading = trading
         self._titles = titles
         self._history = history
+        # Правила отключения участников (add-launch-guard): контур → {привязка: правило}; ``None`` — контур не «счёт».
+        self._drift = drift or (lambda contour: None)
+
+    # --- база правила отключения ----------------------------------------------
+    def drift_baseline(self, binding_id: str, run_id: str | None = None) -> tuple[dict | None, str | None]:
+        """База правила отключения при запуске (add-launch-guard, решение 4): заданный прогон привязки или главный
+        (без периода). Ответ — ``(база или None, причина отказа или None)``: отказ — только за заданный прогон."""
+        own = [run for run in self._runs([binding_id]).runs if binding_id in run.bindings]
+        if run_id is None:
+            run_id = _main_run(own, binding_id, Window())
+            if run_id is None:
+                return None, None
+        run = next((item for item in own if item.run_id == run_id), None)
+        if run is None or run.unavailable:
+            return None, f"Прогон {run_id} не прогон этой привязки, не завершён или его журнал не читается."
+        return drift_baseline(run.run_id, run.start, run.end, _run_trades(run, binding_id)[0]), None
 
     # --- привязка ------------------------------------------------------------
     def binding(self, binding_id: str, card: dict, where: Mapping[str, dict], query) -> dict:
@@ -243,13 +269,14 @@ class BindingStats:
             links = _contour_links(contour)
             if contour.journal == UNAVAILABLE:
                 stages.append(_Stage(contour.key, contour.title, UNAVAILABLE, JOURNAL_UNAVAILABLE, member=member,
-                                     open_trades=None, links=links))
+                                     open_trades=None, links=links, drift=self._stage_drift(contour, binding_id, ())))
                 continue
             if contour.journal == _JOURNAL_MISSING:
                 stages.append(_Stage(contour.key, contour.title, EMPTY, "NO_JOURNAL", member=member,
-                                     open_trades=opened, links=links))
+                                     open_trades=opened, links=links, drift=self._stage_drift(contour, binding_id, ())))
                 continue
             closed = contour.outcomes.closed.get(binding_id, [])
+            drift = self._stage_drift(contour, binding_id, closed)
             trades = within(closed, window.lower, window.upper)
             if trades:
                 reason = None
@@ -260,8 +287,19 @@ class BindingStats:
             else:
                 reason = "NO_TRADES"
             stages.append(_Stage(contour.key, contour.title, OK if trades else EMPTY, reason, trades=trades,
-                                 period=_span(trades), member=member, open_trades=opened, links=links))
+                                 period=_span(trades), member=member, open_trades=opened, links=links, drift=drift))
         return stages
+
+    def _stage_drift(self, contour: _Contour, binding_id: str, closed) -> object:
+        """``drift`` ступени: у контура вида «счёт» — правило участника по всем его сделкам с ``since`` (период
+        статистики не урезает), ``None`` — правила нет; у остальных контуров поля нет."""
+        rules = self._drift(contour.key)
+        if rules is None:
+            return _ABSENT
+        rule = rules.get(binding_id)
+        if rule is None:
+            return None
+        return drift_check(rule, None if contour.journal == UNAVAILABLE else closed, drift_place(contour.title))
 
 
 # --- выбор прогона ------------------------------------------------------------

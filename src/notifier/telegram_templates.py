@@ -275,6 +275,10 @@ def render_broker_account(event) -> str:
         why = "новый торговый день" if event.get("reason") == "new-day" else "командой сброса"
         lines = [f"<b>{title} · Предохранитель снят: {GUARD_TITLES.get(guard, escape(str(guard)))}</b>",
                  f"Причина: {why}. Новые входы разрешены."]
+    elif kind == "drift":
+        lines = [f"<b>{title} · ⚠️ Правило отключения: {escape(str(event.get('binding')))}</b>",
+                 escape(str(event.get("text") or "")),
+                 "Робот ничего не выключает. Снять привязку — в составе контура или в паспорте."]
     elif kind == "catalog_changed":
         lines = [f"<b>{title} · Правка привязки</b>", escape(catalog_change_text(event)),
                  "Действует на новые входы; открытые сделки идут по своему плану."]

@@ -431,7 +431,13 @@ class CatalogView:
     def stats(self):
         from src.bot.binding_stats import BindingStats
 
-        return BindingStats(trading=self._trading, titles=self.titles, history=self._history)
+        return BindingStats(trading=self._trading, titles=self.titles, history=self._history, drift=self.drift_rules)
+
+    def drift_rules(self, contour: str) -> dict[str, dict | None] | None:
+        """Правила отключения участников контура вида «счёт» (add-launch-guard); у других контуров — ``None``."""
+        if contour not in self.confirm:
+            return None
+        return {member.key: member.drift for member in self._members(contour)}
 
     def changes(self, query) -> dict:
         _known(query, ("binding", "instrument", "profile", "limit", "before"))

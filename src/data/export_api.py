@@ -589,16 +589,16 @@ class _Handler(BaseHTTPRequestHandler):
                 status, payload = resource.reset_guards(parse_guards_reset(body))
                 headers = None
             elif path == base + "/target":
-                mode, bindings, confirm = parse_account_target(body)
-                status, payload = resource.put_account_target(mode, bindings, confirm, expected)
+                mode, bindings, confirm, drift = parse_account_target(body)
+                status, payload = resource.put_account_target(mode, bindings, confirm, expected, drift=drift)
                 headers = views.etag((payload.get("target") or {}).get("revision")) if status < 400 else None
                 if status == HTTPStatus.ACCEPTED:
                     headers = {**(headers or {}), "Location": base}
             else:
                 remove = path == base + "/bindings/remove"
-                ids, mode, confirm = parse_account_bindings(body, remove=remove)
+                ids, mode, confirm, drift = parse_account_bindings(body, remove=remove)
                 status, payload = resource.change_account_bindings(ids, remove=remove, mode=mode, confirm=confirm,
-                                                                   expected=expected)
+                                                                   expected=expected, drift=drift)
                 headers = views.etag(payload.get("revision")) if status < 400 else None
         except BadCommand as exc:
             self._problem(HTTPStatus.BAD_REQUEST, exc.code, exc.message)

@@ -703,9 +703,10 @@ def _run_robot(state_dir: Path | None = None, client_provider=None) -> int:
         pulse.stop()
         return 2
     server.sandbox = _sandbox_control(sandbox, core_state, resolve_binding=_binding_resolver(core))
-    server.live = {base: _account_control(spec, supervisor, core_state, resolve_binding=_binding_resolver(core))
-                   for base, (spec, supervisor) in live.items()}
     server.trading = _contour_trading(state_dir, sandbox, {base: supervisor for base, (_, supervisor) in live.items()})
+    server.live = {base: _account_control(spec, supervisor, core_state, resolve_binding=_binding_resolver(core),
+                                          trades=server.trading.get(base), history=history)
+                   for base, (spec, supervisor) in live.items()}
     server.comparison = _contour_comparison(server.trading, core_state)
     server.comparisons = _live_comparisons(server.trading, core_state)
     server.indicators = _indicators_view()
@@ -772,12 +773,13 @@ def _live_supervisors(supervisors: dict) -> dict:
             for spec in LIVE_CONTOURS if spec.kind == ACCOUNT}
 
 
-def _account_control(spec, supervisor, core_state, resolve_binding=None):
-    """Ресурс контура вида «счёт» (add-account-contour, add-finam-contour): состав — только из состава песочницы,
-    заявки — по ``[contours.<номер>] orders`` (enable-live-trading); свои части — по описанию и адаптеру."""
+def _account_control(spec, supervisor, core_state, resolve_binding=None, trades=None, history=None):
+    """Ресурс контура вида «счёт» (add-account-contour, add-finam-contour): состав — любые активные привязки
+    справочника (add-launch-guard), заявки — по ``[contours.<номер>] orders`` (enable-live-trading); свои части — по
+    описанию и адаптеру. ``trades`` — журнал контура и ``history`` — прогоны истории для правила отключения."""
     from src.bot import control_views as views
     from src.bot.account_control import AccountControl
-    from src.broker_contour import SANDBOX
+    from src.bot.binding_stats import BindingStats
     from src.config import contour_setting
 
     def emulation_members():
@@ -793,7 +795,7 @@ def _account_control(spec, supervisor, core_state, resolve_binding=None):
                           catalog=_binding_cards(),
                           emulation_members=emulation_members, log_file=LOGGING_FILE,
                           resolve_binding=resolve_binding, orders_enabled=bool(contour_setting(spec.contour_id, "orders")),
-                          sandbox_members=lambda: _active_members(core_state, SANDBOX),
+                          trades=trades, drift_base=BindingStats(trading={}, titles={}, history=history).drift_baseline,
                           base=views.live_base(spec.contour_id), title=spec.name,
                           provider=spec.provider, section=spec.contour_id, reconcile_extras=extras,
                           comparison=spec.comparison, guards=spec.trading)

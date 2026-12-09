@@ -328,6 +328,7 @@ class BrokerContour:
         self._account(admitted.snapshot)
         holder: dict = {}
         self._holder = holder
+        holder["drift"] = self._drift_watch(store)
         # Расходы счёта без сделки (add-finam-compare): дневная комиссия Финама — в broker.sqlite3 контура.
         holder["account_fees"] = None if link.account_fees is None else link.account_fees(store)
 
@@ -424,6 +425,21 @@ class BrokerContour:
         log.info("Контур %s остановлен: %s", settings.contour_id, reason)
         return 0
 
+    def _drift_watch(self, store: BrokerStore):
+        """Правило отключения участников (add-launch-guard): только у контура вида «счёт»; песочнице — ``None``."""
+        from src.broker_contour import ACCOUNT
+        from src.broker_contour.contours import live_contour
+        from src.broker_contour.drift import DriftWatch
+        from src.config import DATABASE_FILE
+
+        contour_id = self.settings.contour_id
+        spec = live_contour(contour_id)
+        if spec is None or spec.kind != ACCOUNT:
+            return None
+        return DriftWatch(core_db=self.settings.core_db, contour_id=contour_id,
+                          journal=self.settings.directory / DATABASE_FILE, store=store,
+                          title=spec.name or contour_id, notify=self.notifier.drift_triggered, clock=self._clock)
+
     def _guards_tick(self, holder: dict) -> None:
         """Предохранители на опросе: убыток дня (не чаще раза в 10 с) и поколение сброса из ядра."""
         guards, broker, storage = holder.get("guards"), holder.get("broker"), holder.get("storage")
@@ -489,6 +505,8 @@ class BrokerContour:
                 log.warning("Капитал после исполнения не прочитан (%s)", exc.code)
         broker.refresh_margins(now)
         self._guards_tick(holder)
+        if holder.get("drift") is not None:
+            holder["drift"].tick()
         if reconciler.due(now):
             self._reconcile_trading(reconciler, session, account, broker, manager)
         try:
