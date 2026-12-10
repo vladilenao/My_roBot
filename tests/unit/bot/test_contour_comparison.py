@@ -440,6 +440,8 @@ def test_account_side_missing_with_budget_reason(tmp_path):
 
 def test_account_report_without_journal(tmp_path):
     triple = Triple(tmp_path)
+    # Windows не удаляет открытый файл: журнал закрывается до удаления.
+    triple.journals.pop("account").storage.close()
     triple.paths["account"].unlink()
     report = triple.account_report({"period": ["week"]}, members=set())
     assert report["items"] == [] and report["summary"]["trades"] == {"account": 0, "sandbox": 0, "emulation": 0}
