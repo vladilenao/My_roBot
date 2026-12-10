@@ -40,7 +40,7 @@ def test_options_rules_and_choice(view):  # noqa: F811
                                  "management": None, "clusters": None}
     refused = {item["name"]: item["reason"] for key in ("management", "filters") for item in options[key]
                if not item["available"]}
-    assert set(refused) == {"pattern_targets", "triple_screen"}
+    assert set(refused) == {"pattern_targets", "cluster_exits", "triple_screen"}
     assert options["_links"]["self"]["href"] == views.CATALOG_PART_OPTIONS + "?strategy=flat_triangle&timeframe=1d"
 
 

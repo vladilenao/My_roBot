@@ -152,6 +152,10 @@ class TradingBot:
         closed_minutes = getattr(data_cache, "closed_minutes", None)
         if callable(configure_minutes) and callable(closed_minutes):
             configure_minutes(closed_minutes)
+        # Тот же крючок данных — кадру сопровождения сделок, чьим профилям нужны кластерные бары (КБ7).
+        configure_inputs = getattr(trade_manager, "configure_management_inputs", None)
+        if callable(configure_inputs) and callable(getattr(binding_inputs, "enrich_frame", None)):
+            configure_inputs(binding_inputs)
 
         self._instruments = [
             i if isinstance(i, Instrument) else normalize_instrument(i)
@@ -540,6 +544,21 @@ class TradingBot:
         if self._binding_inputs is None:
             return frame
         return self._binding_inputs.enrich(instrument, assignment, frame, self._timeline.now())
+
+    def _management_pending(self, instrument: Instrument, tf: str, close):
+        """Срок ожидания кластерного бара для сопровождения открытой сделки пары (add-cluster-exits-profile).
+
+        ``None`` — ждать нечего: нет крючка, нет сделки с профилем, которому нужны кластерные бары, бар уже есть
+        или срок вышел.
+        """
+        pending = getattr(self._binding_inputs, "pending_pair", None)
+        needs = getattr(self._trade_manager, "management_needs", None)
+        if not callable(pending) or not callable(needs):
+            return None
+        needed = needs(instrument_key(instrument), tf)
+        if not isinstance(needed, (set, frozenset)) or "cluster_bars" not in needed:
+            return None
+        return pending(instrument, tf, close, self._timeline.now())
 
     def _binding_pending(self, instrument: Instrument, assignment: Assignment, close):
         """Срок ожидания данных привязки для текущего бара (живой цикл); ``None`` — считать сейчас."""

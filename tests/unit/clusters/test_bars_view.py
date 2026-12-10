@@ -222,3 +222,25 @@ def test_unknown_need_is_rejected():
 def test_cluster_bar_pairs_only_for_needing_bindings():
     shares = {"SBER": [_binding(), _binding("macd_rsi_stoch", "15m")]}
     assert cluster_bar_pairs([SBER], shares, {}, needs=_needs) == ((SBER, "5m"),)
+
+
+# ── кадр сопровождения и ожидание пары (add-cluster-exits-profile, КБ7) ──
+def test_enrich_frame_for_management_ignores_binding_needs(tmp_path):
+    inputs = ClusterBarInputs(_store_view(tmp_path, [record()]), wait_secs=20, needs=lambda name: set())
+    early = inputs.enrich_frame(SBER, "5m", _frame(bars=1), T0 + timedelta(minutes=5, seconds=3))
+    assert early["cluster_state"].iloc[0] == "missing"            # бар ещё не записан ядром
+    arrived = inputs.enrich_frame(SBER, "5m", _frame(bars=2), T0 + timedelta(minutes=10))
+    assert list(arrived["cluster_state"]) == ["preliminary", "missing"]
+    assert list(arrived["cluster_label"]) == ["DU1", None]
+    assert inputs.missing == {}                                   # счётчики пропусков привязок не трогаются
+
+
+def test_pending_pair_waits_for_management_bar(tmp_path):
+    inputs = ClusterBarInputs(_store_view(tmp_path), wait_secs=20, needs=lambda name: set())
+    assert inputs.pending_pair(SBER, "5m", CLOSE, CLOSE + timedelta(seconds=2)) == CLOSE + timedelta(seconds=20)
+    assert inputs.pending_pair(SBER, "5m", CLOSE, CLOSE + timedelta(seconds=20)) is None
+    (tmp_path / "arrived").mkdir()
+    arrived = ClusterBarInputs(_store_view(tmp_path / "arrived", [record()]), wait_secs=20)
+    assert arrived.pending_pair(SBER, "5m", CLOSE, CLOSE + timedelta(seconds=8)) is None
+    assert ClusterBarInputs(NoClusterBarsView(), wait_secs=20).pending_pair(
+        SBER, "5m", CLOSE, CLOSE + timedelta(seconds=2)) is None

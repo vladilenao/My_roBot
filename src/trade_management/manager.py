@@ -63,6 +63,8 @@ log = get_logger(__name__)
 
 _INCREASES = (OpenTrade, AddToTrade)
 _MANAGEABLE = {TradePhase.OPEN, TradePhase.BUILDING, TradePhase.REDUCING}
+# Закрытие с ценой в заявке — ожидающий лимит (add-cluster-exits-profile): не «закрытие в процессе».
+_NOT_LIMIT_CLOSE = " AND o.requested_price IS NULL"
 # Остановка торгового контура командой (add-control-api).
 CONTOUR_NO_ENTRIES = "no_entries"
 CONTOUR_CLOSE_ALL = "close_all"
@@ -205,6 +207,8 @@ def plan_reference_entry(plan_json: str) -> Decimal:
 
 UNDELIVERED = "UNDELIVERED"
 UNDELIVERED_REASON = "entry-undelivered"
+# Снятие ожидающего лимитного закрытия после закрытия сделки (add-cluster-exits-profile).
+LIMIT_EXIT_TRADE_CLOSED = "trade-closed"
 
 
 def created_before_step(created_at, since) -> bool:
@@ -346,6 +350,7 @@ class TradeManager:
         self._visual_instruments = {}
         self._visual_markets = {}
         self._minute_source = None   # (инструмент, с, по) → закрытые минутки для незакрытой свечи графика
+        self._management_inputs = None  # крючок кадра сопровождения: кластерные бары (add-cluster-exits-profile)
         self._last_budget_alert = None
         self._profiles_config = dict(profiles_config or {})
         # Ревизии профилей справочника (add-binding-catalog-profiles): версия профиля в плане новой сделки.
@@ -563,7 +568,7 @@ class TradeManager:
             plan, state = recovered.plan, recovered.state
             if plan.instrument_id != ticker or state.quantity <= 0:
                 continue
-            closing = self._storage.connection.execute("SELECT 1 FROM orders WHERE trade_id=? AND action_type='CLOSE' AND status IN ('PENDING','ACK','PARTIAL')", (plan.trade_id,)).fetchone()
+            closing = self._storage.connection.execute("SELECT 1 FROM orders o WHERE o.trade_id=? AND o.action_type='CLOSE' AND o.status IN ('PENDING','ACK','PARTIAL')" + _NOT_LIMIT_CLOSE, (plan.trade_id,)).fetchone()
             if not closing:
                 action = CloseTrade(command_id=uuid4().hex, trade_id=plan.trade_id, state_revision=state.state_revision, reason="contract-rollover")
                 if self.submit_action(action, assignment_id=plan.assignment_id, market_close=market_close):
@@ -781,7 +786,10 @@ class TradeManager:
                 self._traces.record(self._contour_stop_trace("AddToTrade", TraceLinks(trade_id=action.trade_id),
                                                              reason=blocked))
                 return False
-        if isinstance(action, (CloseTrade, ReduceTrade)) and action.reference_price is None and market_close is not None:
+        if isinstance(action, CloseTrade) and action.is_limit and action.reference_price is None:
+            # Ориентир лимитного закрытия — его цена, а не закрытие бара (add-cluster-exits-profile).
+            action = replace(action, reference_price=action.limit_price)
+        elif isinstance(action, (CloseTrade, ReduceTrade)) and action.reference_price is None and market_close is not None:
             action = replace(action, reference_price=Decimal(str(market_close)))
         now = as_aware(self._clock.now()).isoformat()
         with self._storage.transaction() as connection:
@@ -1219,6 +1227,40 @@ class TradeManager:
         """Runtime metadata, independent of the notification channel."""
         self._visual_instruments.update({instrument_key(i): i for i in instruments})
 
+    def configure_management_inputs(self, inputs) -> None:
+        """Крючок внешних данных кадра сопровождения (add-cluster-exits-profile): ``enrich_frame`` кластерных баров."""
+        self._management_inputs = inputs
+
+    def management_needs(self, instrument_id: str, timeframe: str) -> frozenset[str]:
+        """Потребности профилей открытых сделок пары (инструмент, ТФ плана) — для ожидания данных живым циклом."""
+        needs: set[str] = set()
+        for trade in self.management_obligations(instrument_id):
+            if trade.plan.timeframe != timeframe or trade.state.phase not in _MANAGEABLE or trade.state.quantity <= 0:
+                continue
+            profile_cls = PROFILE_CLASSES.get(trade.plan.profile.kind)
+            needs.update(getattr(profile_cls, "NEEDS", ()) or ())
+        return frozenset(needs)
+
+    def _profile_inputs(self, profile_cls, plan, instrument, timeframe, frame, now) -> Mapping[str, object]:
+        """Входы ``market`` профиля из кадра сопровождения (``market_inputs``); у профиля без них — пусто."""
+        inputs = getattr(profile_cls, "market_inputs", None)
+        if not callable(inputs):
+            return {}
+        return inputs(self._management_frame(profile_cls, instrument, timeframe, frame, now),
+                      dict(plan.profile.parameters))
+
+    def _management_frame(self, profile_cls, instrument, timeframe, frame, now):
+        """Кадр сопровождения с внешними данными профиля; без крючка или потребности — как есть."""
+        inputs = self._management_inputs
+        if inputs is None or "cluster_bars" not in getattr(profile_cls, "NEEDS", ()) or frame is None:
+            return frame
+        try:
+            return inputs.enrich_frame(instrument, timeframe, frame, now)
+        except Exception as exc:  # noqa: BLE001 — сбой данных не ломает сопровождение: бары считаются missing
+            log.warning("Кадр сопровождения %s %s не дополнен: %s", instrument_key(instrument), timeframe,
+                        type(exc).__name__)
+            return frame
+
     def configure_minute_source(self, source) -> None:
         """Минутки из уже имеющихся данных для незакрытой свечи графика исполнения (fix-trade-close-accuracy)."""
         self._minute_source = source
@@ -1247,6 +1289,8 @@ class TradeManager:
             return
         if event.status is ExecutionStatus.CANCEL and event.reason == UNDELIVERED_REASON:
             return  # брокер заявку не получал: пользователю уведомление не нужно
+        if event.status is ExecutionStatus.CANCEL and event.reason == LIMIT_EXIT_TRADE_CLOSED:
+            return  # лимит закрытия снят вслед за закрытием сделки: о закрытии уже сообщено
         row = self._storage.connection.execute(
             "SELECT o.action_type,t.instrument_id,t.side,p.quantity,p.realized_pnl,p.fees,t.price_step,t.step_cost,o.quantity,b.payload_json "
             "FROM orders o JOIN trades t ON t.trade_id=o.trade_id JOIN positions p ON p.trade_id=t.trade_id "
@@ -1497,6 +1541,7 @@ class TradeManager:
             )
             self._enrich_owned_market(recovered, market)
             try:
+                market.update(self._profile_inputs(profile_cls, plan, instrument, timeframe, frame, now))
                 profile = profile_cls()
                 result, management_trace = profile.manage_with_trace(ManagementContext(plan, state, market))
             except Exception as exc:
@@ -1988,6 +2033,9 @@ class TradeManager:
         """Есть ли незавершённая заявка типа ``action_type`` (при ``reason`` — с этой причиной)."""
         query = ("SELECT b.payload_json FROM orders o JOIN outbox b ON b.command_id=o.command_id "
                  "WHERE o.trade_id=? AND o.action_type=? AND o.status IN ('PENDING','ACK','PARTIAL')")
+        if action_type == "CLOSE":
+            # Ожидающее лимитное закрытие (лимит RSI cluster_exits) — не «закрытие в процессе».
+            query += _NOT_LIMIT_CLOSE
         rows = self._storage.connection.execute(query, (trade_id, action_type)).fetchall()
         if reason is None:
             return bool(rows)
@@ -2197,6 +2245,8 @@ class TradeManager:
                     )
                 if filtered.signal_type is SignalType.HOLD:
                     return ()
+            market.update(self._profile_inputs(profile_cls, plan, instrument, timeframe, frame,
+                                               as_aware(self._clock.now())))
             profile = profile_cls()
             management_result, management_trace = profile.manage_with_trace(ManagementContext(plan, state, market))
             self._save_profile_result(owned, management_result, management_trace)
@@ -3053,7 +3103,8 @@ class TradeManager:
             quantity = row[0]
         requested_price = (
             str(action.stop_price) if isinstance(action, MoveStop)
-            else str(action.limit_price) if isinstance(action, (OpenTrade, AddToTrade)) and action.limit_price is not None
+            else str(action.limit_price) if isinstance(action, (OpenTrade, AddToTrade, CloseTrade))
+            and action.limit_price is not None
             else None
         )
         action_type = {

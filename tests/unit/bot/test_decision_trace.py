@@ -350,7 +350,7 @@ def test_http(signals_view, tmp_path):
 def test_openapi_operations():
     from tests.unit.clusters.test_report import SPEC
 
-    assert SPEC["info"]["version"] == "2.28.0"   # 2.25.0 — add-decision-trace-api, 2.26.0 — add-history-series, 2.27.0 — add-launch-guard, 2.28.0 — add-cluster-reversal-strategy
+    assert SPEC["info"]["version"] == "2.29.0"   # 2.25.0 — add-decision-trace-api, 2.26.0 — add-history-series, 2.27.0 — add-launch-guard, 2.29.0 — add-cluster-reversal-strategy
     operations = {operation["operationId"] for item in SPEC["paths"].values() for operation in item.values()
                   if isinstance(operation, dict) and "operationId" in operation}
     assert {"getBindingSignals", "getHistorySignalTrace", "getHistoryTradeTrace", "getEmulationSignalTrace",

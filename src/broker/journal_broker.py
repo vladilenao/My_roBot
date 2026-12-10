@@ -115,7 +115,19 @@ def _next_clearing_utc(now: datetime, clearing_times_msk: list[str]) -> datetime
 
 def _waiting(action) -> bool:
     """Ожидающий вход: лимит или стоп-заявка (add-cluster-reversal-strategy) — ждёт цены до срока."""
-    return getattr(action, "order_type", None) in (EntryOrderType.LIMIT, EntryOrderType.STOP)
+    return isinstance(action, (OpenTrade, AddToTrade)) and action.order_type in (EntryOrderType.LIMIT,
+                                                                                 EntryOrderType.STOP)
+
+
+def _limit_exit(action) -> bool:
+    """Ожидающее лимитное закрытие (add-cluster-exits-profile): ждёт касания цены до закрытия сделки."""
+    return isinstance(action, CloseTrade) and action.is_limit
+
+
+def _limit_exit_touched(side: str, limit: Decimal, bar) -> bool:
+    """Касание лимита закрытия, включительно: закрытие LONG — ``high ≥ L``, SHORT — ``low ≤ L``."""
+    _, low, high, _ = bar
+    return Decimal(str(high)) >= limit if side == "BUY" else Decimal(str(low)) <= limit
 
 
 def _waiting_reason(action) -> str:
@@ -399,8 +411,12 @@ class JournalBroker(BrokerPort):
         ):
             if isinstance(action, OpenTrade):
                 trade.entry_command_id = action.command_id
+            if _limit_exit(action):
+                # У сделки не больше одного ожидающего лимитного закрытия: новое заменяет прежнее.
+                self._cancel_limit_exits(trade, now, "exit-limit-replaced")
             self._scheduled_actions.append(ScheduledAction(action, now))
-            event = self._command_outcome(action, now, ExecutionStatus.ACK, "next-bar")
+            event = self._command_outcome(action, now, ExecutionStatus.ACK,
+                                          "limit-waiting" if _limit_exit(action) else "next-bar")
         else:
             event = self._execute_action(trade, action, now)
         self._command_events[action.command_id] = event
@@ -548,7 +564,9 @@ class JournalBroker(BrokerPort):
         current = plan.algorithm_version == "economics-v2" and plan.cost_snapshot is not None
         increase = isinstance(action, (OpenTrade, AddToTrade))
         reference = action.limit_price if increase else getattr(action, "reference_price", None)
-        reference_kind = "signal" if increase else "market-exit"
+        reference_kind = "signal" if increase else "limit-exit" if _limit_exit(action) else "market-exit"
+        if _limit_exit(action) and reference is None:
+            reference = action.limit_price      # ориентир лимитного закрытия — его цена
         if isinstance(action, ReduceTrade) and action.target_id is not None:
             reference = next(t.price for t in plan.targets if t.target_id == action.target_id)
             reference_kind = "target"
@@ -861,6 +879,8 @@ class JournalBroker(BrokerPort):
                 trade = self._addressed_trades[action.trade_id]
                 if trade.plan.algorithm_version != "economics-v2" or not isinstance(action, action_types):
                     continue
+                if _limit_exit(action):
+                    continue  # лимит закрытия проверяется после стопа бара
                 moment, bar = moments[trade.plan.instrument_id], ohlc[trade.plan.instrument_id]
                 opening = Decimal(str(bar[0]))
                 if isinstance(action, (OpenTrade, AddToTrade)):
@@ -926,9 +946,12 @@ class JournalBroker(BrokerPort):
                     self._process_addressed_protection(trade, moment, bar)
                 else:
                     self._process_addressed_stop(trade, moment, bar)
+            elif _limit_exit(action):
+                self._process_limit_exit(trade, scheduled, moment, bar)
             elif isinstance(action, (CloseTrade, ReduceTrade)):
                 self._execute_scheduled(trade, action, moment, open_price, bar)
         self._processing_due = []
+        self._sweep_limit_exits(now)
 
     def _cancel_increases(self, trade: AddressedTrade, now: datetime, reason: str) -> None:
         candidates = self._scheduled_actions + self._processing_due
@@ -946,11 +969,53 @@ class JournalBroker(BrokerPort):
         self._scheduled_actions = [s for s in self._scheduled_actions if s.action.trade_id != trade.plan.trade_id
                                    or not isinstance(s.action, (OpenTrade, AddToTrade))]
 
+    def _process_limit_exit(self, trade: AddressedTrade, scheduled: "ScheduledAction", now: datetime,
+                            bar: tuple[float, float, float, float]) -> None:
+        """Лимит закрытия после стопа бара: касание — весь остаток по цене лимита, иначе ждёт."""
+        action = scheduled.action
+        if self._command_events.get(action.command_id) and self._command_events[action.command_id].status in {
+                ExecutionStatus.CANCEL, ExecutionStatus.FILL, ExecutionStatus.REJECT}:
+            return
+        position = self.manager.positions.get(trade.plan.trade_id)
+        if position is None or position.qty == 0:
+            self._cancel_limit_exit(action, now, "trade-closed")
+            return
+        if not _limit_exit_touched(trade.plan.side, action.limit_price, bar):
+            self._scheduled_actions.append(scheduled)
+            return
+        self._execute_scheduled(trade, action, now, action.limit_price, bar)
+
+    def _cancel_limit_exit(self, action: CloseTrade, now: datetime, reason: str) -> None:
+        event = self._command_outcome(action, now, ExecutionStatus.CANCEL, reason)
+        self._command_events[action.command_id] = event
+        self._addressed_events.append(event)
+
+    def _cancel_limit_exits(self, trade: AddressedTrade, now: datetime, reason: str) -> None:
+        """Снять ожидающие лимитные закрытия сделки (замена новым лимитом или закрытие сделки)."""
+        kept = []
+        for scheduled in self._scheduled_actions:
+            action = scheduled.action
+            if action.trade_id == trade.plan.trade_id and _limit_exit(action):
+                self._cancel_limit_exit(action, now, reason)
+            else:
+                kept.append(scheduled)
+        self._scheduled_actions = kept
+
+    def _sweep_limit_exits(self, now: datetime) -> None:
+        """Сделка закрыта (стоп, рынок, цели) — её ожидающий лимит закрытия снимается ``trade-closed``."""
+        closed = {scheduled.action.trade_id for scheduled in self._scheduled_actions
+                  if _limit_exit(scheduled.action) and not getattr(
+                      self.manager.positions.get(scheduled.action.trade_id), "qty", 0)}
+        for trade_id in closed:
+            trade = self._addressed_trades.get(trade_id)
+            if trade is not None:
+                self._cancel_limit_exits(trade, now, "trade-closed")
+
     def _execute_scheduled(
         self, trade: AddressedTrade, action: TradeAction, now: datetime, fill_price: Decimal | None = None,
         bar: tuple[float, float, float, float] | None = None,
     ) -> ExecutionEvent:
-        accepted_limit = isinstance(action, (OpenTrade, AddToTrade)) and _waiting(action)
+        accepted_limit = (isinstance(action, (OpenTrade, AddToTrade)) and _waiting(action)) or _limit_exit(action)
         accepted_v2 = (trade.plan.algorithm_version == "economics-v2" and self._command_events.get(action.command_id)
                        and self._command_events[action.command_id].status is ExecutionStatus.ACK)
         recovery_guard = self.has_recovery_guard_close(action)

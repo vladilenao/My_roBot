@@ -24,6 +24,8 @@ TIMEFRAMES: Mapping[str, timedelta] = {
 }
 REVISIONS = ("preliminary", "final")
 NEED = "cluster_bars"
+# Метки бара классификатора ``bars-v1`` (SPEC-0017): тип D/S, направление U/D, сила 1–3; ``NONE`` — бар без метки.
+BAR_LABELS = tuple(f"{kind}{direction}{grade}" for kind in "DS" for direction in "UD" for grade in (1, 2, 3))
 
 
 class ClusterBarState(str, Enum):

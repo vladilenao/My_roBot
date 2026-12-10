@@ -255,7 +255,18 @@ class ClusterBarInputs:
         """Копия кадра с колонками ``cluster_*`` по ``open_time`` свечи; без потребности — тот же кадр."""
         if not self.needed(binding) or frame is None or frame.empty or "datetime" not in frame.columns:
             return frame
-        timeframe = binding.timeframe
+        enriched, opens, matched = self._columns(instrument, binding.timeframe, frame, as_of)
+        if opens:
+            self._note_last(instrument, binding, opens[-1], matched[-1])
+        return enriched
+
+    def enrich_frame(self, instrument, timeframe: str, frame: pd.DataFrame, as_of) -> pd.DataFrame:
+        """Кадр сопровождения сделки (add-cluster-exits-profile): те же колонки ``cluster_*`` и правила видимости."""
+        if frame is None or frame.empty or "datetime" not in frame.columns:
+            return frame
+        return self._columns(instrument, timeframe, frame, as_of)[0]
+
+    def _columns(self, instrument, timeframe: str, frame: pd.DataFrame, as_of):
         opens = [utc(value) for value in frame["datetime"]]
         bars: dict[datetime, ClusterBar] = {}
         if timeframe in TIMEFRAMES:
@@ -269,18 +280,26 @@ class ClusterBarInputs:
             bars = {moment: bar for moment, bar in bars.items() if bar.close_time <= horizon}
         enriched = frame.copy()
         matched = [bars.get(moment) for moment in opens]
-        if opens:
-            self._note_last(instrument, binding, opens[-1], matched[-1])
         for column in COLUMNS:
             enriched[column] = pd.Series([_cell(bar, column) for bar in matched], index=enriched.index, dtype=object)
-        return enriched
+        return enriched, opens, matched
 
     def pending(self, instrument, binding, close, now):
         """Срок ожидания бара текущей свечи или ``None`` — ждать нечего (design 6)."""
-        timeframe = binding.timeframe
-        if not getattr(self.view, "streaming", False) or timeframe not in TIMEFRAMES or not self.needed(binding):
+        if not self.needed(binding):
             return None
-        wait = self.wait_for(binding)
+        return self._deadline(instrument, binding.timeframe, close, now, self.wait_for(binding))
+
+    def pending_pair(self, instrument, timeframe: str, close, now):
+        """Срок ожидания бара свечи для сопровождения открытой кластерной сделки пары (add-cluster-exits-profile).
+
+        Срок — ``[cluster_bars] wait_secs``; бар есть, срок вышел или потока нет — ``None``.
+        """
+        return self._deadline(instrument, timeframe, close, now, self._wait)
+
+    def _deadline(self, instrument, timeframe: str, close, now, wait: timedelta):
+        if not getattr(self.view, "streaming", False) or timeframe not in TIMEFRAMES:
+            return None
         if not wait:
             return None
         closed = utc(close)

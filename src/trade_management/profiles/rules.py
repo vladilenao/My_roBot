@@ -64,7 +64,8 @@ def prioritize_management_actions(
     late_increase_fill_quantity: int | None = None,
 ) -> tuple[TradeAction, ...]:
     """Apply shared exit ordering and cancel an increase after a filled reduction."""
-    closes = tuple(action for action in actions if isinstance(action, CloseTrade))
+    # Ожидающее лимитное закрытие (add-cluster-exits-profile) не вытесняет другие действия.
+    closes = tuple(action for action in actions if isinstance(action, CloseTrade) and not action.is_limit)
     if closes:
         actions = closes
     elif late_increase_fill_quantity is not None:

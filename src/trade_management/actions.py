@@ -61,9 +61,34 @@ class ReduceTrade(TradeAction):
     reference_price: Decimal | None = None
 
 
+class ExitOrderType(StrEnum):
+    """Способ закрытия сделки (add-cluster-exits-profile): не задан — прежнее закрытие."""
+
+    MARKET = "market"
+    LIMIT = "limit"
+
+
 @dataclass(frozen=True)
 class CloseTrade(TradeAction):
     reference_price: Decimal | None = None
+    # ``market`` — рынок сразу; ``limit`` — лимит по ``limit_price``, ждёт исполнения; ``None`` — прежнее закрытие.
+    order_type: ExitOrderType | None = None
+    limit_price: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.order_type is not None:
+            object.__setattr__(self, "order_type", ExitOrderType(self.order_type))
+        if self.order_type is ExitOrderType.LIMIT:
+            if not isinstance(self.limit_price, Decimal) or not self.limit_price.is_finite() or self.limit_price <= 0:
+                raise ValueError("limit exit requires a finite positive limit_price")
+        elif self.limit_price is not None:
+            raise ValueError("only a limit exit carries a limit_price")
+
+    @property
+    def is_limit(self) -> bool:
+        """Ожидающее лимитное закрытие: не «закрытие в процессе» и не вытесняет другие действия."""
+        return self.order_type is ExitOrderType.LIMIT
 
 
 @dataclass(frozen=True)
@@ -109,6 +134,11 @@ def action_payload(action: TradeAction) -> dict[str, object]:
         data.pop("limit_price")
     if data.get("trigger_price", "") is None:
         data.pop("trigger_price")
+    if isinstance(action, CloseTrade):
+        if action.order_type is None:
+            data.pop("order_type")
+        if action.limit_price is None:
+            data.pop("limit_price")
     if data.get("reference_price") is None:
         data.pop("reference_price", None)
     for key in ("requested_quantity", "limiting_constraint"):

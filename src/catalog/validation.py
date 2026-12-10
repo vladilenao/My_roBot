@@ -15,6 +15,7 @@ from src.clusters.settings import check_mode
 from src.decision.filters import FILTER_TYPES as _FILTER_CLASSES
 from src.decision.filters import filter_refusal
 from src.strategies.contracts import DEFAULT_FILTER_PROFILE, Assignment
+from src.trade_management.profiles.cluster_exits import PARAMETERS as _CLUSTER_EXITS_PARAMETERS
 
 # Таблица тикера в [strategies.*]: явные инлайн-привязки с устойчивым ID.
 STRATEGY_TABLE_KEYS = {"strategies", "timeframe"}
@@ -406,6 +407,8 @@ MANAGEMENT_KEYS = {
     | STOP_GEOMETRY_KEYS,
     "pattern_targets": {"type", "buffer_ticks", "fractions_to_D", "shares", "max_adds", "add_fraction", "min_be_r"}
     | STOP_GEOMETRY_KEYS,
+    # Профиль со схемой параметров (add-cluster-exits-profile): ключи и проверки — схема класса профиля.
+    "cluster_exits": {"type"} | set(_CLUSTER_EXITS_PARAMETERS.names()),
 }
 MANAGEMENT_TYPES = tuple(MANAGEMENT_KEYS)
 # Типы фильтра — из реестра типов ``src.decision.filters`` (add-strategy-parts-api).
@@ -463,6 +466,13 @@ def check_management_profile(name: str, profile_type: str, value: dict[str, Any]
         raise CatalogError(f"{path}: {where} незнакомые ключи {sorted(unknown)}")
     if value.get("type") != profile_type:
         raise CatalogError(f"{path}: {where} ключ 'type' должен быть {profile_type!r}")
+    schema = _management_schema(profile_type)
+    if schema is not None:
+        try:
+            normalized = schema.normalize({key: item for key, item in value.items() if key != "type"})
+        except ValueError as exc:
+            raise CatalogError(f"{path}: {where} {exc}") from None
+        return {"type": profile_type, **normalized}
     for key in ("buffer_ticks", "max_adds", "atr_period", "ma_fast_period", "ma_slow_period"):
         if key in value and (isinstance(value[key], bool) or not isinstance(value[key], int)
                              or value[key] < (1 if key.endswith("period") else 0)):
@@ -505,6 +515,13 @@ def check_management_profile(name: str, profile_type: str, value: dict[str, Any]
             raise CatalogError(f"{path}: {where} требует ma_fast_period < ma_slow_period для прогрева")
     _stop_geometry(where, value, path)
     return value
+
+
+def _management_schema(profile_type: str):
+    """Схема параметров типа профиля управления или ``None`` (прежние типы проверяются правилами выше)."""
+    from src.trade_management.profiles.registry import get_profile_definition
+
+    return get_profile_definition(profile_type).parameters
 
 
 def _stop_geometry(where: str, value: dict[str, Any], path: Path | str) -> None:

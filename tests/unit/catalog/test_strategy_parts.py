@@ -33,10 +33,10 @@ def test_filter_descriptions():
 
 
 def test_exit_descriptions_come_from_classes():
-    assert profile_names() == ("atr_trend", "levels_rr", "ma_cloud", "pattern_targets")
+    assert profile_names() == ("atr_trend", "cluster_exits", "levels_rr", "ma_cloud", "pattern_targets")
     titles = {name: get_profile_definition(name).about.title for name in profile_names()}
     assert titles == {"atr_trend": "ATR-трейлинг", "levels_rr": "От уровня, цели в R", "ma_cloud": "По облаку MA",
-                      "pattern_targets": "Цели фигуры"}
+                      "pattern_targets": "Цели фигуры", "cluster_exits": "Кластерный выход"}
     definition = get_profile_definition("pattern_targets")
     assert definition.about is PatternTargetsProfile.ABOUT
     assert definition.required_strategy_capabilities == PatternTargetsProfile.REQUIRED_STRATEGY_CAPABILITIES
@@ -77,7 +77,8 @@ def test_exit_refusal_matrix():
     refused = {(strategy, exit_type) for strategy in STRATEGIES for exit_type in profile_names()
                if exit_refusal(exit_type, strategy)}
     assert refused == {("flat_triangle", "pattern_targets"), ("ma_cloud_rsi_macd", "pattern_targets"),
-                       ("macd_rsi_stoch", "pattern_targets")}
+                       ("macd_rsi_stoch", "pattern_targets")} | {
+                       (strategy, "cluster_exits") for strategy in STRATEGIES if strategy != "cluster_reversal"}
     assert exit_refusal("pattern_targets", "flat_triangle") == PATTERN_REASON
 
 
@@ -110,7 +111,7 @@ def test_parts_reference_shape():
     harmonic = strategies["harmonic_abcd"]
     assert harmonic["window"] is None and harmonic["indicators"] == []
     assert harmonic["capabilities"] == [{"name": "pattern_context", "title": "ориентиры фигуры A, B, C, D"}]
-    assert all(item["available"] for item in harmonic["exits"])
+    assert all(item["available"] for item in harmonic["exits"] if item["type"] != "cluster_exits")
     flat = {item["type"]: item for item in strategies["flat_triangle"]["exits"]}
     assert list(flat) == list(profile_names())
     assert flat["pattern_targets"] == {"type": "pattern_targets", "available": False, "reason": PATTERN_REASON}

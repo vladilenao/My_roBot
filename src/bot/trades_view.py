@@ -54,7 +54,8 @@ _PHASES = {"OPEN": "open", "BUILDING": "building", "REDUCING": "reducing"}
 # Вид выхода (спецификация «Вид выхода»): сначала по типу заявки, у закрытия — по коду причины.
 _KIND_BY_ACTION = {"TARGET": "target", "STOP": "stop", "REDUCE": "partial"}
 _KIND_BY_CODE = {
-    **dict.fromkeys(("raw-opposite-signal", "opposite-signal-management", "ma40-opposite-close"), "signal"),
+    **dict.fromkeys(("raw-opposite-signal", "opposite-signal-management", "ma40-opposite-close",
+                     "cluster-label-exit", "rsi-overbought-exit", "rsi-oversold-exit"), "signal"),
     "intraday-session-end": "session_end",
     **dict.fromkeys(("contract-expiring", "contract-rollover"), "expiry"),
     **dict.fromkeys(("contour-stopping", "contour-stop", "instrument-removing", "instrument-remove",

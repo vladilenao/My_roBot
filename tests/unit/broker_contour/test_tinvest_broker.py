@@ -824,3 +824,19 @@ def test_api_max_lots_takes_larger_of_cash_and_margin_for_side():
     method, request = gateway.requests[0]
     assert method == "orders.get_max_lots" and request.instrument_id == "uid-br" and request.account_id == "acc-0000"
     assert request.price.units == 92 and request.price.nano == 850000000
+
+
+def test_limit_close_is_refused_and_market_close_is_an_exit_job(tmp_path):
+    """Лимитное закрытие на брокере — этап КБ7б (add-cluster-exits-profile): отказ без заявки, стоп остаётся."""
+    from src.trade_management.actions import ExitOrderType
+
+    h = Harness(tmp_path)
+    h.filled()
+    posted = len(h.api.posts("limit"))
+    limit = CloseTrade("rsi", "trade-ng-1", 1, "rsi-overbought-exit", order_type=ExitOrderType.LIMIT,
+                       limit_price=D("2.9"))
+    answer = h.broker.submit(limit, h.clock())
+    assert (answer.status, answer.reason) == (ExecutionStatus.REJECT, "limit-exit-unsupported")
+    assert len(h.api.posts("limit")) == posted and h.broker.trade_state("trade-ng-1").position == 2
+    market = CloseTrade("cluster", "trade-ng-1", 1, "cluster-label-exit", order_type=ExitOrderType.MARKET)
+    assert h.broker.submit(market, h.clock()).reason == "exit-accepted"

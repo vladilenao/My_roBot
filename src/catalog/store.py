@@ -528,16 +528,23 @@ class CatalogStore:
                 state = _state(conn.execute("SELECT * FROM catalog_state WHERE id=1").fetchone())
                 if state is not None:
                     counts = self._counts(conn)
-                    kinds = {row[0] for row in conn.execute("SELECT DISTINCT profile_kind FROM catalog_profiles")}
-                    strategies = tuple(item for item in catalog.profiles if item.kind == STRATEGY)
-                    if counts[2] and STRATEGY not in kinds and strategies:
-                        # База до КБ6: профилей стратегий нет — их импорт отдельной ревизией (как профилей К4).
+                    types = {(row[0], row[1]) for row in conn.execute(
+                        "SELECT DISTINCT profile_kind, profile_type FROM catalog_profiles")}
+                    # Стартовые профили новых типов (КБ6 — профили стратегий, КБ7 — cluster_exits): тип не встречается
+                    # ни у одного профиля базы, в том числе архивного, — импорт один раз отдельной ревизией.
+                    fresh = tuple(item for item in catalog.profiles if (item.kind, item.profile_type) not in types)
+                    if counts[2] and fresh:
                         revision, now = state.revision + 1, _now()
-                        profiles = self._import_profiles(conn, BindingCatalog(profiles=strategies), revision, now)
+                        start = {row[0]: row[1] + 1 for row in conn.execute(
+                            "SELECT profile_kind, MAX(position) FROM catalog_profiles GROUP BY profile_kind")}
+                        profiles = self._import_profiles(conn, BindingCatalog(profiles=fresh), revision, now,
+                                                         start=start)
                         conn.execute("UPDATE catalog_state SET revision=?, updated_at=? WHERE id=1", (revision, now))
+                        only_strategies = all(item.kind == STRATEGY for item in fresh)
                         self._log(conn, revision, IMPORT, CATALOG_ENTITY, CATALOG_ENTITY, None,
                                   {"source": source, "profiles": profiles}, SOURCE_CONFIG, now,
-                                  f"Импорт профилей стратегий из {source}")
+                                  f"Импорт профилей стратегий из {source}" if only_strategies
+                                  else f"Импорт новых профилей из {source}")
                         conn.commit()
                         return ImportOutcome(False, revision, counts[0], counts[1], profiles)
                     if counts[2] or not catalog.profiles:
@@ -583,16 +590,20 @@ class CatalogStore:
                 raise
         return ImportOutcome(True, revision, len(catalog.instruments), bindings, profiles)
 
-    def _import_profiles(self, conn, catalog: BindingCatalog, revision: int, now: str) -> int:
-        """Профили снимка конфигурации — ``active``, ревизия профиля ``1``, журнал ``create`` с источником ``config``."""
-        positions: dict[str, int] = {}
+    def _import_profiles(self, conn, catalog: BindingCatalog, revision: int, now: str,
+                         start: dict[str, int] | None = None) -> int:
+        """Профили снимка конфигурации — ``active``, ревизия профиля ``1``, журнал ``create`` с источником ``config``.
+
+        ``start`` — первая свободная позиция вида (дозапись профилей новых типов в конец своего вида)."""
+        positions: dict[str, int] = {kind: value - 1 for kind, value in (start or {}).items()}
+        first = dict(positions)
         for item in catalog.profiles:
             position = positions[item.kind] = positions.get(item.kind, -1) + 1
             row = StoredProfile(item.kind, item.name, item.profile_type, dict(item.parameters), ACTIVE, position, 1,
                                 revision, now, now)
             _put_profile(conn, row)
             self._log(conn, revision, CREATE, item.kind, item.name, None, row.journal(), SOURCE_CONFIG, now)
-        return sum(positions.get(kind, -1) + 1 for kind in PROFILE_KINDS)
+        return sum(positions.get(kind, -1) - first.get(kind, -1) for kind in PROFILE_KINDS)
 
     @staticmethod
     def _put_binding(conn, row: StoredBinding) -> None:

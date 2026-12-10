@@ -12,6 +12,7 @@ from typing import Iterable, Mapping
 
 from src.part_about import PartAbout, capability_titles, check_about
 from src.trade_management.profiles.atr_trend import AtrTrendProfile
+from src.trade_management.profiles.cluster_exits import ClusterExitsProfile
 from src.trade_management.profiles.levels_rr import LevelsRrProfile
 from src.trade_management.profiles.ma_cloud import MaCloudProfile
 from src.trade_management.profiles.pattern_targets import PatternTargetsProfile
@@ -24,16 +25,20 @@ class ProfileDefinition:
     name: str
     required_strategy_capabilities: frozenset[str] = frozenset()
     about: PartAbout | None = None
+    # Потребности кадра сопровождения и схема параметров (add-cluster-exits-profile); без схемы — ``None``.
+    needs: frozenset[str] = frozenset()
+    parameters: object | None = None
 
 
 def _definition(cls) -> ProfileDefinition:
     check_about(cls.NAME, getattr(cls, "ABOUT", None), PartAbout)
-    return ProfileDefinition(cls.NAME, frozenset(cls.REQUIRED_STRATEGY_CAPABILITIES), cls.ABOUT)
+    return ProfileDefinition(cls.NAME, frozenset(cls.REQUIRED_STRATEGY_CAPABILITIES), cls.ABOUT,
+                             frozenset(getattr(cls, "NEEDS", ())), getattr(cls, "PARAMETERS", None))
 
 
 _PROFILES: Mapping[str, ProfileDefinition] = MappingProxyType(
     {cls.NAME: _definition(cls)
-     for cls in (LevelsRrProfile, AtrTrendProfile, MaCloudProfile, PatternTargetsProfile)}
+     for cls in (LevelsRrProfile, AtrTrendProfile, MaCloudProfile, PatternTargetsProfile, ClusterExitsProfile)}
 )
 
 

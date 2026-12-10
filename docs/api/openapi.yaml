@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.28.0
+  version: 2.29.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -5891,7 +5891,7 @@ components:
           items:
             type: object
             additionalProperties: false
-            required: [type, title, summary, requires]
+            required: [type, title, summary, requires, needs, parameters]
             properties:
               type: {type: string, example: pattern_targets}
               title: {type: string}
@@ -5900,7 +5900,30 @@ components:
                 type: array
                 description: Возможности стратегии, без которых выход недоступен.
                 items: {$ref: '#/components/schemas/CatalogPartCapability'}
+              needs:
+                type: array
+                description: Данные сверх свечей брокера, нужные профилю выхода (2.29.0; `cluster_exits` — кластерные бары).
+                items: {$ref: '#/components/schemas/CatalogPartCapability'}
+              parameters:
+                type: array
+                description: Схема параметров профиля выхода (2.29.0, add-cluster-exits-profile); пусто — у типа нет схемы, параметры проверяются прежними правилами.
+                items: {$ref: '#/components/schemas/CatalogParameterSpec'}
         _links: {$ref: '#/components/schemas/Links'}
+    CatalogParameterSpec:
+      type: object
+      additionalProperties: false
+      description: 'Параметр схемы стратегии или профиля выхода. `boolean` — да/нет, `labels` — список меток кластерного бара из `choices` без повторов (2.29.0).'
+      required: [name, type, default, title, unit, minimum, maximum, exclusive_minimum, choices]
+      properties:
+        name: {type: string}
+        type: {type: string, enum: [integer, number, choice, number_or_null, boolean, labels]}
+        default: {nullable: true}
+        title: {type: string}
+        unit: {type: string}
+        minimum: {type: number, nullable: true}
+        maximum: {type: number, nullable: true}
+        exclusive_minimum: {type: boolean}
+        choices: {type: array, items: {type: string}}
     CatalogPartCapability:
       type: object
       additionalProperties: false
@@ -6032,20 +6055,7 @@ components:
         parameters:
           type: array
           description: Схема параметров стратегии (2.28.0); значения — в профиле вида `strategy`. Пусто — параметров нет.
-          items:
-            type: object
-            additionalProperties: false
-            required: [name, type, default, title, unit, minimum, maximum, exclusive_minimum, choices]
-            properties:
-              name: {type: string}
-              type: {type: string, enum: [integer, number, choice, number_or_null]}
-              default: {nullable: true}
-              title: {type: string}
-              unit: {type: string}
-              minimum: {type: number, nullable: true}
-              maximum: {type: number, nullable: true}
-              exclusive_minimum: {type: boolean}
-              choices: {type: array, items: {type: string}}
+          items: {$ref: '#/components/schemas/CatalogParameterSpec'}
         exits:
           type: array
           description: Все типы профилей выхода с доступностью для этой стратегии.

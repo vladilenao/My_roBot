@@ -344,6 +344,20 @@ class LiveAnalysis:
         self.cursors = {item: cursor for item, cursor in self.cursors.items()
                         if not (len(item) == 2 and item[1] == key) and not (len(item) == 3 and item[1] == key)}
 
+    def _management_waits(self, instrument, tf, frame) -> bool:
+        """Пара ждёт кластерный бар для сопровождения открытой сделки (add-cluster-exits-profile)."""
+        key = ("management-data", instrument_key(instrument), tf)
+        hook = getattr(self.bot, "_management_pending", None)
+        if hook is None or frame.empty:
+            self.waits.pop(key, None)
+            return False
+        deadline = hook(instrument, tf, self.timeline.grid(tf).bar_close(frame["datetime"].iloc[-1]))
+        if deadline is None:
+            self.waits.pop(key, None)
+            return False
+        self.waits[key] = deadline
+        return True
+
     def _management_cursor(self, instrument, tf):
         return "management", instrument_key(instrument), tf
 
@@ -568,6 +582,10 @@ class LiveAnalysis:
                     self.publish_status(instrument, tf, frame)
                     # Свечи для графиков переноса стопа и итога сделки.
                     self.bot._remember_market(instrument, tf, frame)
+                    if self._management_waits(instrument, tf, frame):
+                        # Открытой сделке пары нужен кластерный бар закрытой свечи (КБ7): пара ждёт целиком —
+                        # и сопровождение, и привязки; цикл проснётся к сроку или приходу бара.
+                        continue
                     if not bindings:
                         # ТФ плана открытой сделки без привязок: только сопровождение.
                         self._manage_unbound(instrument, tf, frame, needs[tf], managed, execution_complete,

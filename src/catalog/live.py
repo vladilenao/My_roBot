@@ -154,6 +154,10 @@ class LiveCards(Mapping):
     def reason(self, binding_id: str) -> str | None:
         return self._live.reason(binding_id)
 
+    def management_type(self, name: str) -> str:
+        """Тип профиля управления по имени справочника (add-cluster-exits-profile); нет профиля — имя."""
+        return str((self._live.current().management_profiles().get(name) or {}).get("type") or name)
+
     def status(self, binding_id: str) -> str | None:
         """Статус привязки в справочнике (add-binding-catalog-emulation): доводимые сделки черновика."""
         row = self._live.rows().get(binding_id)

@@ -359,6 +359,9 @@ class LiveBroker(StopKeeping, BrokerPort):
             if isinstance(action, (CloseTrade, ReduceTrade)):
                 if isinstance(action, ReduceTrade) and action.target_id is not None:
                     return self._outcome(action, now, ExecutionStatus.REJECT, "targets-at-broker")
+                if isinstance(action, CloseTrade) and action.is_limit:
+                    # Лимитное закрытие на брокере — этап КБ7б (add-cluster-exits-profile): сделка остаётся на стопе.
+                    return self._outcome(action, now, ExecutionStatus.REJECT, "limit-exit-unsupported")
                 if view.position <= 0:
                     return self._outcome(action, now, ExecutionStatus.REJECT, "trade-not-open")
                 self._start_exit(view, action, now)

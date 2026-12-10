@@ -181,3 +181,18 @@ def test_broker_contour_refuses_stop_entry_composition():
     catalog = {"si-cluster": {"id": "si-cluster", "strategy": "cluster_reversal"},
                "si-ma": {"id": "si-ma", "strategy": "ma_cloud_rsi_macd"}}
     assert unknown_bindings(["si-cluster", "si-ma"], catalog) == [("si-cluster", STOP_ENTRY_REFUSAL)]
+
+
+def test_broker_contour_refuses_cluster_exits_composition():
+    """Кластерный выход на брокере — этап КБ7б (add-cluster-exits-profile)."""
+    from src.broker_contour.bindings import CLUSTER_EXIT_REFUSAL, unknown_bindings
+
+    class Cards(dict):
+        def management_type(self, name):
+            return {"cluster_soft": "cluster_exits"}.get(name, name)
+
+    catalog = Cards({"si-ma": {"id": "si-ma", "strategy": "ma_cloud_rsi_macd", "management": "cluster_soft"},
+                     "si-levels": {"id": "si-levels", "strategy": "ma_cloud_rsi_macd", "management": "levels_rr"}})
+    assert unknown_bindings(["si-ma", "si-levels"], catalog) == [("si-ma", CLUSTER_EXIT_REFUSAL)]
+    plain = {"si-x": {"id": "si-x", "strategy": "ma_cloud_rsi_macd", "management": "cluster_exits"}}
+    assert unknown_bindings(["si-x"], plain) == [("si-x", CLUSTER_EXIT_REFUSAL)]

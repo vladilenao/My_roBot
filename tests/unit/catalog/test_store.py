@@ -123,7 +123,7 @@ def test_import_is_idempotent(tmp_path):
     again = store.import_catalog(BindingCatalog.from_mappings({"GAZP": [_a("gazp")]}), source="robot.toml")
     assert not again.imported and again.revision == 1 and (again.instruments, again.bindings) == (2, 3)
     assert store.snapshot().instruments == SMALL.instruments
-    assert _rows(path, "catalog_changes") == 1 + 2 + 3 + 8      # + профили конфигурации (add-binding-catalog-profiles)
+    assert _rows(path, "catalog_changes") == 1 + 2 + 3 + 9      # + профили конфигурации (add-binding-catalog-profiles)
 
 
 def test_import_without_bindings_left_is_not_repeated(tmp_path):

@@ -62,7 +62,7 @@ def _profile_validate(kind):
 def test_starter_document_is_the_former_bundled_defaults():
     document = starter_document()
     assert starter_path() == ROOT / STARTER_FILENAME
-    assert (len(document.instruments), len(document.bindings()), len(document.profiles)) == (23, 88, 8)
+    assert (len(document.instruments), len(document.bindings()), len(document.profiles)) == (23, 88, 9)
     assert {item.status for item in document.profiles} == {"active"}
     assert {binding.status for _, binding in document.bindings()} == {"active"}
     catalog = document_catalog(document, timeframes=tuple(TIMEFRAMES), where=STARTER_FILENAME)

@@ -18,6 +18,7 @@ from src.strategies.indicators.atr.indicator import AtrWilderIndicator
 from src.strategies.indicators.ma.indicator import MaCloudIndicator
 from src.trade_management.models import CURRENT_ALGORITHM, ProfileSnapshot
 from src.trade_management.profiles.atr_trend import AtrTrendProfile
+from src.trade_management.profiles.cluster_exits import ClusterExitsProfile
 from src.trade_management.profiles.levels_rr import LevelsRrProfile
 from src.trade_management.profiles.ma_cloud import MaCloudProfile
 from src.trade_management.profiles.pattern_targets import PatternTargetsProfile
@@ -28,6 +29,7 @@ PROFILE_CLASSES: dict[str, type] = {
     AtrTrendProfile.NAME: AtrTrendProfile,
     MaCloudProfile.NAME: MaCloudProfile,
     PatternTargetsProfile.NAME: PatternTargetsProfile,
+    ClusterExitsProfile.NAME: ClusterExitsProfile,
 }
 
 

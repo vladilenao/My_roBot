@@ -49,7 +49,11 @@ def exit_entry(exit_type: str) -> dict:
 
     definition = get_profile_definition(exit_type)
     return {"type": exit_type, "title": definition.about.title, "summary": definition.about.summary,
-            "requires": _capabilities(definition.required_strategy_capabilities)}
+            "requires": _capabilities(definition.required_strategy_capabilities),
+            # Потребности и схема параметров профиля выхода (add-cluster-exits-profile, API 2.29.0).
+            "needs": [{"name": need, "title": title} for need, title in STRATEGY_NEEDS.items()
+                      if need in definition.needs],
+            "parameters": [] if definition.parameters is None else definition.parameters.payload()}
 
 
 def parts_reference() -> dict:

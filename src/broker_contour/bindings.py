@@ -61,11 +61,17 @@ def unknown_bindings(ids, catalog) -> list[tuple[str, str]]:
     why = getattr(catalog, "reason", None)
     refused = [(item, (why(item) if why is not None else None) or "Привязки нет в конфигурации.")
                for item in ids if item not in catalog]
-    return refused + [(item, STOP_ENTRY_REFUSAL) for item in ids if item in catalog and _stop_entry(catalog[item])]
+    refused += [(item, STOP_ENTRY_REFUSAL) for item in ids if item in catalog and _stop_entry(catalog[item])]
+    management_type = getattr(catalog, "management_type", None) or (lambda name: name)
+    return refused + [(item, CLUSTER_EXIT_REFUSAL) for item in ids if item in catalog
+                      and management_type(str(catalog[item].get("management"))) in BROKER_UNSUPPORTED_EXITS]
 
 
 # Контур на брокере стоп-вход пока не ставит (add-cluster-reversal-strategy): такую привязку в состав не включить.
 STOP_ENTRY_REFUSAL = "Вход стоп-заявкой на брокере пока не поддерживается."
+# Рыночный выход после закрытия бара и лимит RSI на брокере — этап КБ7б (add-cluster-exits-profile).
+CLUSTER_EXIT_REFUSAL = "Кластерный выход на брокере пока не поддерживается."
+BROKER_UNSUPPORTED_EXITS = frozenset({"cluster_exits"})
 
 
 def _stop_entry(card) -> bool:

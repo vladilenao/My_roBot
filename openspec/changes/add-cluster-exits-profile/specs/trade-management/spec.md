@@ -47,7 +47,7 @@
 #### Scenario: Кластерного бара нет
 - **GIVEN** открытый LONG, кластерного бара закрытой свечи нет, RSI 68.0 → 71.5 при `rsi_overbought` 70
 - **WHEN** профиль сопровождает бар
-- **THEN** лимитное закрытие по High бара с причиной `rsi-overbought-exit`, трасса с причиной `cluster-bar-missing`
+- **THEN** лимитное закрытие по High бара с причиной `rsi-overbought-exit`, трасса с причиной `rsi-cross-exit` и `cluster_state = missing`; без пересечения RSI — трасса с причиной `cluster-bar-missing`
 
 #### Scenario: RSI не пересёк насквозь
 - **GIVEN** открытый LONG, RSI 71.0 → 73.0

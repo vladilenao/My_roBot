@@ -213,6 +213,13 @@ class TradeManagementProfile(ABC):
 
     NAME: str
     REQUIRED_STRATEGY_CAPABILITIES: frozenset[str] = frozenset()
+    # Внешние данные кадра сопровождения (add-cluster-exits-profile): ``cluster_bars`` — колонки ``cluster_*``.
+    NEEDS: frozenset[str] = frozenset()
+
+    @classmethod
+    def market_inputs(cls, frame, parameters: Mapping[str, object]) -> Mapping[str, object]:
+        """Входы ``market`` этого профиля из кадра ТФ плана; общий сборщик входов их не знает."""
+        return {}
 
     @abstractmethod
     def plan(self, context: PlanningContext) -> TradePlan | ProfileResult:
@@ -230,6 +237,7 @@ class TradeManagementProfile(ABC):
             "signal_price": MeasuredValue(context.signal.price, "price"),
             "market": MeasuredValue(dict(context.market), "local-market-inputs"),
             "parameters": MeasuredValue(dict(context.profile.parameters), "profile-parameters"),
+            **self.plan_trace_inputs(context),
         }
         policy = StopPolicy.from_parameters(context.profile.parameters)
         cap = policy.cap(_market_decimal(context.market, "atr"))
@@ -256,18 +264,29 @@ class TradeManagementProfile(ABC):
             outcome=TraceOutcome.ACCEPTED if plan else TraceOutcome.REJECTED,
         )
 
+    def plan_trace_inputs(self, context: PlanningContext) -> Mapping[str, MeasuredValue]:
+        """Дополнительные входы трассы плана профиля (ориентиры стратегии); по умолчанию нет."""
+        return {}
+
+    def manage_explanation(self, context: ManagementContext, result: ProfileResult
+                           ) -> tuple[str | None, Mapping[str, MeasuredValue]]:
+        """Причина и дополнительные входы трассы сопровождения; ``None`` — общая причина по наличию действий."""
+        return None, {}
+
     def manage_with_trace(self, context: ManagementContext) -> tuple[ProfileResult, CalculationTrace]:
         """Return management intentions plus their local, reproducible inputs."""
         result = self.manage(context)
         output = {"actions": [type(action).__name__ for action in result.actions], "state": result.state}
+        reason, extra = self.manage_explanation(context, result)
         return result, calculation_trace(
             f"profile.{self.NAME}.manage",
             inputs={"market": MeasuredValue(dict(context.market), "local-market-inputs"),
                     "timeframe": MeasuredValue(context.plan.timeframe or None, "timeframe"),
                     "quantity": MeasuredValue(context.state.quantity, "contracts"),
-                    "confirmed_stop": MeasuredValue(context.state.confirmed_stop or context.plan.stop_price, "price")},
+                    "confirmed_stop": MeasuredValue(context.state.confirmed_stop or context.plan.stop_price, "price"),
+                    **extra},
             result=MeasuredValue(output, "management-intentions"),
-            reason="actions-planned" if result.actions else "no-action",
+            reason=reason or ("actions-planned" if result.actions else "no-action"),
             formula="profile state + confirmed position + local market inputs -> management intentions",
             links=TraceLinks(assignment_id=context.plan.assignment_id, trade_id=context.plan.trade_id,
                              signal_id=context.plan.signal_id),

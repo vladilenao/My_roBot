@@ -29,7 +29,7 @@ class PureProbeProfile(TradeManagementProfile):
 
 
 def test_registry_knows_all_profile_names_and_capabilities():
-    assert profile_names() == ("atr_trend", "levels_rr", "ma_cloud", "pattern_targets")
+    assert profile_names() == ("atr_trend", "cluster_exits", "levels_rr", "ma_cloud", "pattern_targets")
     assert get_profile_definition("pattern_targets").required_strategy_capabilities == {
         "pattern_context"
     }

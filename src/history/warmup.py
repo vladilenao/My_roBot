@@ -22,8 +22,9 @@ def warmup_requirements(family, assignments, strategies, profiles, triple_screen
 
 
 def management_requirement(parameters):
-    """Прогрев сопровождения профиля: ATR и медленная MA плюс запас."""
-    return max(15, parameters.get("atr_period", 14)+1, parameters.get("ma_slow_period", 0)+1)
+    """Прогрев сопровождения профиля: ATR, медленная MA и RSI (два значения, ``cluster_exits``) плюс запас."""
+    return max(15, parameters.get("atr_period", 14)+1, parameters.get("ma_slow_period", 0)+1,
+               parameters.get("rsi_period", 0)+2)
 
 
 def obligation_requirements(trades, depth=0):

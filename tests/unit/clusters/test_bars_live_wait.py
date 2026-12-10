@@ -93,3 +93,76 @@ def test_without_hook_frames_are_unchanged():
     sample = frame("2026-10-12 09:00")
     assert live._binding_frame(None, None, sample) is sample
     assert live._binding_pending(None, None, datetime(2026, 10, 12, 10)) is None
+
+
+# ── ожидание бара для сопровождения открытой кластерной сделки (add-cluster-exits-profile, КБ7) ──
+class _PairInputs(_Inputs):
+    """Привязки бар не ждут; ждёт пара SBER 1h, на которой открыта сделка ``cluster_exits``."""
+
+    def pending(self, instrument, binding, close, now):
+        return None
+
+    def pending_pair(self, instrument, timeframe, close, now):
+        if instrument.ticker != "SBER" or timeframe != "1h" or self.arrived:
+            return None
+        deadline = pd.Timestamp(close) + timedelta(minutes=2)
+        return None if pd.Timestamp(now) >= deadline else deadline.to_pydatetime()
+
+
+def _cluster_trade_manager():
+    manager = Mock()
+    manager.management_obligations.return_value = ()
+    manager.manage.return_value = ()
+    manager.actions_for_signal.return_value = SignalAdmission()
+    manager.management_needs.side_effect = lambda key, tf: frozenset({"cluster_bars"}) if tf == "1h" else frozenset()
+    return manager
+
+
+def _managed(manager, ticker):
+    return [call.args[2]["datetime"].iloc[-1].hour for call in manager.manage.call_args_list
+            if call.args[0].ticker == ticker and call.kwargs.get("timeframe") == "1h"]
+
+
+def test_pair_with_cluster_trade_waits_for_bar_then_manages():
+    manager = _cluster_trade_manager()
+    live, cache, data, events, clock = setup(now=datetime(2026, 10, 12, 10, 1), end="2026-10-12 06:00",
+                                             cutover=datetime(2026, 10, 12, 6, 0), manager=manager)
+    inputs = _PairInputs()
+    live.bot._binding_inputs = inputs
+    live.bootstrap()
+    for name in ("SBER", "GAZP"):
+        data[name, "1h"] = frame("2026-10-12 09:00")
+        data[name, "1m"] = frame("2026-10-12 09:59", "1m", count=300)
+    clock[0] += timedelta(seconds=5)
+    live.worker.run_until_idle()
+    before = len(events)
+    live.step()
+
+    # SBER 1h ждёт целиком: ни сопровождения, ни решений по паре; GAZP посчитан до текущего бара.
+    assert _decisions(events, before) == [] and _managed(manager, "SBER") == []
+    assert [e.bar_time.hour for e in _decisions(events, before, "GAZP")] == [8, 9, 10]
+    assert list(live.waits.values()) == [datetime(2026, 10, 12, 10, 2)]
+
+    inputs.arrived = True
+    clock[0] += timedelta(seconds=5)
+    live.step()
+    assert [e.bar_time.hour for e in _decisions(events, before)] == [8, 9, 10]
+    assert _managed(manager, "SBER")[-1] == 9          # бар 09:00–10:00 сопровождён после прихода
+    assert live.waits == {}
+
+
+def test_pair_without_cluster_trade_does_not_wait():
+    manager = _cluster_trade_manager()
+    manager.management_needs.side_effect = lambda key, tf: frozenset()
+    live, cache, data, events, clock = setup(now=datetime(2026, 10, 12, 10, 1), end="2026-10-12 06:00",
+                                             cutover=datetime(2026, 10, 12, 6, 0), manager=manager)
+    live.bot._binding_inputs = _PairInputs()
+    live.bootstrap()
+    data["SBER", "1h"] = frame("2026-10-12 09:00")
+    data["SBER", "1m"] = frame("2026-10-12 09:59", "1m", count=300)
+    clock[0] += timedelta(seconds=5)
+    live.worker.run_until_idle()
+    before = len(events)
+    live.step()
+    assert [e.bar_time.hour for e in _decisions(events, before)][-1] == 10
+    assert live.waits == {}
