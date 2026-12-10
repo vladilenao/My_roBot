@@ -88,3 +88,45 @@ def check_mode(value: object) -> str:
     if value not in MODES:
         raise ValueError(f"clusters должен быть одним из {list(MODES)}, получено {value!r}")
     return str(value)
+
+
+_BARS_TEXT_KEYS = ("stream", "classifier_version")
+
+
+@dataclass(frozen=True)
+class ClusterBarsSettings:
+    """Кластерные бары ClusterSource (add-cluster-bars-feed): поток, версия классификатора, ожидание, срок.
+
+    ``enabled`` включает чтение ``cluster.bars`` ядром; ``classifier_version`` действует и без потока —
+    по ней история читает бары эмулятора. Redis — из ``[market_structure]``.
+    """
+
+    enabled: bool = False
+    stream: str = "cluster.bars"
+    consumer_group: str = "robot-v1"
+    classifier_version: str = "bars-v1"
+    wait_secs: int = 20
+    retention_days: int = 14
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError(f"enabled должен быть true или false, получено {self.enabled!r}")
+        for key in _BARS_TEXT_KEYS:
+            value = getattr(self, key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{key} должен быть непустой строкой")
+        if not isinstance(self.consumer_group, str) or not _CONSUMER_GROUP.fullmatch(self.consumer_group):
+            raise ValueError("consumer_group — строчные латинские буквы, цифры и дефис, до 63 символов")
+        for key, low, high in (("wait_secs", 0, 120), ("retention_days", 1, 90)):
+            value = getattr(self, key)
+            if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+                raise ValueError(f"{key} должен быть целым числом от {low} до {high}, получено {value!r}")
+
+    @classmethod
+    def from_config(cls, section: Mapping[str, Any]) -> ClusterBarsSettings:
+        """Собирает параметры из таблицы ``[cluster_bars]``; незнакомый ключ → ValueError без значения."""
+        allowed = {f.name for f in fields(cls)}
+        unknown = set(section) - allowed
+        if unknown:
+            raise ValueError(f"незнакомые ключи {sorted(unknown)}; допустимые: {sorted(allowed)}")
+        return cls(**dict(section))

@@ -40,6 +40,8 @@ _INTERVALS = {
 
 # Потолок свечей в одной странице: максимум эмулятора — меньше страниц на 1m.
 _CANDLES_PAGE_LIMIT = 200_000
+# Кластерные бары: максимум страницы эмулятора (КБ4, docs/openapi.yaml).
+_CLUSTER_BARS_PAGE_LIMIT = 200_000
 _SYNC_TIMEOUT = 300.0
 
 class EmulatorError(RuntimeError):
@@ -248,6 +250,63 @@ class HistoricalClient:
         ):
             raise EmulatorError("SNAPSHOT_MISMATCH", "Эмулятор вернул расписание другого снимка")
         return payload
+
+    def cluster_bars(self, *, instrument_id: str, timeframe: str, classifier_version: str,
+                     from_=None, to=None) -> list[dict]:
+        """Кластерные бары ``GET /api/v1/cluster-bars`` на снимке прогона, все страницы (add-cluster-bars-feed).
+
+        Ответ другого снимка или другой версии классификатора — ``EmulatorError``: прогон не
+        смешивает бары разных снимков и версий.
+        """
+        params = {"instrument_id": instrument_id, "interval": timeframe, "classifier_version": classifier_version,
+                  "limit": _CLUSTER_BARS_PAGE_LIMIT}
+        if self._snapshot_generation is not None:
+            params["snapshot_generation"] = self._snapshot_generation
+        if from_ is not None:
+            params["from"] = _bounds(from_)
+        if to is not None:
+            params["to"] = _bounds(to)
+        bars: list[dict] = []
+        cursor = None
+        while True:
+            page = dict(params)
+            if cursor is not None:
+                page["cursor"] = cursor
+            payload = self._get("/api/v1/cluster-bars", page)
+            if not isinstance(payload, dict) or not isinstance(payload.get("bars", []), list):
+                raise EmulatorError("INVALID_RESPONSE", "Эмулятор вернул некорректные кластерные бары")
+            self._check_cluster_answer(payload, classifier_version)
+            bars.extend(row for row in payload.get("bars") or () if isinstance(row, dict))
+            next_cursor = payload.get("next_cursor")
+            if not next_cursor:
+                return bars
+            if next_cursor == cursor:
+                raise EmulatorError("CURSOR_LOOP", f"Эмулятор вернул повторяющийся курсор кластерных баров "
+                                                   f"({instrument_id} {timeframe})")
+            cursor = next_cursor
+
+    def cluster_bars_coverage(self, *, instrument_id: str, timeframe: str, classifier_version: str,
+                              from_=None, to=None) -> dict:
+        """Покрытие кластерных баров ``GET /api/v1/cluster-bars/coverage`` на снимке прогона."""
+        params = {"instrument_id": instrument_id, "interval": timeframe, "classifier_version": classifier_version}
+        if self._snapshot_generation is not None:
+            params["snapshot_generation"] = self._snapshot_generation
+        if from_ is not None:
+            params["from"] = _bounds(from_)
+        if to is not None:
+            params["to"] = _bounds(to)
+        payload = self._get("/api/v1/cluster-bars/coverage", params)
+        if not isinstance(payload, dict):
+            raise EmulatorError("INVALID_RESPONSE", "Эмулятор вернул некорректное покрытие кластерных баров")
+        self._check_cluster_answer(payload, classifier_version)
+        return payload
+
+    def _check_cluster_answer(self, payload: dict, classifier_version: str) -> None:
+        if self._snapshot_generation is not None and payload.get("snapshot_generation") not in (
+                None, self._snapshot_generation):
+            raise EmulatorError("SNAPSHOT_MISMATCH", "Эмулятор вернул кластерные бары другого снимка")
+        if payload.get("classifier_version") not in (None, classifier_version):
+            raise EmulatorError("CLASSIFIER_MISMATCH", "Эмулятор вернул кластерные бары другой версии классификатора")
 
     def get_all_candles(
         self,

@@ -17,6 +17,22 @@
 Вердикты кластерного фильтра в `trades.sqlite3` — трассы `filter.cluster`
 в `calculations`, схема сделок не меняется.
 
+Кластерные бары ClusterSource (add-cluster-bars-feed) ядро хранит в отдельной
+базе `cluster-bars.sqlite3` (WAL, `user_version = 1`,
+`src/clusters/bars_store.py`), только при `[cluster_bars] enabled = true`:
+таблица `cluster_bar_revisions` — строка на **ревизию** бара потока
+`cluster.bars`: `event_id` (ключ идемпотентности), `secid`, `uid` (может быть
+`NULL`), `source_ticker`, `timeframe`, `open_time` (UTC), `classifier_version`,
+`revision` (`preliminary` / `final`), `published_at`, `received_at`,
+`quality_reasons` (JSON) и поля `ClusterBar` колонками (`label`, `kind`,
+`direction`, `grade`, `super`, `gap_levels`, `delta`, `poc_*`, OHLCV …);
+уникальность — (`secid`, `timeframe`, `open_time`, `classifier_version`,
+`revision`). `final` не заменяет строку `preliminary`: по `event_id` из трассы
+решения видно, что знал контур. Таблица `consumer_state` — `last_stream_id`,
+`last_read_at`, `last_pruned_at`. Строки старше `retention_days` (14 суток)
+удаляются раз в час. Процесс контура открывает файл только на чтение;
+исторический прогон его не открывает — бары берутся у эмулятора по снимку.
+
 Каноническая схема живёт в `src/trade_journal/schema.py` (текущая версия —
 `SCHEMA_VERSION = 10`). Данный файл — ER-описание той же схемы: обзорная
 карта связей и диаграммы по предметным областям с колонками и типами, а также

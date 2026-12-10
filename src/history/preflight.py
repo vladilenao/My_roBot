@@ -275,6 +275,8 @@ class PreflightReport:
     detail: list[str] = field(default_factory=list)
     boundaries: tuple[BoundaryCheck, ...] = ()
     pairs: tuple[CheckedPair, ...] = ()
+    #: Сводка кластерных баров прогона для отчёта (add-cluster-bars-feed); ``None`` — бары не нужны.
+    cluster_bars: dict | None = None
 
     @property
     def ok(self) -> bool:

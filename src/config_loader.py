@@ -28,7 +28,7 @@ from typing import Any, Mapping
 
 from src.data.ingestion_settings import SettingError, setting_names, validate_combination, validate_setting
 from src.catalog.legacy import LEGACY_ROOTS, legacy_sections
-from src.clusters.settings import ClusterSettings
+from src.clusters.settings import ClusterBarsSettings, ClusterSettings
 from src.trade_management.intraday_settings import IntradaySettings
 from src.events.types import EVENT_TYPE_NAMES
 from src.logging_setup import get_logger
@@ -92,6 +92,8 @@ _SECTIONS: dict[str, dict[str, str]] = {
     },
     # Секция целиком — одна таблица параметров кластерного фильтра.
     "clusters": {},
+    # Кластерные бары (add-cluster-bars-feed): секция целиком — одна таблица параметров.
+    "cluster_bars": {},
     "logging": {
         "service_uid": "logging_service_uid",
         "file": "logging_file",
@@ -153,6 +155,7 @@ _EXPECTED_TYPES: dict[str, type] = {
     "notifier_telegram_request_timeout": int,
     "notifier_telegram_max_transport_attempts": int,
     "clusters_params": dict,
+    "cluster_bars_params": dict,
     "logging_service_uid": str,
     "logging_file": str,
     "logging_level": str,
@@ -432,6 +435,13 @@ def _validate(flat: dict[str, Any], path: Path) -> dict[str, Any]:
                 raise ConfigError(f"{path}: [clusters] {exc}") from None
             cleaned[key] = dict(value)
             continue
+        if key == "cluster_bars_params":
+            try:
+                ClusterBarsSettings.from_config(value)
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(f"{path}: [cluster_bars] {exc}") from None
+            cleaned[key] = dict(value)
+            continue
         if key == "risk_limits":
             cleaned[key] = _validate_risk_limits(value, path)
             continue
@@ -704,6 +714,9 @@ def _parse(path: Path, inherited: Mapping[str, Any] | None = None) -> dict[str, 
             raise ConfigError(f"{path}: секция [{section}] должна быть таблицей")
         if section == "clusters":
             flat["clusters_params"] = dict(mapping)
+            continue
+        if section == "cluster_bars":
+            flat["cluster_bars_params"] = dict(mapping)
             continue
         if section == "contours":
             mapping = dict(mapping)

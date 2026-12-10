@@ -49,6 +49,8 @@ class LiveAnalysis:
         self.cadence = StatusCadence(self.settings.status_repeat_interval_secs)
         self.clearing_times = tuple(CLEARING_TIMES)
         self._clearing_checked = set()
+        # Сроки ожидания данных привязки (add-cluster-bars-feed): (привязка, инструмент) → срок.
+        self.waits = {}
 
     def _key(self, instrument, tf):
         return instrument_key(instrument), tf
@@ -198,13 +200,22 @@ class LiveAnalysis:
                    if state.publication_deadline is not None and pd.Timestamp(state.publication_deadline) > now]
         for _, tf in self.states:
             moments.append(pd.Timestamp(self.timeline.grid(tf).next_candle_close(now)))
+        moments.extend(pd.Timestamp(deadline) for deadline in self.waits.values() if pd.Timestamp(deadline) > now)
         return min(moments, default=None)
+
+    def _binding_frame(self, instrument, binding, frame):
+        hook = getattr(self.bot, "_binding_frame", None)
+        return frame if hook is None else hook(instrument, binding, frame)
+
+    def _binding_pending(self, instrument, binding, close):
+        hook = getattr(self.bot, "_binding_pending", None)
+        return None if hook is None else hook(instrument, binding, close)
 
     def _calculate(self, instrument, binding, frame):
         tf = binding.timeframe
         frame = self._analysis_frame(instrument, binding, frame)
         strategy = self.bot._strategy_cache[binding.strategy, tf]
-        ta = strategy.compute(frame)
+        ta = strategy.compute(self._binding_frame(instrument, binding, frame))
         raw = strategy.decide(ta, timeframe=tf)
         close = self.timeline.grid(tf).bar_close(frame["datetime"].iloc[-1])
         # Эффективная доступность не раньше закрытия, исходной доступности
@@ -579,6 +590,14 @@ class LiveAnalysis:
                                     key = self._key(instrument, tf)
                                     self.states[key] = replace(self.states[key], reason="", hold=barrier)
                                     break
+                            if stamp == frame["datetime"].iloc[-1]:
+                                deadline = self._binding_pending(instrument, binding, close)
+                                if deadline is not None:
+                                    # Данные привязки (кластерный бар) ещё в пути: курсор стоит,
+                                    # другие пары идут дальше, цикл проснётся к сроку.
+                                    self.waits[cursor_key] = deadline
+                                    break
+                            self.waits.pop(cursor_key, None)
                             publish = None
                             try:
                                 decision, context, _, filtered, raw = self._calculate(instrument, binding, asof)

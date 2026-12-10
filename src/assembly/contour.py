@@ -209,6 +209,7 @@ def _finish_history(
         log_rotation=log_rotation(),
         strategy_admissions=_strategy_admissions(session, storage),
         bindings=None if bindings is None else tuple(bindings),
+        cluster_bars=getattr(session, "cluster_bars", None),
     )
     write_report(
         state_dir, metrics, collect_result(storage), source=str(state_dir / DATABASE_FILE)
@@ -218,7 +219,7 @@ def _finish_history(
 
 def _run_bot(instruments, bus, runtime, data_cache, timeline, session=None, live_waiter=None,
              update_obligations=None, after_tick=None, control=None, forget=None, strategies=None,
-             poll=None, *, catalog: BindingCatalog) -> None:
+             poll=None, binding_inputs=None, *, catalog: BindingCatalog) -> None:
     # Свои словари стратегий у контура на брокере (состав привязок); иначе — все привязки справочника.
     share_strategies, future_strategies = strategies or catalog.strategies
 
@@ -272,6 +273,7 @@ def _run_bot(instruments, bus, runtime, data_cache, timeline, session=None, live
         run=session,
         poll=poll,
         catalog=catalog,
+        binding_inputs=binding_inputs,
     )
     if control is not None:
         control.start(runtime.trade_manager, _Roster(bot, runtime, data_cache, forget))
@@ -1149,6 +1151,7 @@ class TradingContour:
         self.channels: list = []
         self.bus = None
         self.runtime = None
+        self.binding_inputs = None
 
     def build(self) -> "TradingContour":
         settings, services = self.settings, self.services
@@ -1167,6 +1170,14 @@ class TradingContour:
                         triple_screen=lambda params: TripleScreenFilter(provider=htf_provider, params=params,
                                                                          depth=ANALYSIS_DEPTH))
         cluster_gate = services.cluster_gate(settings.state_dir)
+        # Кластерные бары (add-cluster-bars-feed): порт служб → колонки кадра и ожидание в живом цикле.
+        cluster_bars = getattr(services, "cluster_bars", None)
+        view = cluster_bars() if callable(cluster_bars) else None
+        if view is not None:
+            from src.clusters.bars_view import ClusterBarInputs
+            from src.config import CLUSTER_BARS_SETTINGS
+
+            self.binding_inputs = ClusterBarInputs(view, wait_secs=CLUSTER_BARS_SETTINGS.wait_secs)
         self.runtime = _build_runtime(
             settings.instruments, services.data_cache, self.bus, settings.state_dir, clock=settings.clock,
             session=settings.session, client_provider=settings.client_provider, cluster_gate=cluster_gate,
@@ -1187,7 +1198,7 @@ class TradingContour:
                  update_obligations=services.update_obligations if services.tracks_obligations else None,
                  after_tick=services.acknowledge_tick, control=self.settings.control,
                  forget=getattr(services, "forget_instrument", None), strategies=self.settings.strategies,
-                 catalog=self.settings.catalog,
+                 catalog=self.settings.catalog, binding_inputs=self.binding_inputs,
                  poll=None if self.settings.broker_trading is None else self.settings.broker_trading.poll)
 
     def finish(self) -> None:

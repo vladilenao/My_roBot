@@ -6,7 +6,7 @@ from src.assembly import core as _core
 from src.assembly.services import ContourDemand
 from src.assembly.services import _timeframes
 from src.catalog import BindingCatalog
-from src.config import CLUSTER_SETTINGS, runtime_dir
+from src.config import ANALYSIS_DEPTH, CLUSTER_BARS_SETTINGS, CLUSTER_SETTINGS, runtime_dir
 
 
 class HistoricalMarketServices:
@@ -22,6 +22,8 @@ class HistoricalMarketServices:
                  catalog: BindingCatalog) -> None:
         self.state_dir = state_dir
         self.catalog = catalog
+        self.clock = clock
+        self.client_provider = client_provider
         (self.timeline, self.market_store, self.request_budget, self.market_calendar,
          self.market_reconciler, self.data_cache) = _core._build_market_data(
             state_dir=state_dir, clock=clock, provider=client_provider, history=True,
@@ -40,6 +42,14 @@ class HistoricalMarketServices:
         store = ClusterEventStore(state_dir / FILE_NAME)
         catch_up(store, _core._cluster_redis(), stream=CLUSTER_SETTINGS.stream)
         return ClusterGate(store, cache_candles(self.data_cache), CLUSTER_SETTINGS, uid_for=self.data_cache.pair_uid)
+
+    def cluster_bars(self):
+        """Бары эмулятора на снимке прогона (add-cluster-bars-feed): ни Redis, ни базы ядра."""
+        from src.clusters.bars_view import EmulatorClusterBarsView
+
+        return EmulatorClusterBarsView(
+            self.client_provider, CLUSTER_BARS_SETTINGS.classifier_version, clock=self.clock,
+            start=self.clock.start, end=self.clock.end, depth=ANALYSIS_DEPTH, uid_for=self.data_cache.pair_uid)
 
     def serve(self, demand: ContourDemand):
         return None

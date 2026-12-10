@@ -138,6 +138,18 @@ class FeedMarketServices:
                            CLUSTER_SETTINGS, consumer=_ClusterReadClock(store), live=True,
                            uid_for=self.data_cache.pair_uid)
 
+    def cluster_bars(self):
+        """Кластерные бары ядра (add-cluster-bars-feed): файл ядра только на чтение; поток выключен — пустой порт."""
+        from src.clusters.bars_view import NoClusterBarsView, StoreClusterBarsView
+        from src.config import CLUSTER_BARS_SETTINGS as settings
+
+        if not settings.enabled:
+            return NoClusterBarsView(settings.classifier_version)
+        from src.clusters.bars_store import FILE_NAME, ClusterBarStore
+
+        store = ClusterBarStore(self.data_dir / FILE_NAME, read_only=True)
+        return StoreClusterBarsView(store, settings.classifier_version, uid_for=self.data_cache.pair_uid)
+
     def serve(self, demand: ContourDemand):
         """Спрос — строками ядру, обязательства — снимком; ожидание старта — пары и лента."""
         # Спрос прошлых запусков не должен держать пары у ядра (add-contour-membership).

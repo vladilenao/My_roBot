@@ -1,8 +1,9 @@
-"""Чтение Redis Stream ``cluster.events`` в локальное хранилище.
+"""Чтение Redis Stream ClusterSource (``cluster.events``, ``cluster.bars``) в локальное хранилище.
 
 Live: своя Consumer Group, сначала собственные неподтверждённые записи, затем
 новые; ``XACK`` только после фиксации пачки в SQLite. История: разовая
-догрузка ``XRANGE`` без группы и подтверждений.
+догрузка ``XRANGE`` событий без группы и подтверждений (только ``cluster.events``:
+кластерные бары история берёт у эмулятора, add-cluster-bars-feed).
 """
 
 from __future__ import annotations
@@ -37,11 +38,16 @@ def _entries(response) -> list[tuple[str, dict[str, str]]]:
 
 
 class ClusterEventsConsumer:
-    """Фоновый потребитель; ``start`` не блокирует торговый цикл."""
+    """Фоновый потребитель; ``start`` не блокирует торговый цикл.
+
+    Хранилище — любое с ``write(entries, received_at=…)`` и ``set_state`` (события или бары);
+    ``maintenance`` — обслуживание хранилища (чистка баров по сроку), не чаще раза в ``maintenance_secs``.
+    """
 
     def __init__(self, store: ClusterEventStore, redis_client, *, stream: str, group: str,
                  consumer: str = CONSUMER_NAME, clock: Callable[[], datetime] | None = None,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep, thread_name: str = "cluster-events",
+                 maintenance: Callable[[], object] | None = None, maintenance_secs: float = 3600.0) -> None:
         self._store = store
         self._redis = redis_client
         self._stream = stream
@@ -54,6 +60,10 @@ class ClusterEventsConsumer:
         self._last_read_at: datetime | None = None
         self._group_ready = False
         self._pending_done = False
+        self._thread_name = thread_name
+        self._maintenance = maintenance
+        self._maintenance_secs = maintenance_secs
+        self._maintained_at: float | None = None
 
     @property
     def last_read_at(self) -> datetime | None:
@@ -63,7 +73,7 @@ class ClusterEventsConsumer:
     def start(self) -> None:
         if self._thread is not None:
             return
-        self._thread = threading.Thread(target=self._run, name="cluster-events", daemon=True)
+        self._thread = threading.Thread(target=self._run, name=self._thread_name, daemon=True)
         self._thread.start()
 
     def stop(self, timeout: float = 6.0) -> None:
@@ -77,12 +87,28 @@ class ClusterEventsConsumer:
         while not self._stop.is_set():
             try:
                 self.step()
+                self.maintain()
                 pause = 1.0
             except Exception as exc:  # Redis/SQLite: торговля не останавливается
                 log.warning("Кластеры: чтение %s не удалось (%s), повтор через %.0f с",
                             self._stream, type(exc).__name__, pause)
                 self._stop.wait(pause)
                 pause = min(pause * 2, MAX_PAUSE)
+
+    def maintain(self) -> bool:
+        """Обслуживание хранилища, если пора; ошибка — предупреждение, чтение не останавливается."""
+        if self._maintenance is None:
+            return False
+        now = time.monotonic()
+        if self._maintained_at is not None and now - self._maintained_at < self._maintenance_secs:
+            return False
+        self._maintained_at = now
+        try:
+            self._maintenance()
+        except Exception as exc:  # чистка не должна мешать чтению потока
+            log.warning("Кластеры: обслуживание хранилища %s не удалось (%s)", self._stream, type(exc).__name__)
+            return False
+        return True
 
     def step(self) -> int:
         """Одна итерация: создать группу, прочитать пачку, записать, подтвердить."""

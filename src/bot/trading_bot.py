@@ -105,8 +105,12 @@ class TradingBot:
         poll=None,
         analysis_depth: int | None = None,
         catalog=None,
+        binding_inputs=None,
     ) -> None:
         self._bus = bus
+        # Дополнительные данные привязки (add-cluster-bars-feed): кадр стратегии и срок ожидания;
+        # какие данные — знает контур, который собрал крючок. ``None`` — как раньше.
+        self._binding_inputs = binding_inputs
         # Работа между тиками (add-tinvest-orders): исполнения брокера разбираются не реже опроса.
         self._poll = poll
         self._strategy_map = strategy_map
@@ -446,7 +450,7 @@ class TradingBot:
                         name, self._display_name(instrument), tf,
                     )
                     continue
-                ta = strategy.compute(frame)
+                ta = strategy.compute(self._binding_frame(instrument, assignment, frame))
                 decision = strategy.decide(ta, timeframe=tf)
                 if self._contract_lifecycle.automatic and not self._contract_lifecycle.signal_allowed(
                         instrument, frame["datetime"].iloc[-1], decision.bar_time, self._timeline.now()):
@@ -525,6 +529,18 @@ class TradingBot:
                 "%s %s | итог: %s",
                 self._display_name(instrument), tf, ", ".join(summaries),
             )
+
+    def _binding_frame(self, instrument: Instrument, assignment: Assignment, frame):
+        """Кадр стратегии привязки: дополненный крючком данных привязки или как есть."""
+        if self._binding_inputs is None:
+            return frame
+        return self._binding_inputs.enrich(instrument, assignment, frame, self._timeline.now())
+
+    def _binding_pending(self, instrument: Instrument, assignment: Assignment, close):
+        """Срок ожидания данных привязки для текущего бара (живой цикл); ``None`` — считать сейчас."""
+        if self._binding_inputs is None:
+            return None
+        return self._binding_inputs.pending(instrument, assignment, close, self._timeline.now())
 
     def _admit_candidate(self, candidate: _EntryCandidate) -> None:
         """Apply trade-manager admission after every tick candidate is known."""

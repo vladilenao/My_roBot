@@ -15,7 +15,7 @@ from src.config_loader import (
     load_config,
 )
 from src.catalog.legacy import LegacyConfig
-from src.clusters.settings import ClusterSettings
+from src.clusters.settings import ClusterBarsSettings, ClusterSettings
 from src.trade_management.intraday_settings import IntradaySettings
 from src.events.types import NOTIFICATION_EVENT_TYPES, TRADING_EVENT_TYPES
 
@@ -278,6 +278,8 @@ LEGACY_CONFIG: LegacyConfig | None = None if _LEGACY is None else LegacyConfig(P
 
 # Кластерный фильтр входа: пороги из [clusters], режим — у каждой привязки.
 CLUSTER_SETTINGS: ClusterSettings = ClusterSettings.from_config(_CONFIG.get("clusters_params") or {})
+# Кластерные бары ClusterSource (add-cluster-bars-feed): поток ядра, версия классификатора, ожидание.
+CLUSTER_BARS_SETTINGS: ClusterBarsSettings = ClusterBarsSettings.from_config(_CONFIG.get("cluster_bars_params") or {})
 
 # Значения по умолчанию для fallback (тесты, одиночный запуск).
 # При обычном запуске интерактивный выбор заменяет эти константы.

@@ -28,6 +28,7 @@ from src.config import (
     TINKOFF_TOKEN,
     DATABASE_FILE,
     CLUSTER_SETTINGS,
+    CLUSTER_BARS_SETTINGS,
     CONTOURS_DEMAND_RELEASE_SECS,
     CONTOURS_FEED_POLL_SECS,
     CONTOUR_EMULATION_TELEGRAM_CHANNEL_ENV,
@@ -198,6 +199,25 @@ def _live_cluster_gate(*, market_store, data_cache, state_dir, catalog: BindingC
     gate = ClusterGate(store, store_candles(market_store, SOURCE_TBANK, data_cache.pair_uid), CLUSTER_SETTINGS,
                        consumer=consumer, live=True, uid_for=data_cache.pair_uid)
     return gate, consumer
+
+
+def _live_cluster_bars(state_dir, uid_for):
+    """Кластерные бары ядра (add-cluster-bars-feed): хранилище, фоновый потребитель и порт; без потока — пустой порт."""
+    from src.clusters.bars_view import NoClusterBarsView, StoreClusterBarsView
+
+    settings = CLUSTER_BARS_SETTINGS
+    if not settings.enabled:
+        return NoClusterBarsView(settings.classifier_version), None
+    from src.clusters.bars_store import FILE_NAME, ClusterBarStore
+    from src.clusters.consumer import ClusterEventsConsumer
+
+    store = ClusterBarStore(state_dir / FILE_NAME, classifier_version=settings.classifier_version)
+    consumer = ClusterEventsConsumer(
+        store, _cluster_redis(), stream=settings.stream, group=settings.consumer_group, thread_name="cluster-bars",
+        maintenance=lambda: store.prune(retention_days=settings.retention_days))
+    consumer.start()
+    log.info("Кластерные бары: ядро читает поток %s группой %s", settings.stream, settings.consumer_group)
+    return StoreClusterBarsView(store, settings.classifier_version, uid_for=uid_for), consumer
 
 
 def _build_market_data(*, state_dir, clock, provider, history, timeframes, market_calendar=None):
@@ -445,6 +465,8 @@ class LiveCore:
         self._poller = None
         self._worker = None
         self._cluster_consumer = None
+        self._cluster_bars_consumer = None
+        self._cluster_bars_view = None
         self._tracks = False
         # Пульс ядра (add-contour-recovery): ставит run.py, останавливается до ожидания контура.
         self.pulse = None
@@ -546,6 +568,19 @@ class LiveCore:
                 market_store=self.market_store, data_cache=self.data_cache, state_dir=self.state_dir,
                 catalog=self.catalog)
 
+    def start_cluster_bars(self) -> None:
+        """Читатель Redis кластерных баров — у ядра, только при ``[cluster_bars] enabled`` (add-cluster-bars-feed)."""
+        if getattr(self, "_cluster_bars_view", None) is None:
+            uid_for = getattr(self.data_cache, "pair_uid", None)
+            from src.clusters.bars_view import card_uid
+
+            self._cluster_bars_view, self._cluster_bars_consumer = _live_cluster_bars(
+                self.state_dir, uid_for if callable(uid_for) else card_uid)
+
+    def cluster_bars(self):
+        self.start_cluster_bars()
+        return self._cluster_bars_view
+
     def run_contour(self, instruments, *, kind: str, control=None, source: str = "", command: str = "",
                     core_state=None, next_launch=None, resolve=None, process_factory=None,
                     poll_secs: float = 1.0, recovery=None, composer=None) -> int:
@@ -579,6 +614,7 @@ class LiveCore:
         poller._worker = self._worker
         poller.start()
         self.start_clusters()
+        self.start_cluster_bars()
         if waiter is not None:
             waiter()
         if composer is not None:
@@ -897,6 +933,8 @@ class LiveCore:
                 poller.close()
         if self._cluster_consumer is not None:
             self._cluster_consumer.stop()
+        if getattr(self, "_cluster_bars_consumer", None) is not None:
+            self._cluster_bars_consumer.stop()
         if self.export_server is not None:
             self.export_server.close()
         # Общее подключение к брокеру (fix-broker-channel-reuse): после поллера вызовов нет.

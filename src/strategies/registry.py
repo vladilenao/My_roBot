@@ -77,6 +77,11 @@ def strategy_capabilities(name: str) -> frozenset[str]:
     return frozenset(strategy_about(name).capabilities)
 
 
+def strategy_needs(name: str) -> frozenset[str]:
+    """Потребности стратегии в данных сверх свечей — из её ``ABOUT.needs`` (add-cluster-bars-feed)."""
+    return frozenset(strategy_about(name).needs)
+
+
 def default_config(name: str) -> StrategyConfig | None:
     """Конфигурация стратегии по умолчанию — ``DEFAULT_CONFIG`` модуля её класса (индикаторы и окно)."""
     module = importlib.import_module(_known(name).__module__)

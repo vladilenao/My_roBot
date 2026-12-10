@@ -1354,6 +1354,8 @@ def _launch(
     if report.notes:
         print(report.message())
     session.set_boundary_checks(report.boundaries)
+    # Сводка кластерных баров — в отчёт прогона (add-cluster-bars-feed).
+    session.cluster_bars = getattr(report, "cluster_bars", None)
     if selection is None:
         _preload_history_schedule(market_calendar, selection, instruments, session)
 
@@ -1450,8 +1452,40 @@ def _history_check(instruments, *, session, clock, client_provider, state_dir=No
             coverage=_source_coverage(client_provider),
             calendar_expectation=calendar_expectation,
         )
+    report = _with_cluster_bars(report, instruments, selection, session, client_provider)
     return _HistoryCheck(selection, instruments, market_calendar, report,
                          None if report.ok else report.message())
+
+
+def _with_cluster_bars(report, instruments, selection, session, client_provider):
+    """Покрытие кластерных баров у пар, которым они нужны (add-cluster-bars-feed): проблемы, заметки, сводка."""
+    from dataclasses import replace as _replace
+
+    from src.config import CLUSTER_BARS_SETTINGS
+    from src.history.cluster_bars_check import check_cluster_bars, cluster_bar_targets
+
+    start = report.start or session.start
+    targets = cluster_bar_targets(instruments, *_catalog().strategies, start=start, end=session.end,
+                                  selection=selection)
+    if not targets:
+        return report
+    client_context = getattr(client_provider, "client_context", None)
+
+    def coverage(*, instrument_id, timeframe, classifier_version, start, end):
+        if client_context is None:
+            raise EmulatorError("UNSUPPORTED", "источник не отдаёт кластерные бары")
+        with client_context() as client:
+            probe = getattr(client, "cluster_bars_coverage", None)
+            if probe is None:
+                raise EmulatorError("UNSUPPORTED", "источник не отдаёт кластерные бары")
+            return probe(instrument_id=instrument_id, timeframe=timeframe, classifier_version=classifier_version,
+                         from_=start, to=end)
+
+    problems, notes, summary = check_cluster_bars(
+        targets, coverage, classifier_version=CLUSTER_BARS_SETTINGS.classifier_version,
+        snapshot_generation=getattr(client_provider, "snapshot_generation", None))
+    return _replace(report, problems=tuple(report.problems) + problems, notes=tuple(report.notes) + notes,
+                    cluster_bars=summary)
 
 
 def _history_preflight(request, provider, catalog: BindingCatalog | None = None) -> PreflightOutcome:

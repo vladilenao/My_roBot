@@ -173,6 +173,8 @@ class RunMetrics:
     strategy_admissions: tuple[StrategyAdmission, ...] = ()
     #: Связки, по которым торговал прогон (add-history-preflight-api); ``None`` — не собраны.
     bindings: tuple[dict, ...] | None = None
+    #: Кластерные бары прогона (add-cluster-bars-feed): версия, снимок, покрытие пар; ``None`` — не нужны.
+    cluster_bars: dict | None = None
 
 
 @dataclass
@@ -257,6 +259,7 @@ def _lines(metrics: RunMetrics, result: RunResult, source: str) -> list[str]:
     )
     if sync.reason:
         head.append(f"Причина неподтверждения: {sync.reason}")
+    head.extend(_cluster_bar_lines(metrics.cluster_bars))
     schedule = metrics.calendar_schedule
     if schedule is not None:
         snapshot = (
@@ -358,6 +361,19 @@ def _lines(metrics: RunMetrics, result: RunResult, source: str) -> list[str]:
     ) + ["", f"База журнала: {source}"]
 
 
+def _cluster_bar_lines(summary: dict | None) -> list[str]:
+    """Строки отчёта о кластерных барах прогона (add-cluster-bars-feed): версия и покрытие пар."""
+    if not summary:
+        return []
+    lines = [f"Кластерные бары: {summary.get('classifier_version')}"]
+    for pair in summary.get("pairs") or ():
+        final = pair.get("final_through") or "нет"
+        lines.append(f"  {pair.get('instrument')} {pair.get('timeframe')}: баров {pair.get('count')}, "
+                     f"final до {final}, preliminary {pair.get('preliminary')}, "
+                     f"качество не ok {pair.get('quality_not_ok')}, NONE {pair.get('labels_none')}")
+    return lines
+
+
 def _admission_lines(rows) -> list[str]:
     if not rows:
         return []
@@ -444,6 +460,8 @@ def write_report(
         payload["strategy_admissions"] = [row.to_json() for row in metrics.strategy_admissions]
     if metrics.bindings is not None:
         payload["bindings"] = [dict(row) for row in metrics.bindings]
+    if metrics.cluster_bars is not None:
+        payload["cluster_bars"] = metrics.cluster_bars
     txt_path.write_text(
         "\n".join(_lines(metrics, result, origin)) + "\n", encoding="utf-8"
     )

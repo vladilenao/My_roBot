@@ -22,6 +22,11 @@ STRATEGY_CAPABILITIES: Mapping[str, str] = {
     "pattern_context": "ориентиры фигуры A, B, C, D",
 }
 
+# Потребность стратегии (add-cluster-bars-feed) — данные сверх свечей брокера, которые нужны ей самой.
+STRATEGY_NEEDS: Mapping[str, str] = {
+    "cluster_bars": "кластерные бары ClusterSource",
+}
+
 
 @dataclass(frozen=True)
 class PartAbout:
@@ -51,6 +56,8 @@ class StrategyAbout:
     details: str
     window: int | None = None
     capabilities: frozenset[str] = field(default_factory=frozenset)
+    # Данные сверх свечей, нужные стратегии (``STRATEGY_NEEDS``); не путать с ``capabilities``.
+    needs: frozenset[str] = field(default_factory=frozenset)
 
     def problems(self) -> list[str]:
         found = [f"пустое поле {key}" for key in ("title", "summary", "details") if not _text(getattr(self, key))]
@@ -62,6 +69,9 @@ class StrategyAbout:
         unknown = sorted(set(self.capabilities) - set(STRATEGY_CAPABILITIES))
         if unknown:
             found.append(f"неизвестные возможности {unknown}; допустимые: {', '.join(STRATEGY_CAPABILITIES)}")
+        unknown_needs = sorted(set(self.needs) - set(STRATEGY_NEEDS))
+        if unknown_needs:
+            found.append(f"неизвестные потребности {unknown_needs}; допустимые: {', '.join(STRATEGY_NEEDS)}")
         return found
 
 
