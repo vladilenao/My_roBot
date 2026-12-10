@@ -13,7 +13,7 @@ from typing import Iterable, Sequence
 
 from src.clusters.settings import CLUSTER_MODES_ABOUT, MODES
 from src.decision.filters import FILTER_TYPES, filter_about, filter_defaults, filter_refusal
-from src.part_about import STRATEGY_CAPABILITIES, STYLES
+from src.part_about import STRATEGY_CAPABILITIES, STRATEGY_NEEDS, STYLES
 
 
 def _capabilities(names: Iterable[str]) -> list[dict]:
@@ -27,7 +27,7 @@ def _choice(available_reason: str | None) -> dict:
 
 def strategy_entry(name: str) -> dict:
     """Стратегия входа для витрины: описание, индикаторы, окно, возможности и выходы с доступностью."""
-    from src.strategies.registry import default_config, strategy_about, strategy_window
+    from src.strategies.registry import default_config, strategy_about, strategy_parameters, strategy_window
     from src.trade_management.profiles.registry import exit_refusal, profile_names
 
     about = strategy_about(name)
@@ -38,6 +38,9 @@ def strategy_entry(name: str) -> dict:
     return {"name": name, "title": about.title, "style": about.style, "summary": about.summary,
             "details": about.details, "window": strategy_window(name), "indicators": indicators,
             "capabilities": _capabilities(about.capabilities),
+            "entry": about.entry,
+            "needs": [{"name": need, "title": title} for need, title in STRATEGY_NEEDS.items() if need in about.needs],
+            "parameters": [] if strategy_parameters(name) is None else strategy_parameters(name).payload(),
             "exits": [{"type": exit_type, **_choice(exit_refusal(exit_type, name))} for exit_type in profile_names()]}
 
 
@@ -88,12 +91,23 @@ def part_options(choice: Choice, *, profiles: Sequence, bindings: Sequence, time
     ``profiles`` — профили справочника (``StoredProfile``), ``bindings`` — привязки (``StoredBinding``). Значения
     ``choice`` уже проверены (известны). ``duplicates`` — привязки (``StoredBinding``) с тем же составом.
     """
-    from src.catalog.validation import FILTER, MANAGEMENT
+    from src.catalog.validation import CLUSTERS_IN_STRATEGY, FILTER, MANAGEMENT, STRATEGY
+    from src.strategies.registry import strategy_needs
     from src.trade_management.profiles.registry import exit_refusal, get_profile_definition
 
     active = [item for item in profiles if item.status == "active"]
     filters = [item for item in active if item.kind == FILTER]
     managements = [item for item in active if item.kind == MANAGEMENT]
+    strategy_profiles = [item for item in active if item.kind == STRATEGY]
+    cluster_strategy = choice.strategy is not None and "cluster_bars" in strategy_needs(choice.strategy)
+
+    def cluster_reason(mode: str) -> str | None:
+        return CLUSTERS_IN_STRATEGY if cluster_strategy and mode != "off" else None
+
+    def strategy_profile_reason(item) -> str | None:
+        if choice.strategy is None or item.profile_type == choice.strategy:
+            return None
+        return f"Профиль для стратегии {item.profile_type}."
     chosen_filter = next((item for item in filters if item.name == choice.filter), None)
 
     def tf_reason(timeframe: str) -> str | None:
@@ -120,7 +134,10 @@ def part_options(choice: Choice, *, profiles: Sequence, bindings: Sequence, time
         "timeframes": [{"timeframe": timeframe, **_choice(tf_reason(timeframe))} for timeframe in timeframes],
         "filters": [{"name": item.name, "type": item.profile_type, "title": filter_about(item.profile_type).title,
                      **_choice(filter_reason(item))} for item in filters],
-        "clusters": [{"mode": mode, "title": CLUSTER_MODES_ABOUT[mode].title, **_choice(None)} for mode in MODES],
+        "clusters": [{"mode": mode, "title": CLUSTER_MODES_ABOUT[mode].title, **_choice(cluster_reason(mode))}
+                     for mode in MODES],
+        "strategy_profiles": [{"name": item.name, "type": item.profile_type, **_choice(strategy_profile_reason(item))}
+                              for item in strategy_profiles],
         "management": [{"name": item.name, "type": item.profile_type,
                         "title": get_profile_definition(item.profile_type).about.title,
                         **_choice(exit_reason(item))} for item in managements],

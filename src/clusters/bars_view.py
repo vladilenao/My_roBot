@@ -207,6 +207,46 @@ class ClusterBarInputs:
         self.view = view
         self._wait = timedelta(seconds=wait_secs)
         self._needs = needs
+        # Параметры стратегии привязки (add-cluster-reversal-strategy): срок ожидания ``cluster_bar_wait_secs``.
+        self._parameters: Callable[[object], Mapping | None] = lambda binding: None
+        # Сигнальные свечи без кластерного бара по привязкам (отчёт прогона) и серия таких свечей подряд (журнал).
+        self.missing: dict[str, int] = {}
+        self.missing_candidates: dict[str, int] = {}
+        self._last_bar: dict[str, datetime] = {}
+        self._streak: dict[str, int] = {}
+
+    def bind_parameters(self, parameters: Callable[[object], Mapping | None]) -> None:
+        """Источник параметров стратегии привязки — снимок справочника бота (подхватывает правку на ходу)."""
+        self._parameters = parameters
+
+    def wait_for(self, binding) -> timedelta:
+        """Срок ожидания бара привязки: ``cluster_bar_wait_secs`` профиля стратегии, иначе ``[cluster_bars]``."""
+        try:
+            parameters = self._parameters(binding) or {}
+        except Exception:  # noqa: BLE001 — сбой источника параметров не мешает ждать по настройке
+            parameters = {}
+        value = parameters.get("cluster_bar_wait_secs")
+        return self._wait if value is None else timedelta(seconds=int(value))
+
+    def note_candidate(self, binding) -> None:
+        """Пропуск ``cluster_bar_missing`` при сложившейся серии (стратегия выдала ``skip``)."""
+        self.missing_candidates[binding.id] = self.missing_candidates.get(binding.id, 0) + 1
+
+    def _note_last(self, instrument, binding, moment: datetime, bar: ClusterBar | None) -> None:
+        """Учёт сигнальной свечи: нет бара — счётчик и ``WARNING`` в начале серии, бар снова есть — ``INFO``."""
+        if self._last_bar.get(binding.id) == moment:
+            return
+        self._last_bar[binding.id] = moment
+        name = getattr(instrument, "short_name", None) or "контракт не указан"
+        if bar is None:
+            self.missing[binding.id] = self.missing.get(binding.id, 0) + 1
+            self._streak[binding.id] = self._streak.get(binding.id, 0) + 1
+            if self._streak[binding.id] == 1:
+                log.warning("Кластерного бара нет: %s %s, привязка %s — входа по свече нет (cluster_bar_missing)",
+                            name, binding.timeframe, binding.id)
+        elif self._streak.get(binding.id):
+            log.info("Кластерные бары снова есть: %s %s, привязка %s — свечей без бара подряд: %d", name,
+                     binding.timeframe, binding.id, self._streak.pop(binding.id))
 
     def needed(self, binding) -> bool:
         return needs_cluster_bars(binding, self._needs)
@@ -229,6 +269,8 @@ class ClusterBarInputs:
             bars = {moment: bar for moment, bar in bars.items() if bar.close_time <= horizon}
         enriched = frame.copy()
         matched = [bars.get(moment) for moment in opens]
+        if opens:
+            self._note_last(instrument, binding, opens[-1], matched[-1])
         for column in COLUMNS:
             enriched[column] = pd.Series([_cell(bar, column) for bar in matched], index=enriched.index, dtype=object)
         return enriched
@@ -236,11 +278,13 @@ class ClusterBarInputs:
     def pending(self, instrument, binding, close, now):
         """Срок ожидания бара текущей свечи или ``None`` — ждать нечего (design 6)."""
         timeframe = binding.timeframe
-        if (not self._wait or not getattr(self.view, "streaming", False) or timeframe not in TIMEFRAMES
-                or not self.needed(binding)):
+        if not getattr(self.view, "streaming", False) or timeframe not in TIMEFRAMES or not self.needed(binding):
+            return None
+        wait = self.wait_for(binding)
+        if not wait:
             return None
         closed = utc(close)
-        deadline = closed + self._wait
+        deadline = closed + wait
         if utc(now) >= deadline:
             return None
         try:

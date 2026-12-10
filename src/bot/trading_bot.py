@@ -111,6 +111,10 @@ class TradingBot:
         # Дополнительные данные привязки (add-cluster-bars-feed): кадр стратегии и срок ожидания;
         # какие данные — знает контур, который собрал крючок. ``None`` — как раньше.
         self._binding_inputs = binding_inputs
+        # Крючку — параметры стратегии привязки из снимка справочника (срок ожидания бара, КБ6).
+        bind = getattr(binding_inputs, "bind_parameters", None)
+        if callable(bind):
+            bind(self._strategy_parameters)
         # Работа между тиками (add-tinvest-orders): исполнения брокера разбираются не реже опроса.
         self._poll = poll
         self._strategy_map = strategy_map
@@ -358,7 +362,7 @@ class TradingBot:
     def _binding_minimum(self, assignment: Assignment) -> int:
         """Минимум допуска привязки на её ТФ — тот же, что у живого анализа."""
         if assignment.id not in self._binding_minimums:
-            strategy = self._strategy_cache.get((assignment.strategy, assignment.timeframe))
+            strategy = self._strategy_for(assignment)
             self._binding_minimums[assignment.id] = 0 if strategy is None else binding_requirements(
                 assignment, strategy, self.management_profiles, self.triple_screens,
                 tuple(TIMEFRAMES))[assignment.timeframe]
@@ -443,7 +447,7 @@ class TradingBot:
         for assignment in assignments:
             name = assignment.strategy
             try:
-                strategy = self._strategy_cache.get((name, tf))
+                strategy = self._strategy_for(assignment)
                 if strategy is None:
                     log.warning(
                         "Стратегия '%s' не построена для %s (%s) — пропускаем.",
@@ -452,6 +456,7 @@ class TradingBot:
                     continue
                 ta = strategy.compute(self._binding_frame(instrument, assignment, frame))
                 decision = strategy.decide(ta, timeframe=tf)
+                self._note_skip(assignment, decision)
                 if self._contract_lifecycle.automatic and not self._contract_lifecycle.signal_allowed(
                         instrument, frame["datetime"].iloc[-1], decision.bar_time, self._timeline.now()):
                     continue
@@ -830,6 +835,8 @@ class TradingBot:
         привязок. Кэши изменённых привязок сбрасывает ``forget_bindings``."""
         self.management_profiles = catalog.management_profiles()
         self.triple_screens = catalog.triple_screens()
+        # Профили стратегий (add-cluster-reversal-strategy): имя → (стратегия, параметры, ревизия).
+        self.strategy_profiles = catalog.strategy_profiles()
 
     def forget_bindings(self, ids) -> None:
         """Новая ревизия справочника (add-binding-catalog-edit): требования привязок пересчитываются заново."""
@@ -901,13 +908,43 @@ class TradingBot:
             *self._future_strategies.values(),
         ):
             for assignment in items:
-                key = (assignment.strategy, assignment.timeframe)
+                key = self._strategy_key(assignment)
                 if key not in cache and assignment.strategy in self._strategy_map:
+                    parameters = self._strategy_parameters(assignment)
+                    extra = {} if parameters is None else {"parameters": parameters}
                     cache[key] = self._strategy_factory(
                         assignment.strategy,
                         config=self._strategy_map[assignment.strategy],
+                        **extra,
                     )
         return cache
+
+    def _note_skip(self, assignment: Assignment, decision) -> None:
+        """Пропуск стратегии (``cluster_bar_missing`` при сложившейся серии) — в счётчик крючка данных привязки."""
+        if getattr(decision, "skip", None) is None:
+            return
+        note = getattr(self._binding_inputs, "note_candidate", None)
+        if callable(note):
+            note(assignment)
+
+    def _strategy_parameters(self, assignment: Assignment) -> dict | None:
+        """Параметры стратегии привязки из её профиля стратегии; профиля нет — ``None`` (значения по умолчанию)."""
+        name = getattr(assignment, "strategy_profile", None)
+        found = None if name is None else getattr(self, "strategy_profiles", {}).get(name)
+        return None if found is None else found[1]
+
+    def _strategy_key(self, assignment: Assignment) -> tuple:
+        """Ключ экземпляра стратегии: (стратегия, ТФ) и, если есть профиль стратегии, его имя и ревизия —
+        привязки с разными параметрами не делят экземпляр (add-cluster-reversal-strategy)."""
+        name = getattr(assignment, "strategy_profile", None)
+        if name is None:
+            return assignment.strategy, assignment.timeframe
+        found = getattr(self, "strategy_profiles", {}).get(name)
+        return assignment.strategy, assignment.timeframe, name, None if found is None else found[2]
+
+    def _strategy_for(self, assignment: Assignment):
+        """Экземпляр стратегии привязки (``None`` — стратегии нет в карте)."""
+        return self._strategy_cache.get(self._strategy_key(assignment))
 
     # ── диагностика ──
     def _maybe_heartbeat(self) -> None:

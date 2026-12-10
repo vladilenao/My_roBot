@@ -19,12 +19,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from src.catalog.model import FILTER, FUTURE, MANAGEMENT, SHARE, BindingCatalog, CatalogInstrument, CatalogProfile
+from src.catalog.model import (FILTER, FUTURE, MANAGEMENT, SHARE, STRATEGY, BindingCatalog, CatalogInstrument,
+                               CatalogProfile)
 from src.catalog.validation import CatalogError, check_profile, validate_catalog
 from src.strategies.contracts import Assignment
 
 FORMAT = "my-robot.binding-catalog"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+# Версия 1 — до профилей стратегий (add-cluster-reversal-strategy); читается: привязке стратегии с параметрами
+# подставляется профиль с именем стратегии.
+READABLE_VERSIONS = (1, 2)
 # Стартовый набор новой установки — рядом с ``default.toml`` (в сборке — ``sys._MEIPASS``).
 STARTER_FILENAME = "default-catalog.json"
 
@@ -33,12 +37,13 @@ INSTRUMENT_STATUSES = (ACTIVE, ARCHIVED)
 BINDING_STATUSES = (DRAFT, ACTIVE, ARCHIVED)
 PROFILE_STATUSES = (ACTIVE, ARCHIVED)
 INSTRUMENT_TYPES = (SHARE, FUTURE)
-PROFILE_KINDS = (MANAGEMENT, FILTER)
+PROFILE_KINDS = (MANAGEMENT, FILTER, STRATEGY)
 
 _TOP_KEYS = {"format", "schema_version", "revision", "exported_at", "robot_version", "profiles", "instruments"}
 _PROFILE_KEYS = {"kind", "name", "type", "parameters", "status", "revision"}
 _INSTRUMENT_KEYS = {"type", "key", "timeframe", "status", "bindings"}
-_BINDING_KEYS = {"id", "strategy", "timeframe", "management", "filter", "priority", "clusters", "status", "revision"}
+_BINDING_KEYS = {"id", "strategy", "timeframe", "management", "filter", "priority", "clusters", "status", "revision",
+                 "strategy_profile"}
 
 
 @dataclass(frozen=True)
@@ -66,10 +71,11 @@ class DocBinding:
     clusters: str
     status: str = ACTIVE
     revision: int = 1
+    strategy_profile: str | None = None
 
     def assignment(self) -> Assignment:
         return Assignment(self.binding_id, self.strategy, self.management, self.filter_profile, self.priority,
-                          timeframe=self.timeframe, clusters=self.clusters)
+                          timeframe=self.timeframe, clusters=self.clusters, strategy_profile=self.strategy_profile)
 
 
 @dataclass(frozen=True)
@@ -130,7 +136,8 @@ def export_document(state, instruments: Sequence, bindings: Sequence, profiles: 
                          "status": item.status,
                          "bindings": [{"id": row.binding_id, "strategy": row.strategy, "timeframe": row.timeframe,
                                        "management": row.management, "filter": row.filter_profile,
-                                       "priority": row.priority, "clusters": row.clusters, "status": row.status,
+                                       "priority": row.priority, "clusters": row.clusters,
+                                       "strategy_profile": row.strategy_profile, "status": row.status,
                                        "revision": row.revision}
                                       for row in own.get((item.instrument_type, item.key), ())]}
                         for item in instruments],
@@ -149,13 +156,23 @@ def document_payload(document: CatalogDocument) -> dict:
                          "status": item.status,
                          "bindings": [{"id": row.binding_id, "strategy": row.strategy, "timeframe": row.timeframe,
                                        "management": row.management, "filter": row.filter_profile,
-                                       "priority": row.priority, "clusters": row.clusters, "status": row.status,
+                                       "priority": row.priority, "clusters": row.clusters,
+                                       "strategy_profile": row.strategy_profile, "status": row.status,
                                        "revision": row.revision} for row in item.bindings]}
                         for item in document.instruments],
     }
 
 
 # --- разбор ---------------------------------------------------------------------
+def default_strategy_profile(strategy: str) -> str | None:
+    """Профиль стратегии привязки без поля ``strategy_profile``: имя стратегии, если у неё есть параметры."""
+    from src.strategies.registry import strategy_names, strategy_parameters
+
+    if strategy in strategy_names() and strategy_parameters(strategy) is not None:
+        return strategy
+    return None
+
+
 def _fail(where: str, text: str) -> CatalogError:
     return CatalogError(f"Файл справочника: {where} — {text}")
 
@@ -206,9 +223,9 @@ def parse_document(payload: Any) -> CatalogDocument:
     version = top["schema_version"]
     if isinstance(version, bool) or not isinstance(version, int):
         raise _fail("schema_version", "целое число")
-    if version != SCHEMA_VERSION:
+    if version not in READABLE_VERSIONS:
         raise CatalogError(f"Файл справочника формата версии {version} не поддерживается: эта версия робота "
-                           f"читает версию {SCHEMA_VERSION}")
+                           f"читает версии {', '.join(map(str, READABLE_VERSIONS))}")
     revision = _integer(top.get("revision"), "revision", minimum=0, optional=True)
     exported_at = _text(top.get("exported_at"), "exported_at", optional=True)
     robot_version = _text(top.get("robot_version"), "robot_version", optional=True)
@@ -254,14 +271,18 @@ def parse_document(payload: Any) -> CatalogDocument:
             if binding_id in seen_ids:
                 raise _fail(f"{spot}.id", f"id привязки {binding_id!r} повторяется")
             seen_ids.add(binding_id)
-            bindings.append(DocBinding(binding_id, _text(row["strategy"], f"{spot}.strategy"),
+            strategy = _text(row["strategy"], f"{spot}.strategy")
+            strategy_profile = (_text(row["strategy_profile"], f"{spot}.strategy_profile", optional=True)
+                                if "strategy_profile" in row else default_strategy_profile(strategy))
+            bindings.append(DocBinding(binding_id, strategy,
                                        _text(row["timeframe"], f"{spot}.timeframe"),
                                        _text(row["management"], f"{spot}.management"),
                                        _text(row["filter"], f"{spot}.filter"),
                                        _integer(row.get("priority", 0), f"{spot}.priority"),
                                        _text(row.get("clusters", "off"), f"{spot}.clusters"),
                                        _choice(row["status"], f"{spot}.status", BINDING_STATUSES),
-                                       _integer(row.get("revision", 1), f"{spot}.revision", minimum=1)))
+                                       _integer(row.get("revision", 1), f"{spot}.revision", minimum=1),
+                                       strategy_profile))
         instruments.append(DocInstrument(kind, key, timeframe, _choice(item["status"], f"{where}.status",
                                                                        INSTRUMENT_STATUSES), tuple(bindings)))
     return CatalogDocument(tuple(profiles), tuple(instruments), revision, exported_at, robot_version, version)

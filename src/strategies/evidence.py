@@ -92,6 +92,10 @@ class SignalEvidence:
 def signal_trace(decision, *, assignment_id: str | None, signal_id: str | None) -> CalculationTrace | None:
     """Трасса сигнала стратегии со ссылками; ``None`` — у решения нет доказательства."""
     evidence = getattr(decision, "evidence", None)
+    skip = getattr(decision, "skip", None)
+    if evidence is None and skip is not None:
+        # Пропуск (add-cluster-reversal-strategy): сигнал был возможен, но не состоялся без внешних данных.
+        evidence = skip.evidence
     if evidence is None:
         return None
     side = getattr(decision.signal_type, "value", str(decision.signal_type))
@@ -118,8 +122,8 @@ def signal_trace(decision, *, assignment_id: str | None, signal_id: str | None) 
         steps=tuple(steps),
         rounding=(Rounding("no rounding", result, result),),
         result=result,
-        outcome=TraceOutcome.ACCEPTED,
-        reason=SIGNAL_TRACE_REASON,
+        outcome=TraceOutcome.ACCEPTED if skip is None or decision.evidence is not None else TraceOutcome.REJECTED,
+        reason=SIGNAL_TRACE_REASON if skip is None or decision.evidence is not None else skip.reason,
         links=links,
     )
 

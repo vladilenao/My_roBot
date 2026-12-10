@@ -59,8 +59,22 @@ def unknown_bindings(ids, catalog) -> list[tuple[str, str]]:
     """Отказы ``(id, причина)`` для привязок, которых нет среди активных; у карточек текущей ревизии справочника
     (``LiveCards``) — причина по статусу: черновик, архив, нет в справочнике (add-binding-catalog-edit)."""
     why = getattr(catalog, "reason", None)
-    return [(item, (why(item) if why is not None else None) or "Привязки нет в конфигурации.")
-            for item in ids if item not in catalog]
+    refused = [(item, (why(item) if why is not None else None) or "Привязки нет в конфигурации.")
+               for item in ids if item not in catalog]
+    return refused + [(item, STOP_ENTRY_REFUSAL) for item in ids if item in catalog and _stop_entry(catalog[item])]
+
+
+# Контур на брокере стоп-вход пока не ставит (add-cluster-reversal-strategy): такую привязку в состав не включить.
+STOP_ENTRY_REFUSAL = "Вход стоп-заявкой на брокере пока не поддерживается."
+
+
+def _stop_entry(card) -> bool:
+    from src.strategies.registry import strategy_entry
+
+    try:
+        return strategy_entry(str(card.get("strategy"))) == "stop"
+    except (ValueError, AttributeError):
+        return False
 
 
 def emulation_traded(card: dict, emulation_members) -> bool:

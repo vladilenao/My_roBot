@@ -62,7 +62,7 @@ def _profile_validate(kind):
 def test_starter_document_is_the_former_bundled_defaults():
     document = starter_document()
     assert starter_path() == ROOT / STARTER_FILENAME
-    assert (len(document.instruments), len(document.bindings()), len(document.profiles)) == (23, 88, 7)
+    assert (len(document.instruments), len(document.bindings()), len(document.profiles)) == (23, 88, 8)
     assert {item.status for item in document.profiles} == {"active"}
     assert {binding.status for _, binding in document.bindings()} == {"active"}
     catalog = document_catalog(document, timeframes=tuple(TIMEFRAMES), where=STARTER_FILENAME)
@@ -239,7 +239,7 @@ def test_new_instrument_key_must_be_canonical(tmp_path):
 
 @pytest.mark.parametrize("change, message", [
     (lambda doc: doc.update(format="other"), "format — ожидается 'my-robot.binding-catalog'"),
-    (lambda doc: doc.update(schema_version=2), "формата версии 2 не поддерживается"),
+    (lambda doc: doc.update(schema_version=3), "формата версии 3 не поддерживается"),
     (lambda doc: doc.update(extra=1), r"файл — незнакомые ключи \['extra'\]"),
     (lambda doc: doc["instruments"][0]["bindings"][0].update(priority="x"), r"instruments\[0\]\.bindings\[0\]\.priority"),
     (lambda doc: doc["instruments"][1]["bindings"].append(doc["instruments"][0]["bindings"][0]), "повторяется"),

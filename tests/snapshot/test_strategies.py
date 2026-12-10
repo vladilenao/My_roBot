@@ -10,6 +10,7 @@ from src.strategies.harmonic_abcd_strategy import DEFAULT_CONFIG as HARMONIC_ABC
 from src.strategies.ma_cloud_rsi_macd_strategy import (
     DEFAULT_CONFIG as MA_CLOUD_RSI_MACD_CONFIG,
 )
+from src.strategies.cluster_reversal_strategy import DEFAULT_CONFIG as CLUSTER_REVERSAL_CONFIG
 from tests.snapshot import helper
 
 STRATEGY_CONFIGS = {
@@ -17,6 +18,7 @@ STRATEGY_CONFIGS = {
     "flat_triangle": FLAT_TRIANGLE_CONFIG,
     "harmonic_abcd": HARMONIC_ABCD_CONFIG,
     "ma_cloud_rsi_macd": MA_CLOUD_RSI_MACD_CONFIG,
+    "cluster_reversal": CLUSTER_REVERSAL_CONFIG,
 }
 
 

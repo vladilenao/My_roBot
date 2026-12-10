@@ -190,7 +190,7 @@ def test_changes_paging(view):
     earlier = payload["_links"]["earlier"]["href"]
     assert earlier == f"/api/v1/catalog/changes?limit=3&before={payload['items'][-1]['id']}"
     rest, _ = _get(view, views.CATALOG_CHANGES, before=str(payload["items"][-1]["id"]))
-    assert len(rest["items"]) == 1 + 4 + 4 + 7 - 3 and "earlier" not in rest["_links"]   # + 7 профилей конфигурации
+    assert len(rest["items"]) == 1 + 4 + 4 + 8 - 3 and "earlier" not in rest["_links"]   # + 8 профилей конфигурации
     assert [item["entity_id"] for item in _get(view, views.CATALOG_CHANGES, instrument="future:NG")[0]["items"]] == [
         "future:NG"]
     for query in ({"limit": "0"}, {"limit": "1001"}, {"before": "x"}, {"binding": "a", "instrument": "b"}):

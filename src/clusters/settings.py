@@ -107,6 +107,9 @@ class ClusterBarsSettings:
     classifier_version: str = "bars-v1"
     wait_secs: int = 20
     retention_days: int = 14
+    # ТФ, для которых ClusterSource строит бары (add-cluster-reversal-strategy): допустимые ТФ привязок стратегий
+    # с потребностью ``cluster_bars``. ClusterSource свой список не отдаёт — робот держит его в настройках.
+    timeframes: tuple[str, ...] = ("5m", "15m", "1h")
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -121,6 +124,12 @@ class ClusterBarsSettings:
             value = getattr(self, key)
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise ValueError(f"{key} должен быть целым числом от {low} до {high}, получено {value!r}")
+        allowed = ("1m", "5m", "15m", "1h")
+        timeframes = self.timeframes
+        if (not isinstance(timeframes, (list, tuple)) or not timeframes or len(set(timeframes)) != len(timeframes)
+                or any(item not in allowed for item in timeframes)):
+            raise ValueError(f"timeframes — непустой список без повторов из {', '.join(allowed)}")
+        object.__setattr__(self, "timeframes", tuple(timeframes))
 
     @classmethod
     def from_config(cls, section: Mapping[str, Any]) -> ClusterBarsSettings:

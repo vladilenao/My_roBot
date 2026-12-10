@@ -129,20 +129,20 @@ def test_import_into_k3_database_rebuilds_journal(tmp_path):
     path = store.path
     with sqlite3.connect(path) as conn:          # база К3: без профилей, журнал без их сущностей
         conn.execute("DROP TABLE catalog_profiles")
-        conn.execute("DELETE FROM catalog_changes WHERE entity IN ('management', 'filter')")
+        conn.execute("DELETE FROM catalog_changes WHERE entity IN ('management', 'filter', 'strategy')")
         sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='catalog_changes'").fetchone()[0]
         conn.execute("DROP INDEX catalog_changes_entity")
         conn.execute("ALTER TABLE catalog_changes RENAME TO old")
-        conn.execute(sql.replace(", 'management', 'filter'", ""))
+        conn.execute(sql.replace(", 'management', 'filter', 'strategy'", ""))
         conn.execute("INSERT INTO catalog_changes SELECT * FROM old")
         conn.execute("DROP TABLE old")
     assert read_snapshot(path).profiles == ()
     rows = len(CatalogStore(path).changes(limit=1000))
     CoreStateStore(path)                         # перестройка журнала при открытии
     outcome = CatalogStore(path).import_catalog(SMALL, source="robot.toml")
-    assert (outcome.imported, outcome.revision, outcome.profiles) == (False, 2, 7)
+    assert (outcome.imported, outcome.revision, outcome.profiles) == (False, 2, 8)
     changes = CatalogStore(path).changes(limit=1000)
-    assert len(changes) == rows + 1 + 7 and changes[0]["message"] == "Импорт профилей из конфигурации robot.toml"
+    assert len(changes) == rows + 1 + 8 and changes[0]["message"] == "Импорт профилей из конфигурации robot.toml"
     snapshot = read_snapshot(path)
     assert snapshot.revision == 2 and snapshot.management_profiles() == TRADE_MANAGEMENT_PROFILES
     assert snapshot.profiles == BINDING_CATALOG.profiles
@@ -222,7 +222,8 @@ def test_profiles_resource(env):
     _check(payload, {"$ref": "#/components/schemas/CatalogProfileList"})
     assert [(item["kind"], item["name"]) for item in payload["items"]] == [
         ("management", "levels_rr"), ("management", "atr_trend"), ("management", "ma_cloud"),
-        ("management", "pattern_targets"), ("filter", "raw"), ("filter", "basic_levels"), ("filter", "triple_screen")]
+        ("management", "pattern_targets"), ("filter", "raw"), ("filter", "basic_levels"), ("filter", "triple_screen"),
+        ("strategy", "cluster_reversal")]
     levels = payload["items"][0]
     assert levels["counts"] == {"draft": 0, "active": 4, "archived": 0} and "type" not in levels["parameters"]
     assert [item["name"] for item in levels["_actions"]] == ["edit", "copy"]
@@ -235,7 +236,8 @@ def test_profiles_resource(env):
                                                          "future-si-levels"]
     assert card["changes"][0]["entity"] == "management" and card["changes"][0]["source"] == "config"
     summary, _ = env.view.get(views.CATALOG, {})
-    assert summary["profiles"] == {"management": {"active": 4, "archived": 0}, "filter": {"active": 3, "archived": 0}}
+    assert summary["profiles"] == {"management": {"active": 4, "archived": 0}, "filter": {"active": 3, "archived": 0},
+                                  "strategy": {"active": 1, "archived": 0}}
     binding, _ = env.view.get(views.CATALOG_BINDINGS + "/future-ng-macd", {})
     assert binding["_links"]["filter"] == {"href": views.CATALOG_PROFILES + "/filter/triple_screen"}
     filtered, _ = env.view.get(views.CATALOG_BINDINGS, {"filter": ["raw"]})

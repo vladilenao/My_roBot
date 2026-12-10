@@ -171,10 +171,16 @@ def shared_planning_rules(method):
     def planned(self, context: PlanningContext) -> TradePlan | ProfileResult:
         result = method(self, context)
         if isinstance(result, TradePlan):
+            entry = getattr(context.signal, "entry", None)
+            if entry is not None:
+                # Стоп-вход стратегии (add-cluster-reversal-strategy): тип и срок заявки — из условия события.
+                expires = entry.valid_until.to_pydatetime() if hasattr(entry.valid_until, "to_pydatetime") \
+                    else entry.valid_until
+                result = replace(result, entry_order_type=EntryOrderType.STOP, entry_expires_at=expires)
             if context.market.get("algorithm_version") == CURRENT_ALGORITHM:
                 result = replace(
                     result, algorithm_version=CURRENT_ALGORITHM,
-                    entry_order_type=EntryOrderType.LIMIT,
+                    entry_order_type=EntryOrderType.STOP if entry is not None else EntryOrderType.LIMIT,
                     cost_snapshot=CostSnapshot.from_market(context.market),
                     admission_snapshot=context.market.get("admission_snapshot", {}),
                     price_step=_market_decimal(context.market, "price_step"),

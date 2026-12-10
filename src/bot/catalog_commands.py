@@ -23,9 +23,12 @@ from src.catalog.validation import (PROFILE_KINDS, CatalogError, check_binding_i
                                     check_profile_name, checked_timeframe, validate_binding)
 from src.strategies.contracts import DEFAULT_FILTER_PROFILE
 
-CREATE_FIELDS = {"id", "instrument", "strategy", "timeframe", "management", "filter", "priority", "clusters", "status"}
+CREATE_FIELDS = {"id", "instrument", "strategy", "timeframe", "management", "filter", "priority", "clusters", "status",
+                 "strategy_profile"}
 SETTING_FIELDS = {"management": "management", "filter": "filter_profile", "priority": "priority",
-                  "clusters": "clusters"}
+                  "clusters": "clusters", "strategy_profile": "strategy_profile"}
+# Настройки, которые можно обнулить (``null``): профиль стратегии у стратегии без параметров.
+NULLABLE_SETTINGS = {"strategy_profile"}
 BASE_FIELDS = {"instrument", "strategy", "timeframe", "id"}
 
 STATUS_CODES = {NOT_FOUND: HTTPStatus.NOT_FOUND, CATALOG_INVALID: HTTPStatus.UNPROCESSABLE_ENTITY,
@@ -103,7 +106,8 @@ class CatalogCommands:
                  profiles: Mapping[str, Mapping[str, Any]] | None = None, triple_screen_multiplier: int | None = None,
                  check_instrument: Callable[[str, str], dict] | None = None,
                  notices: Callable[[Any], list[str]] = lambda assignment: [],
-                 strategies: frozenset[str] | None = None, filters: frozenset[str] | None = None) -> None:
+                 strategies: frozenset[str] | None = None, filters: frozenset[str] | None = None,
+                 activation: Callable[[Any, str, str], str | None] | None = None) -> None:
         self._store = store
         self._live = live
         self._view = view
@@ -116,6 +120,8 @@ class CatalogCommands:
         self._notices = notices
         self._strategies = strategies
         self._filters = filters
+        # Проверка перевода привязки в active по данным ядра (add-cluster-reversal-strategy): причина отказа или None.
+        self._activation = activation
         view.commands = self
 
     # --- вход ------------------------------------------------------------------
@@ -194,7 +200,26 @@ class CatalogCommands:
                          profiles=catalog.management_profiles() if self._profiles is None else self._profiles,
                          triple_screen_multiplier=catalog.multipliers() if self._multiplier is None
                          else self._multiplier,
-                         filters=frozenset(catalog.filter_profiles()) if self._filters is None else self._filters)
+                         filters=frozenset(catalog.filter_profiles()) if self._filters is None else self._filters,
+                         strategy_profiles={name: item[0] for name, item in catalog.strategy_profiles().items()})
+
+    def _activate(self, assignment, instrument_type: str, key: str) -> None:
+        """Перевод в active: данные, без которых привязка не может торговать (кластерные бары ядра)."""
+        if self._activation is None:
+            return
+        reason = self._activation(assignment, instrument_type, key)
+        if reason:
+            raise CatalogRefused(CATALOG_INVALID, reason)
+
+    def _default_strategy_profile(self, strategy: str | None) -> str | None:
+        """Профиль стратегии по умолчанию: с именем стратегии, если у неё есть параметры и такой профиль есть."""
+        from src.catalog.document import default_strategy_profile
+
+        name = None if strategy is None else default_strategy_profile(strategy)
+        if name is None:
+            return None
+        known = {item.name for item in self._store.profiles() if item.kind == "strategy"}
+        return name if name in known else None
 
     def _notices_for(self, row) -> list[str]:
         return list(self._notices(row.assignment())) if row.status == ACTIVE else []
@@ -265,6 +290,12 @@ class CatalogCommands:
         management = pick("management", "management", None)
         same_base = source is not None and instrument == (source.instrument_type, source.instrument_key) \
             and strategy == source.strategy
+        if "strategy_profile" in body:
+            strategy_profile = _string(body, "strategy_profile")
+        elif source is not None and strategy == source.strategy:
+            strategy_profile = source.strategy_profile
+        else:
+            strategy_profile = self._default_strategy_profile(strategy)
         timeframe = _string(body, "timeframe") if "timeframe" in body else \
             (source.timeframe if same_base or (source is not None and "instrument" not in body) else None)
         write = self._store.create_binding(
@@ -272,7 +303,8 @@ class CatalogCommands:
             management=management, filter_profile=pick("filter", "filter_profile", DEFAULT_FILTER_PROFILE),
             priority=pick("priority", "priority", 0), clusters=pick("clusters", "clusters", "off"), status=status,
             binding_id=binding_id, default_timeframe=self._default_timeframe, validate=self._validate,
-            expected=expected, message=None if source is None else f"Копия привязки {source.binding_id}")
+            expected=expected, message=None if source is None else f"Копия привязки {source.binding_id}",
+            strategy_profile=strategy_profile, activate=self._activate)
         return self._binding_reply(HTTPStatus.CREATED, write, self._notices_for(write.item))
 
     def copy_binding(self, binding_id: str, body, expected):
@@ -292,7 +324,8 @@ class CatalogCommands:
         changes = {}
         for key, field in SETTING_FIELDS.items():
             if key in body:
-                changes[field] = _priority(body) if key == "priority" else _string(body, key, optional=False)
+                changes[field] = _priority(body) if key == "priority" else _string(
+                    body, key, optional=key in NULLABLE_SETTINGS)
         if not changes:
             raise _bad(f"Нечего менять: передайте хотя бы одно из {', '.join(SETTING_FIELDS)}.")
         write = self._store.update_binding(binding_id, changes, validate=self._validate,
@@ -307,7 +340,7 @@ class CatalogCommands:
         if status == DRAFT:
             self._refuse_in_use(binding_id, DEACTIVATE)
         write = self._store.set_binding_status(binding_id, status, validate=self._validate,
-                                               guard=self._status_guard, expected=expected)
+                                               guard=self._status_guard, expected=expected, activate=self._activate)
         return self._binding_reply(HTTPStatus.OK, write, self._notices_for(write.item) if write.changed else [])
 
     def archive_binding(self, binding_id: str, body, expected):
@@ -474,7 +507,7 @@ class CatalogCommands:
     @staticmethod
     def _kind(kind) -> str:
         if kind not in PROFILE_KINDS:
-            raise CatalogRefused(NOT_FOUND, f"Вид профиля {kind!r}: management или filter.")
+            raise CatalogRefused(NOT_FOUND, f"Вид профиля {kind!r}: management, filter или strategy.")
         return kind
 
     @staticmethod
@@ -499,7 +532,7 @@ class CatalogCommands:
         body = _object(body, {"kind", "name", "type", "parameters"}, required=("kind", "name", "type"))
         kind = body["kind"]
         if kind not in PROFILE_KINDS:
-            raise _bad("kind — management или filter.")
+            raise _bad("kind — management, filter или strategy.")
         name = check_profile_name(body["name"], kind)
         profile_type = _string(body, "type", optional=False)
         parameters = self._parameters(body)
@@ -547,7 +580,7 @@ class CatalogCommands:
     def _profile_row(self, kind: str, name: str):
         found = next((item for item in self._store.profiles() if (item.kind, item.name) == (kind, name)), None)
         if found is None:
-            title = "Профиля управления" if kind == MANAGEMENT else "Фильтра"
+            title = {MANAGEMENT: "Профиля управления", "strategy": "Профиля стратегии"}.get(kind, "Фильтра")
             raise CatalogRefused(NOT_FOUND, f"{title} {name!r} нет в справочнике.")
         return found
 

@@ -207,7 +207,9 @@ def test_emulator_view_without_uid_is_missing():
 
 # ── потребность стратегии ──
 def test_current_strategies_need_nothing():
-    assert all(strategy_needs(name) == frozenset() for name in strategy_names())
+    # Кластерные бары нужны только cluster_reversal (add-cluster-reversal-strategy).
+    assert all(strategy_needs(name) == frozenset() for name in strategy_names() if name != "cluster_reversal")
+    assert strategy_needs("cluster_reversal") == frozenset({"cluster_bars"})
 
 
 def test_unknown_need_is_rejected():

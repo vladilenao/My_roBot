@@ -186,18 +186,24 @@ class CatalogUpdate:
         if before is None or after is None:
             return []
         refs = {(kind, name) for kind, name, old in (("management", after.management, before.management),
-                                                     ("filter", after.filter_profile, before.filter_profile))
-                if name == old}
+                                                     ("filter", after.filter_profile, before.filter_profile),
+                                                     ("strategy", after.strategy_profile, before.strategy_profile))
+                if name == old and name is not None}
         return [item for item in self.changes if (item.get("entity"), item.get("entity_id")) in refs]
 
 
 def profiled_bindings(before: BindingCatalog, after: BindingCatalog) -> frozenset[str]:
-    """Привязки обоих снимков с тем же ``id`` и настройками, у которых изменился профиль управления или фильтр
-    (тип, параметры или ревизия профиля; add-binding-catalog-profiles)."""
+    """Привязки обоих снимков с тем же ``id`` и настройками, у которых изменился профиль управления, фильтр или
+    профиль стратегии (тип, параметры или ревизия профиля; add-binding-catalog-profiles,
+    add-cluster-reversal-strategy)."""
     old, new = before.index(), after.index()
     touched = set()
     for key in old.keys() & new.keys():
-        if old[key] == new[key] and before.binding_profiles(old[key][2]) != after.binding_profiles(new[key][2]):
+        binding_before, binding_after = old[key][2], new[key][2]
+        strategy_before = before.profile("strategy", binding_before.strategy_profile or "")
+        strategy_after = after.profile("strategy", binding_after.strategy_profile or "")
+        if old[key] == new[key] and (before.binding_profiles(binding_before) != after.binding_profiles(binding_after)
+                                     or strategy_before != strategy_after):
             touched.add(key)
     return frozenset(touched)
 

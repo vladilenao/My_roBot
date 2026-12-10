@@ -585,6 +585,7 @@ class CatalogView:
         return {"id": item.binding_id, "instrument": {"type": item.instrument_type, "key": item.instrument_key},
                 "strategy": item.strategy, "timeframe": item.timeframe, "filter": item.filter_profile,
                 "management": item.management, "priority": item.priority, "clusters": item.clusters,
+                "strategy_profile": item.strategy_profile,
                 "status": item.status, "revision": item.revision, "catalog_revision": item.catalog_revision,
                 "created_at": item.created_at, "updated_at": item.updated_at,
                 "trades_in": [contour for contour, info in where.items() if info["member"] == ACTIVE],
@@ -593,6 +594,8 @@ class CatalogView:
                                       instrument=instrument_href(item.instrument_type, item.instrument_key),
                                       management=profile_href(MANAGEMENT, item.management),
                                       filter=profile_href(FILTER, item.filter_profile),
+                                      **({} if item.strategy_profile is None else {
+                                          "strategy_profile": profile_href("strategy", item.strategy_profile)}),
                                       changes=_href(views.CATALOG_CHANGES, binding=item.binding_id),
                                       stats=binding_href(item.binding_id) + "/stats",
                                       signals=binding_href(item.binding_id) + "/signals"),

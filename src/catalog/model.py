@@ -9,7 +9,7 @@ from src.strategies.contracts import Assignment
 
 SHARE, FUTURE = "share", "future"
 # Виды профилей справочника (add-binding-catalog-profiles): управление сделкой и фильтр сигналов.
-MANAGEMENT, FILTER = "management", "filter"
+MANAGEMENT, FILTER, STRATEGY = "management", "filter", "strategy"
 
 
 def instrument_assignments(instrument, share_strategies: Mapping, future_strategies: Mapping):
@@ -135,6 +135,17 @@ class BindingCatalog:
         return {item.name: (item.profile_type, _plain(item.parameters))
                 for item in self.profile_list() if item.kind == FILTER}
 
+    def strategy_profiles(self) -> dict[str, tuple[str, dict, int]]:
+        """Профили стратегий (add-cluster-reversal-strategy): имя → (стратегия, параметры, ревизия профиля)."""
+        return {item.name: (item.profile_type, _plain(item.parameters), item.revision)
+                for item in self.profile_list() if item.kind == STRATEGY}
+
+    def strategy_parameters_for(self, binding: Assignment) -> dict | None:
+        """Параметры стратегии привязки из её профиля; профиля нет или не указан — ``None``."""
+        name = getattr(binding, "strategy_profile", None)
+        found = None if name is None else self.strategy_profiles().get(name)
+        return None if found is None else found[1]
+
     def triple_screens(self) -> dict:
         """Фильтры типа ``triple_screen``: имя → ``TripleScreenParams``."""
         from src.decision.filters.triple_screen import TripleScreenParams
@@ -220,12 +231,13 @@ def binding_payload(binding: Assignment) -> dict:
     """Все поля привязки в JSON: снимок прогона истории, журнал справочника, ответы API."""
     return {"id": binding.id, "strategy": str(binding.strategy), "management": binding.management,
             "filter": binding.filter_profile, "priority": binding.priority, "timeframe": binding.timeframe,
-            "clusters": binding.clusters}
+            "clusters": binding.clusters, "strategy_profile": binding.strategy_profile}
 
 
 def binding_from_payload(payload: Mapping) -> Assignment:
     return Assignment(payload["id"], payload["strategy"], payload["management"], payload["filter"],
-                      int(payload["priority"]), timeframe=payload["timeframe"], clusters=payload["clusters"])
+                      int(payload["priority"]), timeframe=payload["timeframe"], clusters=payload["clusters"],
+                      strategy_profile=payload.get("strategy_profile"))
 
 
 def catalog_payload(catalog: BindingCatalog) -> dict:

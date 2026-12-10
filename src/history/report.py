@@ -365,12 +365,16 @@ def _cluster_bar_lines(summary: dict | None) -> list[str]:
     """Строки отчёта о кластерных барах прогона (add-cluster-bars-feed): версия и покрытие пар."""
     if not summary:
         return []
-    lines = [f"Кластерные бары: {summary.get('classifier_version')}"]
+    lines = [f"Кластерные бары: {summary.get('classifier_version') or 'версия не указана'}"]
     for pair in summary.get("pairs") or ():
         final = pair.get("final_through") or "нет"
         lines.append(f"  {pair.get('instrument')} {pair.get('timeframe')}: баров {pair.get('count')}, "
                      f"final до {final}, preliminary {pair.get('preliminary')}, "
                      f"качество не ok {pair.get('quality_not_ok')}, NONE {pair.get('labels_none')}")
+    for item in summary.get("bindings") or ():
+        if item.get("missing_decisions") or item.get("missing_candidates"):
+            lines.append(f"  {item.get('binding')}: свечей без кластерного бара {item.get('missing_decisions')}, "
+                         f"из них при сложившейся серии {item.get('missing_candidates')}")
     return lines
 
 

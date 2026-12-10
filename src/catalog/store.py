@@ -19,8 +19,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from src.catalog.model import (FILTER, FUTURE, MANAGEMENT, SHARE, BindingCatalog, CatalogInstrument, CatalogProfile,
-                               binding_payload)
+from src.catalog.model import (FILTER, FUTURE, MANAGEMENT, SHARE, STRATEGY, BindingCatalog, CatalogInstrument,
+                               CatalogProfile, binding_payload)
 from src.catalog.validation import PROFILE_KINDS, CatalogError, validate_catalog
 from src.strategies.contracts import Assignment
 
@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS catalog_bindings (
     priority INTEGER NOT NULL,
     clusters TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('draft', 'active', 'archived')),
+    strategy_profile TEXT,
     position INTEGER NOT NULL,
     revision INTEGER NOT NULL CHECK(revision >= 1),
     catalog_revision INTEGER NOT NULL,
@@ -77,7 +78,7 @@ CREATE TABLE IF NOT EXISTS catalog_changes (
     catalog_revision INTEGER NOT NULL,
     changed_at TEXT NOT NULL,
     action TEXT NOT NULL CHECK(action IN ('import', 'create', 'update', 'status')),
-    entity TEXT NOT NULL CHECK(entity IN ('catalog', 'instrument', 'binding', 'management', 'filter')),
+    entity TEXT NOT NULL CHECK(entity IN ('catalog', 'instrument', 'binding', 'management', 'filter', 'strategy')),
     entity_id TEXT NOT NULL,
     before_json TEXT,
     after_json TEXT,
@@ -86,7 +87,7 @@ CREATE TABLE IF NOT EXISTS catalog_changes (
 );
 CREATE INDEX IF NOT EXISTS catalog_changes_entity ON catalog_changes(entity, entity_id, change_id);
 CREATE TABLE IF NOT EXISTS catalog_profiles (
-    profile_kind TEXT NOT NULL CHECK(profile_kind IN ('management', 'filter')),
+    profile_kind TEXT NOT NULL CHECK(profile_kind IN ('management', 'filter', 'strategy')),
     name TEXT NOT NULL,
     profile_type TEXT NOT NULL,
     parameters_json TEXT NOT NULL,
@@ -102,6 +103,10 @@ CREATE TABLE IF NOT EXISTS catalog_profiles (
 # Журнал К1–К3 не знает сущностей профилей: CHECK в SQLite не меняется на месте (add-binding-catalog-profiles).
 _CHANGES_COLUMNS = ("change_id, catalog_revision, changed_at, action, entity, entity_id, before_json, after_json, "
                     "source, message")
+_PROFILE_COLUMNS = ("profile_kind, name, profile_type, parameters_json, status, position, revision, catalog_revision, "
+                    "created_at, updated_at")
+# Колонка привязки, которой она ссылается на профиль своего вида (add-cluster-reversal-strategy: и ``strategy``).
+PROFILE_COLUMNS = {MANAGEMENT: "management", FILTER: "filter_profile", STRATEGY: "strategy_profile"}
 PROFILE_STATUSES = ("active", "archived")
 
 
@@ -158,22 +163,41 @@ class LoadResult:
     applied: bool
 
 
+def _rebuild(conn, table: str, columns: str, index: str | None) -> None:
+    """Таблица с CHECK прежней версии — заново по ``SCHEMA``, строки как есть (CHECK в SQLite на месте не меняется)."""
+    if index is not None:
+        conn.execute(f"DROP INDEX IF EXISTS {index}")
+    conn.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
+    create = SCHEMA[SCHEMA.index(f"CREATE TABLE IF NOT EXISTS {table}"):]
+    conn.execute(create[:create.index(");") + 2])
+    conn.execute(f"INSERT INTO {table}({columns}) SELECT {columns} FROM {table}_old")
+    conn.execute(f"DROP TABLE {table}_old")
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     """Таблицы справочника в открытой базе ядра; повторный вызов ничего не меняет.
 
-    Журнал базы К1–К3 перестраивается одной транзакцией: новые сущности ``management``/``filter``, строки как есть.
+    Базы прежних версий перестраиваются одной транзакцией, строки как есть: журнал К1–К3 — новые сущности
+    ``management``/``filter``; журнал и профили до КБ6 — вид ``strategy``; привязки — колонка ``strategy_profile``.
     """
-    found = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='catalog_changes'").fetchone()
-    if found is not None and "'management'" not in found[0]:
+    def table_sql(name: str) -> str | None:
+        found = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+        return None if found is None else found[0]
+
+    changes, profiles, bindings = table_sql("catalog_changes"), table_sql("catalog_profiles"), \
+        table_sql("catalog_bindings")
+    stale_changes = changes is not None and "'strategy'" not in changes
+    stale_profiles = profiles is not None and "'strategy'" not in profiles
+    stale_bindings = bindings is not None and "strategy_profile" not in bindings
+    if stale_changes or stale_profiles or stale_bindings:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            conn.execute("DROP INDEX IF EXISTS catalog_changes_entity")
-            conn.execute("ALTER TABLE catalog_changes RENAME TO catalog_changes_k3")
-            create = SCHEMA[SCHEMA.index("CREATE TABLE IF NOT EXISTS catalog_changes"):]
-            conn.execute(create[:create.index(");") + 2])
-            conn.execute(f"INSERT INTO catalog_changes({_CHANGES_COLUMNS}) SELECT {_CHANGES_COLUMNS} "
-                         "FROM catalog_changes_k3")
-            conn.execute("DROP TABLE catalog_changes_k3")
+            if stale_changes:
+                _rebuild(conn, "catalog_changes", _CHANGES_COLUMNS, "catalog_changes_entity")
+            if stale_profiles:
+                _rebuild(conn, "catalog_profiles", _PROFILE_COLUMNS, None)
+            if stale_bindings:
+                conn.execute("ALTER TABLE catalog_bindings ADD COLUMN strategy_profile TEXT")
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
@@ -187,13 +211,14 @@ def _now() -> str:
 
 # --- тексты журнала правок (add-binding-catalog-edit) -----------------------------
 SETTING_TITLES = {"management": "управление", "filter_profile": "фильтр", "priority": "приоритет",
-                  "clusters": "кластеры"}
+                  "clusters": "кластеры", "strategy_profile": "параметры стратегии"}
 STATUS_MESSAGES = {DRAFT: "Привязка снята в черновик", ACTIVE: "Привязка активна", ARCHIVED: "Привязка в архиве"}
 
 
 def setting_changes(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[str]:
     """«фильтр basic_levels → raw» по полям настроек; принимает и ``StoredBinding``-поля, и JSON журнала."""
-    keys = {"management": "management", "filter_profile": "filter", "priority": "priority", "clusters": "clusters"}
+    keys = {"management": "management", "filter_profile": "filter", "priority": "priority", "clusters": "clusters",
+            "strategy_profile": "strategy_profile"}
     lines = []
     for field, key in keys.items():
         old, new = before.get(key, before.get(field)), after.get(key, after.get(field))
@@ -262,10 +287,11 @@ class StoredBinding:
     catalog_revision: int
     created_at: str
     updated_at: str
+    strategy_profile: str | None = None
 
     def assignment(self) -> Assignment:
         return Assignment(self.binding_id, self.strategy, self.management, self.filter_profile, self.priority,
-                          timeframe=self.timeframe, clusters=self.clusters)
+                          timeframe=self.timeframe, clusters=self.clusters, strategy_profile=self.strategy_profile)
 
     def payload(self) -> dict:
         """Состояние привязки в журнале изменений: инструмент, все поля, статус."""
@@ -282,7 +308,7 @@ class StoredBinding:
         """Карточка привязки в форме ``binding_cards``: инструмент, тип, стратегия, управление, фильтр, ТФ."""
         return {"id": self.binding_id, "instrument": self.instrument_key, "instrument_type": self.instrument_type,
                 "strategy": self.strategy, "management": self.management, "filter": self.filter_profile,
-                "timeframe": self.timeframe}
+                "timeframe": self.timeframe, "strategy_profile": self.strategy_profile}
 
 
 @dataclass(frozen=True)
@@ -329,7 +355,15 @@ def parameter_changes(before: Mapping[str, Any], after: Mapping[str, Any]) -> li
     return lines
 
 
-PROFILE_TITLES = {MANAGEMENT: "профиль управления", FILTER: "фильтр"}
+PROFILE_TITLES = {MANAGEMENT: "профиль управления", FILTER: "фильтр", STRATEGY: "профиль стратегии"}
+
+
+def binding_profile_refs(row) -> list[tuple[str, str]]:
+    """Профили привязки ``(вид, имя)``: управление, фильтр и профиль стратегии, если он указан."""
+    refs = [(MANAGEMENT, row.management), (FILTER, row.filter_profile)]
+    if getattr(row, "strategy_profile", None) is not None:
+        refs.append((STRATEGY, row.strategy_profile))
+    return refs
 
 
 @dataclass(frozen=True)
@@ -358,7 +392,8 @@ def _binding(row) -> StoredBinding:
     return StoredBinding(row["binding_id"], row["instrument_type"], row["instrument_key"], row["strategy"],
                          row["timeframe"], row["management"], row["filter_profile"], int(row["priority"]),
                          row["clusters"], row["status"], int(row["position"]), int(row["revision"]),
-                         int(row["catalog_revision"]), row["created_at"], row["updated_at"])
+                         int(row["catalog_revision"]), row["created_at"], row["updated_at"],
+                         row["strategy_profile"] if "strategy_profile" in row.keys() else None)
 
 
 def _profile(row) -> StoredProfile:
@@ -367,7 +402,8 @@ def _profile(row) -> StoredProfile:
                          row["created_at"], row["updated_at"])
 
 
-_PROFILES = "SELECT * FROM catalog_profiles ORDER BY profile_kind DESC, position, name"
+_PROFILES = ("SELECT * FROM catalog_profiles ORDER BY CASE profile_kind WHEN 'management' THEN 0 "
+             "WHEN 'filter' THEN 1 ELSE 2 END, position, name")
 
 
 def _profile_rows(conn) -> list[StoredProfile] | None:
@@ -436,7 +472,7 @@ def _put_profile(conn, row: StoredProfile) -> None:
 
 def profile_users(conn, kind: str, name: str) -> list[tuple[str, str]]:
     """Неархивные привязки, которые ссылаются на профиль: ``(id, статус)`` в порядке справочника."""
-    column = "management" if kind == MANAGEMENT else "filter_profile"
+    column = PROFILE_COLUMNS[kind]
     rows = conn.execute(f"SELECT b.binding_id, b.status FROM catalog_bindings b JOIN catalog_instruments i "
                         f"ON i.instrument_type = b.instrument_type AND i.instrument_key = b.instrument_key "
                         f"WHERE b.{column} = ? AND b.status != ? ORDER BY i.position, b.position, b.binding_id",
@@ -492,6 +528,18 @@ class CatalogStore:
                 state = _state(conn.execute("SELECT * FROM catalog_state WHERE id=1").fetchone())
                 if state is not None:
                     counts = self._counts(conn)
+                    kinds = {row[0] for row in conn.execute("SELECT DISTINCT profile_kind FROM catalog_profiles")}
+                    strategies = tuple(item for item in catalog.profiles if item.kind == STRATEGY)
+                    if counts[2] and STRATEGY not in kinds and strategies:
+                        # База до КБ6: профилей стратегий нет — их импорт отдельной ревизией (как профилей К4).
+                        revision, now = state.revision + 1, _now()
+                        profiles = self._import_profiles(conn, BindingCatalog(profiles=strategies), revision, now)
+                        conn.execute("UPDATE catalog_state SET revision=?, updated_at=? WHERE id=1", (revision, now))
+                        self._log(conn, revision, IMPORT, CATALOG_ENTITY, CATALOG_ENTITY, None,
+                                  {"source": source, "profiles": profiles}, SOURCE_CONFIG, now,
+                                  f"Импорт профилей стратегий из {source}")
+                        conn.commit()
+                        return ImportOutcome(False, revision, counts[0], counts[1], profiles)
                     if counts[2] or not catalog.profiles:
                         conn.rollback()
                         return ImportOutcome(False, state.revision, counts[0], counts[1])
@@ -518,7 +566,7 @@ class CatalogStore:
                         row = StoredBinding(binding.id, item.instrument_type, item.key, str(binding.strategy),
                                             binding.timeframe, binding.management, binding.filter_profile,
                                             int(binding.priority), binding.clusters, ACTIVE, order, 1, revision,
-                                            now, now)
+                                            now, now, binding.strategy_profile)
                         self._put_binding(conn, row)
                         self._log(conn, revision, CREATE, "binding", row.binding_id, None, row.payload(),
                                   SOURCE_CONFIG, now)
@@ -550,10 +598,10 @@ class CatalogStore:
     def _put_binding(conn, row: StoredBinding) -> None:
         conn.execute("""INSERT INTO catalog_bindings(binding_id,instrument_type,instrument_key,strategy,timeframe,
             management,filter_profile,priority,clusters,status,position,revision,catalog_revision,created_at,
-            updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            updated_at,strategy_profile) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                      (row.binding_id, row.instrument_type, row.instrument_key, row.strategy, row.timeframe,
                       row.management, row.filter_profile, row.priority, row.clusters, row.status, row.position,
-                      row.revision, row.catalog_revision, row.created_at, row.updated_at))
+                      row.revision, row.catalog_revision, row.created_at, row.updated_at, row.strategy_profile))
 
     @staticmethod
     def _log(conn, revision, action, entity, entity_id, before, after, source, at, message=None) -> None:
@@ -656,7 +704,8 @@ class CatalogStore:
     def create_binding(self, *, instrument_type: str, key: str, strategy: str, timeframe: str | None,
                        management: str, filter_profile: str, priority: int, clusters: str, status: str,
                        binding_id: str | None, default_timeframe: str, validate: Validate,
-                       expected: int | None = None, message: str | None = None) -> CatalogWrite:
+                       expected: int | None = None, message: str | None = None,
+                       strategy_profile: str | None = None, activate: Validate | None = None) -> CatalogWrite:
         """Новая привязка ``draft``/``active`` на инструменте ``active``: ТФ — заданный, иначе инструмента, иначе
         общий; ``id`` — заданный (уникален навсегда), иначе от сервера. ``validate`` — проверка привязки целиком."""
         if status not in (DRAFT, ACTIVE):
@@ -676,9 +725,11 @@ class CatalogStore:
                                    "instrument_key=?", (instrument_type, key)).fetchone()[0]
             row = StoredBinding(binding_id, instrument_type, key, strategy, timeframe, management, filter_profile,
                                 priority, clusters, status, (last if last is not None else -1) + 1, 1, tx.revision,
-                                tx.now, tx.now)
+                                tx.now, tx.now, strategy_profile)
             tx.check_profiles(row)          # «в архиве» понятнее, чем «неизвестный профиль» проверки снимка
             validate(row.assignment())
+            if status == ACTIVE and activate is not None:
+                activate(row.assignment(), instrument_type, key)
             tx.put_binding(row)
             tx.log(CREATE, "binding", binding_id, None, row.journal(), message or "Привязка создана")
         return CatalogWrite(row, tx.revision, True)
@@ -709,7 +760,8 @@ class CatalogStore:
         return CatalogWrite(row, tx.revision, tx.logged)
 
     def set_binding_status(self, binding_id: str, status: str, *, validate: Validate | None = None,
-                           guard: Guard | None = None, expected: int | None = None) -> CatalogWrite:
+                           guard: Guard | None = None, expected: int | None = None,
+                           activate: Validate | None = None) -> CatalogWrite:
         """``draft`` ↔ ``active`` и архив; из архива не возвращается. ``guard`` — состав контуров в транзакции."""
         if status not in BINDING_STATUSES:
             raise CatalogRefused(CATALOG_INVALID, f"Статус привязки {status!r}: draft, active или archived.")
@@ -728,6 +780,8 @@ class CatalogStore:
                     tx.check_profiles(row)
                     if validate is not None:
                         validate(row.assignment())
+                    if activate is not None:
+                        activate(row.assignment(), row.instrument_type, row.instrument_key)
                 elif guard is not None:
                     guard(tx.conn, row, "archive" if status == ARCHIVED else "deactivate")
                 return_row = replace(row, status=status, revision=row.revision + 1, catalog_revision=tx.revision,
@@ -1024,7 +1078,7 @@ class CatalogWrite:
 
 
 # Настройки привязки — меняются ревизией; основа (инструмент, стратегия, ТФ) — нет.
-SETTINGS = ("management", "filter_profile", "priority", "clusters")
+SETTINGS = ("management", "filter_profile", "priority", "clusters", "strategy_profile")
 # Проверка привязки и проверка состава контуров внутри транзакции записи (design.md решения 2–3).
 Validate = Callable[[Assignment], None]
 Guard = Callable[[Any, Any, str], None]
@@ -1087,7 +1141,7 @@ class CatalogWriter:
         проверки (база до импорта профилей)."""
         if self.conn.execute("SELECT 1 FROM catalog_profiles LIMIT 1").fetchone() is None:
             return
-        for kind, name in ((MANAGEMENT, row.management), (FILTER, row.filter_profile)):
+        for kind, name in binding_profile_refs(row):
             found = self.conn.execute("SELECT status FROM catalog_profiles WHERE profile_kind=? AND name=?",
                                       (kind, name)).fetchone()
             title = PROFILE_TITLES[kind].capitalize()
@@ -1107,14 +1161,14 @@ class CatalogWriter:
     def put_binding(self, row: StoredBinding) -> None:
         self.conn.execute("""INSERT INTO catalog_bindings(binding_id,instrument_type,instrument_key,strategy,timeframe,
             management,filter_profile,priority,clusters,status,position,revision,catalog_revision,created_at,
-            updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            updated_at,strategy_profile) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(binding_id) DO UPDATE SET management=excluded.management,
             filter_profile=excluded.filter_profile, priority=excluded.priority, clusters=excluded.clusters,
             status=excluded.status, revision=excluded.revision, catalog_revision=excluded.catalog_revision,
-            updated_at=excluded.updated_at""",
+            updated_at=excluded.updated_at, strategy_profile=excluded.strategy_profile""",
                           (row.binding_id, row.instrument_type, row.instrument_key, row.strategy, row.timeframe,
                            row.management, row.filter_profile, row.priority, row.clusters, row.status, row.position,
-                           row.revision, row.catalog_revision, row.created_at, row.updated_at))
+                           row.revision, row.catalog_revision, row.created_at, row.updated_at, row.strategy_profile))
 
 
 def read_snapshot(path: Path | str) -> BindingCatalog:
@@ -1176,7 +1230,8 @@ def read_changes(path: Path | str, after: int, upto: int) -> list[dict]:
     """Записи журнала о привязках и профилях с ревизиями справочника ``(after, upto]`` — старые первыми, только
     чтение."""
     with _readonly(Path(path)) as conn:
-        rows = conn.execute("""SELECT * FROM catalog_changes WHERE entity IN ('binding', 'management', 'filter')
+        rows = conn.execute("""SELECT * FROM catalog_changes WHERE entity IN ('binding', 'management', 'filter',
+            'strategy')
             AND catalog_revision > ? AND catalog_revision <= ? ORDER BY change_id""", (after, upto)).fetchall()
     return [_change(row) for row in rows]
 

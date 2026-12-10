@@ -14,16 +14,16 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Mapping
 
 from src.catalog.document import CatalogDocument
-from src.catalog.model import FILTER, FUTURE, MANAGEMENT, SHARE, BindingCatalog, CatalogInstrument
+from src.catalog.model import FILTER, FUTURE, MANAGEMENT, SHARE, STRATEGY, BindingCatalog, CatalogInstrument
 from src.catalog.validation import (CatalogError, check_binding_id, check_instrument, check_profile,
                                     check_profile_name, checked_timeframe, validate_catalog)
 
 ADD, CHANGE, ACTIVATE, DEACTIVATE, ARCHIVE, RESTORE = "add", "change", "activate", "deactivate", "archive", "restore"
 DRAFT, ACTIVE, ARCHIVED = "draft", "active", "archived"
 INSTRUMENT, BINDING = "instrument", "binding"
-PROFILE_TITLES = {MANAGEMENT: "профиль управления", FILTER: "фильтр"}
+PROFILE_TITLES = {MANAGEMENT: "профиль управления", FILTER: "фильтр", STRATEGY: "профиль стратегии"}
 SETTING_TITLES = {"management": "управление", "filter_profile": "фильтр", "priority": "приоритет",
-                  "clusters": "кластеры"}
+                  "clusters": "кластеры", "strategy_profile": "параметры стратегии"}
 STATUS_TITLES = {DRAFT: "черновик", ACTIVE: "активна", ARCHIVED: "в архиве"}
 NOT_FOUND, CATALOG_INVALID, CATALOG_CONFLICT = "NOT_FOUND", "CATALOG_INVALID", "CATALOG_CONFLICT"
 
@@ -95,8 +95,8 @@ def _parameter_changes(before: Mapping, after: Mapping) -> list[str]:
 
 def plan_load(conn, document: CatalogDocument, *, rules: LoadRules, now: str, revision: int) -> LoadPlan:
     """План загрузки ``document`` по текущим строкам справочника (то же соединение транзакции)."""
-    from src.catalog.store import (_BINDINGS, _INSTRUMENTS, StoredBinding, StoredInstrument, StoredProfile,
-                                   _binding, _instrument, _profile_rows)
+    from src.catalog.store import (_BINDINGS, _INSTRUMENTS, PROFILE_COLUMNS, StoredBinding, StoredInstrument,
+                                   StoredProfile, _binding, _instrument, _profile_rows)
 
     profiles = {(row.kind, row.name): row for row in (_profile_rows(conn) or [])}
     instruments = {(row.instrument_type, row.key): row for row in map(_instrument, conn.execute(_INSTRUMENTS))}
@@ -232,7 +232,7 @@ def plan_load(conn, document: CatalogDocument, *, rules: LoadRules, now: str, re
             continue
         target = StoredBinding(item.binding_id, instrument.instrument_type, instrument.key, item.strategy,
                                item.timeframe, item.management, item.filter_profile, item.priority, item.clusters,
-                               item.status, -1, 1, revision, now, now)
+                               item.status, -1, 1, revision, now, now, item.strategy_profile)
         if current is None:
             changes.append(LoadChange(BINDING, item.binding_id, ADD, None, target.journal(),
                                       "Привязка загружена из файла: " + STATUS_TITLES[item.status], target,
@@ -249,7 +249,8 @@ def plan_load(conn, document: CatalogDocument, *, rules: LoadRules, now: str, re
                    "а эту оставьте или архивируйте.")
             continue
         updated = replace(current, management=item.management, filter_profile=item.filter_profile,
-                          priority=item.priority, clusters=item.clusters, status=item.status)
+                          priority=item.priority, clusters=item.clusters, status=item.status,
+                          strategy_profile=item.strategy_profile)
         settings, moved = _setting_changes(current, updated), item.status != current.status
         if not settings and not moved:
             unchanged += 1
@@ -297,8 +298,8 @@ def plan_load(conn, document: CatalogDocument, *, rules: LoadRules, now: str, re
 
     # Профили «счёта»: правка параметров профиля, который ведёт привязки в составе контура вида «счёт».
     for change in changes:
-        if change.entity in (MANAGEMENT, FILTER) and change.action == CHANGE:
-            column = "management" if change.entity == MANAGEMENT else "filter_profile"
+        if change.entity in PROFILE_COLUMNS and change.action == CHANGE:
+            column = PROFILE_COLUMNS[change.entity]
             for row in bindings.values():
                 if getattr(row, column) == change.ref and row.status == ACTIVE:
                     for contour in rules.accounts(conn, row):
@@ -317,7 +318,8 @@ def _check_final(changes, rejected, rules, instruments, bindings, profiles, touc
     """Итоговое состояние: архив инструмента и профиля без живых привязок, привязки на активных инструментах и
     профилях, ``validate_binding`` по итоговым профилям, снимок торговли — ``validate_catalog``."""
     from src.catalog.model import CatalogProfile
-    from src.catalog.store import instrument_archive_refusal, profile_archive_refusal
+    from src.catalog.store import (PROFILE_COLUMNS, binding_profile_refs, instrument_archive_refusal,
+                                   profile_archive_refusal)
 
     refused = {(item.entity, item.ref) for item in rejected}
     moved = {(item.entity, item.ref): item for item in changes}
@@ -343,12 +345,12 @@ def _check_final(changes, rejected, rules, instruments, bindings, profiles, touc
     for (kind, name), item in profiles.items():
         if item.status != ARCHIVED:
             continue
-        column = "management" if kind == MANAGEMENT else "filter_profile"
+        column = PROFILE_COLUMNS[kind]
         users = [row.binding_id for row in live if getattr(row, column) == name]
         if users and (kind, name) in moved:
             reject(kind, name, CATALOG_CONFLICT, profile_archive_refusal(kind, name, users))
     for row in live:
-        for kind, name in ((MANAGEMENT, row.management), (FILTER, row.filter_profile)):
+        for kind, name in binding_profile_refs(row):
             found = profiles.get((kind, name))
             title = PROFILE_TITLES[kind].capitalize()
             if found is None:
@@ -368,13 +370,12 @@ def _check_final(changes, rejected, rules, instruments, bindings, profiles, touc
                           tuple(row.assignment() for row in grouped.get((item.instrument_type, item.key), ())
                                 if row.status == ACTIVE))
         for item in order if item.status == ACTIVE), 0, active_profiles)
-    touched_names = {MANAGEMENT: {name for kind, name in touched_profiles if kind == MANAGEMENT},
-                     FILTER: {name for kind, name in touched_profiles if kind == FILTER}}
+    touched_names = {kind: {name for found, name in touched_profiles if found == kind} for kind in PROFILE_COLUMNS}
     for row in live:
         if (BINDING, row.binding_id) in refused:
             continue
-        if row.binding_id not in touched_bindings and row.management not in touched_names[MANAGEMENT] \
-                and row.filter_profile not in touched_names[FILTER]:
+        if row.binding_id not in touched_bindings and not any(
+                name in touched_names[kind] for kind, name in binding_profile_refs(row)):
             continue
         try:
             rules.validate(row.assignment(), final)

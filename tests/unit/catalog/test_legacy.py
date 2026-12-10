@@ -46,7 +46,7 @@ def test_prom_format_migrates_exactly_what_it_traded():
     """Структура robot.toml ПРОМ 9.0.0: 23 инструмента, 85 привязок, профили и triple_screen из файла."""
     catalog = document_catalog(legacy_document(PROM, starter=starter_document(), default_timeframe="1h",
                                                timeframes=TIMEFRAMES), timeframes=TIMEFRAMES, where="robot.toml")
-    assert (len(catalog.instruments), len(catalog.bindings()), len(catalog.profiles)) == (23, 85, 7)
+    assert (len(catalog.instruments), len(catalog.bindings()), len(catalog.profiles)) == (23, 85, 8)
     ids = {binding.id for binding in catalog.bindings()}
     # Новых привязок стартового набора на ПРОМ нет (решение владелицы 3): секции robot.toml заменяют вшитые.
     assert not ids & {"future-si-macd", "future-si-harmonic", "future-si-flat"}
@@ -84,7 +84,7 @@ def test_first_start_on_prom_format(tmp_path, caplog):
     assert (len(snapshot.instruments), len(snapshot.bindings())) == (23, 85)
     again = run._prepare_catalog(path, legacy=legacy)
     assert again["legacy_config"]["migrated"] is False and "игнорируются" in again["legacy_config"]["message"]
-    assert store.state().revision == 1 and len(store.changes(limit=1000)) == 1 + 23 + 85 + 7
+    assert store.state().revision == 1 and len(store.changes(limit=1000)) == 1 + 23 + 85 + 8
 
 
 def test_first_start_without_legacy_takes_starter(tmp_path):

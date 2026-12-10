@@ -61,7 +61,7 @@ class LiveAnalysis:
     def _required(self, binding):
         if binding.id not in self.requirements:
             self.requirements[binding.id] = binding_requirements(binding,
-                self.bot._strategy_cache[binding.strategy, binding.timeframe],
+                self.bot._strategy_for(binding),
                 self.bot.management_profiles, self.bot.triple_screens, tuple(TIMEFRAMES))
         return self.requirements[binding.id]
 
@@ -214,9 +214,10 @@ class LiveAnalysis:
     def _calculate(self, instrument, binding, frame):
         tf = binding.timeframe
         frame = self._analysis_frame(instrument, binding, frame)
-        strategy = self.bot._strategy_cache[binding.strategy, tf]
+        strategy = self.bot._strategy_for(binding)
         ta = strategy.compute(self._binding_frame(instrument, binding, frame))
         raw = strategy.decide(ta, timeframe=tf)
+        self.bot._note_skip(binding, raw)
         close = self.timeline.grid(tf).bar_close(frame["datetime"].iloc[-1])
         # Эффективная доступность не раньше закрытия, исходной доступности
         # стратегии и публикации использованного входа; bar_time — закрытие.

@@ -228,6 +228,17 @@ class ClusterBarStore:
                 best[row["open_time"]] = _bar(row)
         return list(best.values())
 
+    def recent_secids(self, *, timeframe: str, classifier_version: str, since: datetime) -> set[str]:
+        """Тикеры биржи, по которым есть бары ТФ с ``open_time ≥ since`` (проверка активации привязки, КБ6)."""
+        try:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT DISTINCT secid FROM cluster_bar_revisions WHERE timeframe=? AND "
+                                    "classifier_version=? AND open_time>=?",
+                                    (timeframe, classifier_version, utc_text(since))).fetchall()
+        except _Missing:
+            return set()
+        return {str(row[0]) for row in rows}
+
     def count(self) -> int:
         try:
             with self._connect() as conn:

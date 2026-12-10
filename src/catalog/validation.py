@@ -196,8 +196,11 @@ def validate_triple_screen_hierarchy(
 
 
 def _check_binding_fields(binding, *, profiles: Mapping[str, Mapping[str, Any]] | None, timeframes: Sequence[str],
-                          path: Path | str, filters: Mapping[str, Any] | None = None) -> None:
-    """Правила привязки, общие для загрузки снимка и команд API: ТФ, кластеры, профиль управления."""
+                          path: Path | str, filters: Mapping[str, Any] | None = None,
+                          strategy_profiles: Mapping[str, str] | None = None,
+                          cluster_timeframes: Sequence[str] | None = None) -> None:
+    """Правила привязки, общие для загрузки снимка и команд API: ТФ, кластеры, профиль управления, профиль
+    стратегии и правила стратегии кластерных баров (add-cluster-reversal-strategy)."""
     if binding.timeframe not in timeframes:
         raise CatalogError(f"{path}: привязка {binding.id!r}: недопустимый таймфрейм {binding.timeframe!r}; "
                            f"допустимые: {', '.join(sorted(timeframes))}")
@@ -205,6 +208,10 @@ def _check_binding_fields(binding, *, profiles: Mapping[str, Mapping[str, Any]] 
         check_mode(binding.clusters)
     except ValueError as exc:
         raise CatalogError(f"{path}: привязка {binding.id!r}: {exc}") from None
+    reason = strategy_binding_refusal(binding, strategy_profiles=strategy_profiles,
+                                      cluster_timeframes=cluster_timeframes)
+    if reason:
+        raise CatalogError(f"{path}: привязка {binding.id!r}: {reason}")
     if profiles is not None:
         if binding.management not in profiles:
             raise CatalogError(f"{path}: привязка {binding.id!r} ссылается на неизвестный management "
@@ -216,6 +223,56 @@ def _check_binding_fields(binding, *, profiles: Mapping[str, Mapping[str, Any]] 
     if filters is not None and binding.filter_profile not in filters:
         raise CatalogError(f"{path}: привязка {binding.id!r}: неизвестный фильтр {binding.filter_profile!r}; "
                            f"доступны: {', '.join(sorted(filters))}")
+
+
+CLUSTERS_IN_STRATEGY = "кластеры уже учтены стратегией — фильтр clusters-v1 выключается"
+
+
+def _strategy_schema(strategy: Any):
+    """Схема параметров известной стратегии; неизвестная — ``(False, None)``."""
+    from src.strategies.registry import strategy_names as registered
+    from src.strategies.registry import strategy_parameters
+
+    if str(strategy) not in registered():
+        return False, None
+    return True, strategy_parameters(str(strategy))
+
+
+def default_cluster_timeframes() -> tuple[str, ...]:
+    from src.config import CLUSTER_BARS_SETTINGS
+
+    return tuple(CLUSTER_BARS_SETTINGS.timeframes)
+
+
+def strategy_binding_refusal(binding, *, strategy_profiles: Mapping[str, str] | None = None,
+                             cluster_timeframes: Sequence[str] | None = None) -> str | None:
+    """Причина отказа привязки по её стратегии (add-cluster-reversal-strategy): профиль параметров, ТФ кластерных
+    баров и кластерный фильтр. ``strategy_profiles`` — активные профили вида ``strategy``: имя → тип; ``None`` —
+    наличие профиля не проверяется (его проверяет хранилище в транзакции)."""
+    known, schema = _strategy_schema(binding.strategy)
+    if not known:
+        return None
+    name = getattr(binding, "strategy_profile", None)
+    if schema is None and name is not None:
+        return f"у стратегии {binding.strategy} нет параметров — профиль стратегии не указывается"
+    if schema is not None:
+        if name is None:
+            return f"стратегии {binding.strategy} нужен профиль параметров (strategy_profile)"
+        if strategy_profiles is not None:
+            if name not in strategy_profiles:
+                return f"профиля стратегии {name!r} нет среди активных"
+            if strategy_profiles[name] != str(binding.strategy):
+                return (f"профиль стратегии {name} — для {strategy_profiles[name]}, а привязка на "
+                        f"{binding.strategy}")
+    from src.strategies.registry import strategy_needs
+
+    if "cluster_bars" in strategy_needs(str(binding.strategy)):
+        allowed = tuple(default_cluster_timeframes() if cluster_timeframes is None else cluster_timeframes)
+        if binding.timeframe not in allowed:
+            return f"ClusterSource не строит кластерные бары {binding.timeframe} (строит: {', '.join(allowed)})"
+        if binding.clusters != "off":
+            return CLUSTERS_IN_STRATEGY
+    return None
 
 
 def _exit_refusal(profile_type: Any, strategy: Any) -> str | None:
@@ -247,6 +304,7 @@ def validate_catalog(catalog, *, timeframes: Sequence[str], path: Path | str,
     """
     profiles = catalog.management_profiles() if profiles is None else profiles
     filters = catalog.filter_profiles() if triple_screen_multiplier is None else None
+    strategy_profiles = {name: item[0] for name, item in catalog.strategy_profiles().items()}
     multiplier = catalog.multipliers() if triple_screen_multiplier is None else triple_screen_multiplier
     seen: set[str] = set()
     for item in catalog.instruments:
@@ -256,7 +314,8 @@ def validate_catalog(catalog, *, timeframes: Sequence[str], path: Path | str,
             if binding.id in seen:
                 raise CatalogError(f"{path}: повторяющийся id привязки {binding.id!r}")
             seen.add(binding.id)
-            _check_binding_fields(binding, profiles=profiles, timeframes=timeframes, path=path, filters=filters)
+            _check_binding_fields(binding, profiles=profiles, timeframes=timeframes, path=path, filters=filters,
+                                  strategy_profiles=strategy_profiles)
     validate_triple_screen_hierarchy({item.key: item.bindings for item in catalog.instruments},
                                      multiplier, timeframes, path)
 
@@ -311,7 +370,8 @@ def filter_names() -> frozenset[str]:
 
 def validate_binding(binding, *, profiles: Mapping[str, Mapping[str, Any]] | None, timeframes: Sequence[str],
                      triple_screen_multiplier: int | Mapping[str, int], strategies: frozenset[str] | None = None,
-                     filters=None, path: Path | str = "справочник") -> None:
+                     filters=None, path: Path | str = "справочник",
+                     strategy_profiles: Mapping[str, str] | None = None) -> None:
     """Привязка целиком после команды API: те же правила, что у импорта и загрузки снимка, плюс известные
     стратегия и фильтр (их бот проверил бы только на старте контура). ``filters`` — имена фильтров справочника;
     ``None`` — реестр фильтров."""
@@ -326,15 +386,16 @@ def validate_binding(binding, *, profiles: Mapping[str, Mapping[str, Any]] | Non
                            f"доступны: {', '.join(sorted(filters))}")
     if not isinstance(binding.priority, int) or isinstance(binding.priority, bool):
         raise CatalogError(f"{path}: привязка {binding.id!r}: приоритет — целое число")
-    _check_binding_fields(binding, profiles=profiles, timeframes=timeframes, path=path)
+    _check_binding_fields(binding, profiles=profiles, timeframes=timeframes, path=path,
+                          strategy_profiles=strategy_profiles)
     validate_triple_screen_hierarchy({binding.id: [binding]}, triple_screen_multiplier, timeframes, path)
 
 
 # --- профили управления и фильтры (add-binding-catalog-profiles, design.md решения 1, 5) ----------
 # Перенесено из ``config_loader`` (бывшие ``_validate_profile_parameters``, ``_validate_shares``,
 # ``_validate_stop_geometry``): одни правила для конфигурации, импорта и команд API.
-MANAGEMENT, FILTER = "management", "filter"
-PROFILE_KINDS = (MANAGEMENT, FILTER)
+MANAGEMENT, FILTER, STRATEGY = "management", "filter", "strategy"
+PROFILE_KINDS = (MANAGEMENT, FILTER, STRATEGY)
 STOP_GEOMETRY_KEYS = frozenset({"min_stop_atr", "min_stop_ticks", "stop_beyond_bar", "max_stop_atr"})
 MANAGEMENT_KEYS = {
     "levels_rr": {"type", "buffer_ticks", "target_R", "shares", "max_adds", "add_fraction", "min_be_r"}
@@ -379,7 +440,7 @@ def _shares(value: Any, key: str, path: Path | str, count: int | None = None) ->
 
 def check_profile_name(name: Any, kind: str = MANAGEMENT) -> str:
     """Имя профиля: как ``id`` привязки — строчные латинские буквы, цифры, ``-``, ``_``, ``.``; 2–64 знака."""
-    title = "профиля управления" if kind == MANAGEMENT else "фильтра"
+    title = {MANAGEMENT: "профиля управления", FILTER: "фильтра", STRATEGY: "профиля стратегии"}.get(kind, "профиля")
     if not isinstance(name, str) or not PROFILE_NAME.fullmatch(name):
         raise CatalogError(f"Имя {title} {name!r}: строчные латинские буквы, цифры, «-», «_», «.»; 2–64 знака, "
                            "первый — буква или цифра")
@@ -499,4 +560,29 @@ def check_profile(kind: str, name: str, profile_type: str, parameters: Mapping[s
             raise CatalogError(f"{path}: профиль {name!r}: неизвестный тип управления {profile_type!r}; доступны: "
                                f"{', '.join(MANAGEMENT_TYPES)}")
         return check_management_profile(name, profile_type, {**dict(parameters), "type": profile_type}, path)
+    if kind == STRATEGY:
+        return check_strategy_profile(name, profile_type, parameters, path)
     return check_filter_profile(name, profile_type, parameters, path)
+
+
+def strategy_profile_types() -> tuple[str, ...]:
+    """Стратегии со схемой параметров — допустимые типы профиля вида ``strategy``."""
+    from src.strategies.registry import strategy_names as registered
+    from src.strategies.registry import strategy_parameters
+
+    return tuple(name for name in registered() if strategy_parameters(name) is not None)
+
+
+def check_strategy_profile(name: str, profile_type: str, value: Mapping[str, Any], path: Path | str = "справочник"
+                           ) -> dict:
+    """Параметры профиля стратегии по схеме стратегии (add-cluster-reversal-strategy): полный набор значений."""
+    from src.strategies.registry import strategy_parameters
+
+    types = strategy_profile_types()
+    if profile_type not in types:
+        raise CatalogError(f"{path}: профиль стратегии {name!r}: тип {profile_type!r} — не стратегия с параметрами; "
+                           f"доступны: {', '.join(types) or 'нет'}")
+    try:
+        return strategy_parameters(profile_type).normalize(dict(value))
+    except ValueError as exc:
+        raise CatalogError(f"{path}: профиль стратегии {name!r}: {exc}") from None

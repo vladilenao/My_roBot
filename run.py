@@ -914,9 +914,14 @@ def _catalog_view(state_dir, core_state, trading: dict, divergence, core=None, h
                        confirm={spec.contour_id: spec.name for spec in LIVE_CONTOURS if spec.kind == ACCOUNT},
                        history=history)
     if _LIVE is not None:
+        from src.clusters.activation import store_activation
+        from src.clusters.bars_store import FILE_NAME as CLUSTER_BARS_FILE
+        from src.config import CLUSTER_BARS_SETTINGS
+
         CatalogCommands(store=store, live=_LIVE, view=view, timeframes=tuple(TIMEFRAMES), default_timeframe=TIMEFRAME, members_in=members_in,
                         check_instrument=None if core is None else _instrument_checker(core),
-                        notices=_restart_notices(getattr(core, "catalog", None) or _catalog()))
+                        notices=_restart_notices(getattr(core, "catalog", None) or _catalog()),
+                        activation=store_activation(state_dir / CLUSTER_BARS_FILE, CLUSTER_BARS_SETTINGS))
     return view
 
 

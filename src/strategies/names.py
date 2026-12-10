@@ -7,5 +7,6 @@
 from typing import Literal
 
 StrategyName = Literal[
-    "macd_rsi_stoch", "flat_triangle", "harmonic_abcd", "ma_cloud_rsi_macd"
+    "macd_rsi_stoch", "flat_triangle", "harmonic_abcd", "ma_cloud_rsi_macd",
+    "cluster_reversal",
 ]

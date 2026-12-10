@@ -113,6 +113,47 @@ def _next_clearing_utc(now: datetime, clearing_times_msk: list[str]) -> datetime
     return (base + timedelta(days=1) + offsets[0]).astimezone(UTC)
 
 
+def _waiting(action) -> bool:
+    """Ожидающий вход: лимит или стоп-заявка (add-cluster-reversal-strategy) — ждёт цены до срока."""
+    return getattr(action, "order_type", None) in (EntryOrderType.LIMIT, EntryOrderType.STOP)
+
+
+def _waiting_reason(action) -> str:
+    if getattr(action, "order_type", None) is EntryOrderType.STOP:
+        return "stop-waiting"
+    return "limit-waiting" if getattr(action, "order_type", None) is EntryOrderType.LIMIT else "next-bar"
+
+
+def _entry_level(action) -> Decimal:
+    return action.trigger_price if action.order_type is EntryOrderType.STOP else action.limit_price
+
+
+def _at_open(action, side: str, opening: Decimal) -> bool:
+    """Исполнение по открытию: лимит — открытие не хуже лимита, стоп — открытие уже за ценой срабатывания."""
+    level = _entry_level(action)
+    if action.order_type is EntryOrderType.STOP:
+        return opening >= level if side == "BUY" else opening <= level
+    return opening <= level if side == "BUY" else opening >= level
+
+
+def _touched(action, side: str, bar) -> bool:
+    """Касание внутри бара: лимит BUY — Low, стоп BUY — High (SELL зеркально); касание включается."""
+    # Бар симулятора — (open, low, high, close).
+    level, low, high = _entry_level(action), Decimal(str(bar[1])), Decimal(str(bar[2]))
+    buy = side == "BUY"
+    if action.order_type is EntryOrderType.STOP:
+        return high >= level if buy else low <= level
+    return low <= level if buy else high >= level
+
+
+def _entry_deadline(trade, scheduled) -> datetime:
+    """Срок ожидающего входа: срок стоп-входа плана, иначе от постановки по ТФ."""
+    expires = getattr(trade.plan, "entry_expires_at", None)
+    if expires is not None:
+        return expires
+    return scheduled.submitted_at + timedelta(seconds=_ttl_for(trade.plan.timeframe) or 86400)
+
+
 def _ttl_for(timeframe: str) -> Optional[int]:
     from src.scheduler.timing import tf_period_minutes
 
@@ -329,7 +370,7 @@ class JournalBroker(BrokerPort):
                 trade.entry_command_id = action.command_id
             self._scheduled_actions.append(ScheduledAction(action, pending.submitted_at))
             self._command_events[action.command_id] = self._command_outcome(
-                action, pending.submitted_at, ExecutionStatus.ACK, "limit-waiting" if action.order_type is EntryOrderType.LIMIT else "next-bar",
+                action, pending.submitted_at, ExecutionStatus.ACK, _waiting_reason(action),
             )
 
     def trade_state(self, trade_id: str) -> AddressedTrade | None:
@@ -351,7 +392,7 @@ class JournalBroker(BrokerPort):
             event = self._command_outcome(action, now, ExecutionStatus.REJECT, "unknown-trade")
         elif action.state_revision != trade.revision and not self.has_recovery_guard_close(action):
             event = self._command_outcome(action, now, ExecutionStatus.REJECT, "stale-state-revision")
-        elif isinstance(action, (OpenTrade, AddToTrade)) and trade.plan.algorithm_version == "economics-v2" and action.order_type is not EntryOrderType.LIMIT:
+        elif isinstance(action, (OpenTrade, AddToTrade)) and trade.plan.algorithm_version == "economics-v2" and not _waiting(action):
             event = self._command_outcome(action, now, ExecutionStatus.REJECT, "limit-entry-required")
         elif isinstance(action, (OpenTrade, AddToTrade, MoveStop, CloseTrade)) or (
             isinstance(action, ReduceTrade) and action.target_id is None
@@ -396,7 +437,7 @@ class JournalBroker(BrokerPort):
             if quantity <= 0:
                 return self._command_outcome(action, now, ExecutionStatus.REJECT, "quantity-non-positive")
             if isinstance(action, OpenTrade) and position is not None and position.qty and not (
-                action.order_type is EntryOrderType.LIMIT and trade.entry_command_id == action.command_id
+                _waiting(action) and trade.entry_command_id == action.command_id
             ):
                 return self._command_outcome(action, now, ExecutionStatus.REJECT, "trade-already-open")
             if isinstance(action, AddToTrade) and (position is None or position.qty == 0):
@@ -436,8 +477,9 @@ class JournalBroker(BrokerPort):
             position.stop_price = float(trade.confirmed_stop)
             trade.revision += 1
             event = self._command_fill(action, now, quantity, price, bar)
-            if action.order_type is EntryOrderType.LIMIT:
-                event = replace(event, execution_id=f"{action.command_id}:limit-fill:{_naive_utc(now).isoformat()}:{trade.entry_quantity}")
+            if _waiting(action):
+                kind = "limit" if action.order_type is EntryOrderType.LIMIT else "stop"
+                event = replace(event, execution_id=f"{action.command_id}:{kind}-fill:{_naive_utc(now).isoformat()}:{trade.entry_quantity}")
             return event
         if isinstance(action, (ReduceTrade, CloseTrade)):
             if position is None or position.qty == 0:
@@ -781,7 +823,7 @@ class JournalBroker(BrokerPort):
         due, pending = [], []
         for scheduled in self._scheduled_actions:
             trade = self._addressed_trades.get(scheduled.action.trade_id)
-            is_limit = isinstance(scheduled.action, (OpenTrade, AddToTrade)) and scheduled.action.order_type is EntryOrderType.LIMIT
+            is_limit = isinstance(scheduled.action, (OpenTrade, AddToTrade)) and _waiting(scheduled.action)
             moment = moments.get(trade.plan.instrument_id, now) if trade else now
             inclusive = is_limit or (trade is not None and trade.plan.algorithm_version == "economics-v2")
             eligible = _naive_utc(scheduled.submitted_at) <= _naive_utc(moment) if inclusive else _naive_utc(scheduled.submitted_at) < _naive_utc(moment)
@@ -825,12 +867,11 @@ class JournalBroker(BrokerPort):
                     if self._command_events.get(action.command_id) and self._command_events[action.command_id].status is ExecutionStatus.CANCEL:
                         open_handled.add(action.command_id)
                         continue
-                    if action.order_type is EntryOrderType.LIMIT:
-                        deadline = scheduled.submitted_at+timedelta(seconds=_ttl_for(trade.plan.timeframe) or 86400)
+                    if _waiting(action):
+                        deadline = _entry_deadline(trade, scheduled)
                         if _naive_utc(moment) >= _naive_utc(deadline):
                             continue
-                        at_open = opening <= action.limit_price if trade.plan.side == "BUY" else opening >= action.limit_price
-                        if not at_open:
+                        if not _at_open(action, trade.plan.side, opening):
                             continue
                 event = self._execute_scheduled(trade, action, moment, opening, bar)
                 open_handled.add(action.command_id)
@@ -859,29 +900,29 @@ class JournalBroker(BrokerPort):
                 if self._command_events.get(action.command_id) and self._command_events[action.command_id].status is ExecutionStatus.CANCEL:
                     continue
                 at_open = True
-                if action.order_type is EntryOrderType.LIMIT:
-                    deadline = scheduled.submitted_at + timedelta(seconds=_ttl_for(trade.plan.timeframe) or 86400)
+                if _waiting(action):
+                    deadline = _entry_deadline(trade, scheduled)
                     if _naive_utc(moment) >= _naive_utc(deadline):
                         event = self._command_outcome(action, deadline, ExecutionStatus.CANCEL, "entry-timeout")
                         self._command_events[action.command_id] = event
                         self._addressed_events.append(event)
                         continue
-                    limit = action.limit_price
-                    at_open = open_price <= limit if trade.plan.side == "BUY" else open_price >= limit
-                    touched = Decimal(str(bar[1])) <= limit if trade.plan.side == "BUY" else Decimal(str(bar[2])) >= limit
+                    level = _entry_level(action)
+                    at_open = _at_open(action, trade.plan.side, open_price)
+                    touched = _touched(action, trade.plan.side, bar)
                     if not at_open and not touched:
                         self._scheduled_actions.append(scheduled)
                         continue
-                    price = open_price if at_open else limit
+                    price = open_price if at_open else level
                 else:
                     price = open_price
                 event = self._execute_scheduled(trade, action, moment, price, bar)
                 if event.status not in {ExecutionStatus.FILL, ExecutionStatus.PARTIAL}:
                     continue
-                trade.opened_bar = None if action.order_type is EntryOrderType.LIMIT and at_open else moment
+                trade.opened_bar = None if _waiting(action) and at_open else moment
                 # A newly filled entry may be stopped during its own bar, but its
                 # targets cannot use high/low that occurred before that fill.
-                if action.order_type is EntryOrderType.LIMIT and at_open:
+                if _waiting(action) and at_open:
                     self._process_addressed_protection(trade, moment, bar)
                 else:
                     self._process_addressed_stop(trade, moment, bar)
@@ -909,7 +950,7 @@ class JournalBroker(BrokerPort):
         self, trade: AddressedTrade, action: TradeAction, now: datetime, fill_price: Decimal | None = None,
         bar: tuple[float, float, float, float] | None = None,
     ) -> ExecutionEvent:
-        accepted_limit = isinstance(action, (OpenTrade, AddToTrade)) and action.order_type is EntryOrderType.LIMIT
+        accepted_limit = isinstance(action, (OpenTrade, AddToTrade)) and _waiting(action)
         accepted_v2 = (trade.plan.algorithm_version == "economics-v2" and self._command_events.get(action.command_id)
                        and self._command_events[action.command_id].status is ExecutionStatus.ACK)
         recovery_guard = self.has_recovery_guard_close(action)

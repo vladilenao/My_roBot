@@ -42,6 +42,7 @@ def _discover_strategies() -> None:
             "base_strategy",
             "signals",
             "names",
+            "parameters",
         ):
             continue
         importlib.import_module(f"src.strategies.{modname}")
@@ -49,12 +50,26 @@ def _discover_strategies() -> None:
     _packages_loaded = True
 
 
-def get_strategy(name: str, config: StrategyConfig) -> Strategy:
-    _discover_strategies()
-    if name not in _registry:
-        available = ", ".join(sorted(_registry)) or "нет зарегистрированных"
-        raise ValueError(f"Неизвестная стратегия '{name}'. Доступны: {available}")
-    return _registry[name](config=config)
+def get_strategy(name: str, config: StrategyConfig | None = None, parameters=None) -> Strategy:
+    """Экземпляр стратегии; у стратегии со схемой параметров — с проверенными параметрами (по умолчанию —
+    значения схемы), у стратегии без схемы ``parameters`` должны быть пусты (add-cluster-reversal-strategy)."""
+    cls = _known(name)
+    schema = getattr(cls, "PARAMETERS", None)
+    if schema is None:
+        if parameters:
+            raise ValueError(f"У стратегии '{name}' нет параметров")
+        return cls(config=config)
+    return cls(config=config, parameters=schema.normalize(parameters))  # type: ignore[call-arg]
+
+
+def strategy_parameters(name: str):
+    """Схема параметров стратегии (``StrategyParameters``) или ``None`` — параметров нет."""
+    return getattr(_known(name), "PARAMETERS", None)
+
+
+def strategy_entry(name: str) -> str:
+    """Способ входа стратегии из её ``ABOUT.entry``: ``limit`` или ``stop``."""
+    return strategy_about(name).entry
 
 
 def all_strategies() -> list[Strategy]:

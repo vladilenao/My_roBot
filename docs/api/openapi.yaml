@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: My Robot — локальный API
-  version: 2.27.0
+  version: 2.28.0
   description: |
     Локальный API робота: управление контурами, состояние ядра, экспорт
     рыночных данных и отчёт кластеров. Swagger UI — `/docs`. Обзор
@@ -3407,7 +3407,7 @@ paths:
       security:
         - ControlToken: []
       parameters:
-        - {name: kind, in: query, required: false, schema: {type: string, enum: [management, filter]}}
+        - {name: kind, in: query, required: false, schema: {type: string, enum: [management, filter, strategy]}}
         - {name: type, in: query, required: false, description: Тип профиля., schema: {type: string}}
         - {name: status, in: query, required: false, schema: {type: string, enum: [active, archived]}}
       responses:
@@ -4719,7 +4719,7 @@ components:
       in: path
       required: true
       description: 'Вид профиля (2.19.0): `management` — управление сделкой, `filter` — фильтр сигналов.'
-      schema: {type: string, enum: [management, filter]}
+      schema: {type: string, enum: [management, filter, strategy]}
     CatalogProfileName:
       name: name
       in: path
@@ -5727,7 +5727,7 @@ components:
         `revision` записей — справочные, загрузкой не переносятся.
       properties:
         format: {type: string, enum: [my-robot.binding-catalog]}
-        schema_version: {type: integer, enum: [1]}
+        schema_version: {type: integer, enum: [1, 2], description: 'Выгрузка — 2 (2.28.0, профили стратегий и `strategy_profile`); загрузка принимает 1 и 2.'}
         revision: {type: integer, minimum: 0, nullable: true, description: Ревизия справочника при выгрузке.}
         exported_at: {type: string, format: date-time, nullable: true}
         robot_version: {type: string, nullable: true}
@@ -5742,7 +5742,7 @@ components:
       additionalProperties: false
       required: [kind, name, type, status]
       properties:
-        kind: {type: string, enum: [management, filter]}
+        kind: {type: string, enum: [management, filter, strategy]}
         name: {type: string}
         type: {type: string}
         parameters: {type: object, additionalProperties: true, description: Без ключа `type`.}
@@ -5772,6 +5772,7 @@ components:
         filter: {type: string}
         priority: {type: integer, default: 0}
         clusters: {type: string, enum: ['off', shadow, enforce], default: 'off'}
+        strategy_profile: {type: string, nullable: true, description: 'Профиль параметров стратегии вида `strategy` (2.28.0, add-cluster-reversal-strategy); `null` — у стратегии нет параметров.'}
         status: {type: string, enum: [draft, active, archived]}
         revision: {type: integer, minimum: 1}
     CatalogImportRequest:
@@ -5798,7 +5799,7 @@ components:
       additionalProperties: false
       required: [entity, id, action, message, before, after]
       properties:
-        entity: {type: string, enum: [instrument, binding, management, filter]}
+        entity: {type: string, enum: [instrument, binding, management, filter, strategy]}
         id: {type: string, description: '`share:SBER`, `id` привязки или имя профиля.'}
         action: {type: string, enum: [add, change, activate, deactivate, archive, restore]}
         message: {type: string}
@@ -5809,7 +5810,7 @@ components:
       additionalProperties: false
       required: [entity, id, code, reason]
       properties:
-        entity: {type: string, enum: [catalog, instrument, binding, management, filter]}
+        entity: {type: string, enum: [catalog, instrument, binding, management, filter, strategy]}
         id: {type: string}
         code: {type: string, enum: [CATALOG_INVALID, CATALOG_CONFLICT, NOT_FOUND]}
         reason: {type: string}
@@ -5917,7 +5918,7 @@ components:
     CatalogPartOptions:
       type: object
       additionalProperties: false
-      required: [choice, timeframes, filters, clusters, management, duplicates, _links]
+      required: [choice, timeframes, filters, clusters, management, strategy_profiles, duplicates, _links]
       description: Варианты шагов конструктора привязки (2.23.0, add-strategy-parts-api).
       properties:
         choice:
@@ -5963,6 +5964,17 @@ components:
           type: array
           description: Активные профили управления справочника.
           items: {$ref: '#/components/schemas/CatalogPartProfileChoice'}
+        strategy_profiles:
+          type: array
+          description: Активные профили стратегий (2.28.0); доступны профили выбранной стратегии.
+          items:
+            allOf:
+              - {$ref: '#/components/schemas/CatalogPartChoice'}
+              - type: object
+                required: [name, type]
+                properties:
+                  name: {type: string}
+                  type: {type: string, description: Стратегия профиля.}
         duplicates:
           type: array
           description: Неархивные привязки с тем же составом на этом инструменте (только при всех шести параметрах).
@@ -5987,7 +5999,8 @@ components:
     CatalogPartStrategy:
       type: object
       additionalProperties: false
-      required: [name, title, style, summary, details, window, indicators, capabilities, exits]
+      required: [name, title, style, summary, details, window, indicators, capabilities, entry, needs, parameters,
+                 exits]
       properties:
         _links:
           allOf: [{$ref: '#/components/schemas/Links'}]
@@ -6011,6 +6024,28 @@ components:
         capabilities:
           type: array
           items: {$ref: '#/components/schemas/CatalogPartCapability'}
+        entry: {type: string, enum: [limit, stop], description: 'Способ входа (2.28.0): `limit` — по цене сигнала, `stop` — стоп-заявкой от ориентира.'}
+        needs:
+          type: array
+          description: Данные сверх свечей брокера, нужные стратегии (2.28.0).
+          items: {$ref: '#/components/schemas/CatalogPartCapability'}
+        parameters:
+          type: array
+          description: Схема параметров стратегии (2.28.0); значения — в профиле вида `strategy`. Пусто — параметров нет.
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, type, default, title, unit, minimum, maximum, exclusive_minimum, choices]
+            properties:
+              name: {type: string}
+              type: {type: string, enum: [integer, number, choice, number_or_null]}
+              default: {nullable: true}
+              title: {type: string}
+              unit: {type: string}
+              minimum: {type: number, nullable: true}
+              maximum: {type: number, nullable: true}
+              exclusive_minimum: {type: boolean}
+              choices: {type: array, items: {type: string}}
         exits:
           type: array
           description: Все типы профилей выхода с доступностью для этой стратегии.
@@ -6043,11 +6078,12 @@ components:
         profiles:
           type: object
           additionalProperties: false
-          required: [management, filter]
-          description: Профили по статусам (2.19.0).
+          required: [management, filter, strategy]
+          description: Профили по статусам (2.19.0); `strategy` — профили стратегий (2.28.0).
           properties:
             management: {$ref: '#/components/schemas/CatalogProfileCounts'}
             filter: {$ref: '#/components/schemas/CatalogProfileCounts'}
+            strategy: {$ref: '#/components/schemas/CatalogProfileCounts'}
         legacy_config: {$ref: '#/components/schemas/CatalogLegacyConfig'}
         _links: {$ref: '#/components/schemas/Links'}
         _actions: {$ref: '#/components/schemas/Actions'}
@@ -6148,6 +6184,7 @@ components:
         management: {$ref: '#/components/schemas/BindingManagement'}
         priority: {type: integer}
         clusters: {type: string, enum: ['off', shadow, enforce]}
+        strategy_profile: {type: string, nullable: true, description: 'Профиль параметров стратегии вида `strategy` (2.28.0, add-cluster-reversal-strategy); `null` — у стратегии нет параметров.'}
         status: {type: string, enum: [draft, active, archived], description: '`draft` и `archived` не торгуют.'}
         revision: {type: integer, minimum: 1, description: Ревизия привязки.}
         catalog_revision: {type: integer, minimum: 1, description: Ревизия справочника последнего изменения привязки.}
@@ -6203,6 +6240,7 @@ components:
         management: {$ref: '#/components/schemas/BindingManagement'}
         priority: {type: integer}
         clusters: {type: string, enum: ['off', shadow, enforce]}
+        strategy_profile: {type: string, nullable: true, description: 'Профиль параметров стратегии вида `strategy` (2.28.0, add-cluster-reversal-strategy); `null` — у стратегии нет параметров.'}
         status: {type: string, enum: [draft, active, archived]}
         revision: {type: integer, minimum: 1}
         catalog_revision: {type: integer, minimum: 1}
@@ -6232,7 +6270,7 @@ components:
         revision: {type: integer, minimum: 1, description: 'Ревизия справочника, которую дало изменение.'}
         at: {type: string, format: date-time}
         action: {type: string, enum: [import, create, update, status]}
-        entity: {type: string, enum: [catalog, instrument, binding, management, filter]}
+        entity: {type: string, enum: [catalog, instrument, binding, management, filter, strategy]}
         entity_id: {type: string, description: '`id` привязки, `share:SBER` / `future:NG`, имя профиля (`management`, `filter`, 2.19.0) или `catalog`.'}
         before: {type: object, nullable: true, description: Состояние до изменения.}
         after: {type: object, nullable: true, description: Состояние после изменения.}
@@ -6281,6 +6319,7 @@ components:
         filter: {type: string}
         priority: {type: integer}
         clusters: {type: string, enum: ['off', shadow, enforce]}
+        strategy_profile: {type: string, nullable: true, description: 'Профиль параметров стратегии вида `strategy` (2.28.0, add-cluster-reversal-strategy); `null` — у стратегии нет параметров.'}
         status: {type: string, enum: [draft, active]}
     CatalogBindingCopy:
       type: object
@@ -6295,6 +6334,7 @@ components:
         filter: {type: string}
         priority: {type: integer}
         clusters: {type: string, enum: ['off', shadow, enforce]}
+        strategy_profile: {type: string, nullable: true, description: 'Профиль параметров стратегии вида `strategy` (2.28.0, add-cluster-reversal-strategy); `null` — у стратегии нет параметров.'}
         status: {type: string, enum: [draft, active]}
     CatalogBindingSettings:
       type: object
@@ -6309,6 +6349,7 @@ components:
         filter: {type: string}
         priority: {type: integer}
         clusters: {type: string, enum: ['off', shadow, enforce]}
+        strategy_profile: {type: string, nullable: true, description: 'Профиль параметров стратегии вида `strategy` (2.28.0, add-cluster-reversal-strategy); `null` — у стратегии нет параметров.'}
         confirm: {type: boolean, default: false}
     CatalogProfileCounts:
       type: object
@@ -6329,7 +6370,7 @@ components:
         профиля привязок «счёта» — с `confirm`), `copy`, `archive`; archived —
         `restore`, `copy`; запрещённые — в `_disabled` с причиной.
       properties:
-        kind: {type: string, enum: [management, filter]}
+        kind: {type: string, enum: [management, filter, strategy]}
         name: {type: string}
         type:
           type: string
@@ -6381,7 +6422,7 @@ components:
                  trades_in, bindings, changes, _links, _actions, _disabled]
       description: Поля `CatalogProfile`, привязки профиля и последние изменения; ответ команды — ещё `notices`.
       properties:
-        kind: {type: string, enum: [management, filter]}
+        kind: {type: string, enum: [management, filter, strategy]}
         name: {type: string}
         type: {type: string}
         parameters: {type: object}
@@ -6411,7 +6452,7 @@ components:
       required: [kind, name, type]
       description: 'Новый профиль; имя — строчные латинские буквы, цифры, `-`, `_`, `.`, 2–64 знака, уникально в виде навсегда. Без `parameters` — `{}`: проверка типа решит, хватает ли.'
       properties:
-        kind: {type: string, enum: [management, filter]}
+        kind: {type: string, enum: [management, filter, strategy]}
         name: {type: string}
         type: {type: string}
         parameters: {type: object}
@@ -8084,6 +8125,7 @@ components:
         management: {$ref: '#/components/schemas/BindingManagement'}
         priority: {type: integer, description: 'Приоритет привязки (2.16.0); только у связок `HistoryRun` прогонов со снимком справочника.'}
         clusters: {type: string, enum: ['off', shadow, enforce], description: 'Режим кластерного фильтра (2.16.0); там же.'}
+        strategy_profile: {type: string, nullable: true, description: 'Профиль параметров стратегии вида `strategy` (2.28.0, add-cluster-reversal-strategy); `null` — у стратегии нет параметров.'}
     HistoryPreflightPair:
       type: object
       additionalProperties: false

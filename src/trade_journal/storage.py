@@ -787,6 +787,8 @@ class Storage:
                 price_step=None if plan_data.get("price_step") is None else Decimal(plan_data["price_step"]),
                 cost_snapshot=None if costs is None else CostSnapshot(Decimal(costs["commission"]), Decimal(costs["slippage"])),
                 admission_snapshot=plan_data.get("admission_snapshot", {}),
+                entry_expires_at=None if plan_data.get("entry_expires_at") is None
+                else datetime.fromisoformat(plan_data["entry_expires_at"]),
             )
             quantity, average_price, gross, fees = position if position is not None else (0, None, "0", "0")
             confirmed_stop, pending_stop = protection if protection is not None else (None, None)

@@ -6,6 +6,8 @@ from enum import StrEnum
 class EntryOrderType(StrEnum):
     MARKET = "market"
     LIMIT = "limit"
+    # Стоп-заявка на вход (add-cluster-reversal-strategy): исполняется при достижении ``trigger_price``.
+    STOP = "stop"
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,7 @@ class OpenTrade(TradeAction):
     quantity: int
     order_type: EntryOrderType = EntryOrderType.MARKET
     limit_price: Decimal | None = None
+    trigger_price: Decimal | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -76,6 +79,19 @@ class CancelEntry(TradeAction):
 def _validate_entry_order(action: OpenTrade | AddToTrade) -> None:
     kind = EntryOrderType(action.order_type)
     object.__setattr__(action, "order_type", kind)
+    trigger = getattr(action, "trigger_price", None)
+    if kind is EntryOrderType.STOP:
+        if not isinstance(action, OpenTrade):
+            raise ValueError("stop entry is only for opening a trade")
+        if isinstance(action.quantity, bool) or not isinstance(action.quantity, int) or action.quantity <= 0:
+            raise ValueError("stop entry requires positive integer quantity")
+        if not isinstance(trigger, Decimal) or not trigger.is_finite() or trigger <= 0:
+            raise ValueError("stop entry requires a finite positive trigger_price")
+        if action.limit_price is not None:
+            raise ValueError("stop entry cannot carry a limit_price")
+        return
+    if trigger is not None:
+        raise ValueError("only a stop entry carries a trigger_price")
     if kind is EntryOrderType.LIMIT:
         if isinstance(action.quantity, bool) or not isinstance(action.quantity, int) or action.quantity <= 0:
             raise ValueError("limit entry requires positive integer quantity")
@@ -91,6 +107,8 @@ def action_payload(action: TradeAction) -> dict[str, object]:
     if isinstance(action, (OpenTrade, AddToTrade)) and action.order_type is EntryOrderType.MARKET:
         data.pop("order_type")
         data.pop("limit_price")
+    if data.get("trigger_price", "") is None:
+        data.pop("trigger_price")
     if data.get("reference_price") is None:
         data.pop("reference_price", None)
     for key in ("requested_quantity", "limiting_constraint"):
@@ -102,7 +120,7 @@ def action_payload(action: TradeAction) -> dict[str, object]:
 def action_from_payload(payload: dict[str, object]) -> TradeAction:
     data = dict(payload)
     name = data.pop("type")
-    for key in ("stop_price", "limit_price", "reference_price"):
+    for key in ("stop_price", "limit_price", "reference_price", "trigger_price"):
         if data.get(key) is not None:
             data[key] = Decimal(str(data[key]))
     constructors = {

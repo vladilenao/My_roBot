@@ -20,6 +20,13 @@ STYLES: Mapping[str, str] = {
 # Возможность стратегии — данные в сигнале сверх направления и цены, на которые опираются другие части.
 STRATEGY_CAPABILITIES: Mapping[str, str] = {
     "pattern_context": "ориентиры фигуры A, B, C, D",
+    "cluster_extreme": "ориентиры бара-экстремума: High, Low, время",
+}
+
+# Способ входа стратегии (add-cluster-reversal-strategy): лимит по цене события или стоп-заявка от ориентира.
+ENTRY_KINDS: Mapping[str, str] = {
+    "limit": "по цене сигнала",
+    "stop": "стоп-заявкой от ориентира",
 }
 
 # Потребность стратегии (add-cluster-bars-feed) — данные сверх свечей брокера, которые нужны ей самой.
@@ -58,6 +65,8 @@ class StrategyAbout:
     capabilities: frozenset[str] = field(default_factory=frozenset)
     # Данные сверх свечей, нужные стратегии (``STRATEGY_NEEDS``); не путать с ``capabilities``.
     needs: frozenset[str] = field(default_factory=frozenset)
+    # Способ входа (``ENTRY_KINDS``): ``stop`` — стратегия кладёт в событие условие стоп-входа.
+    entry: str = "limit"
 
     def problems(self) -> list[str]:
         found = [f"пустое поле {key}" for key in ("title", "summary", "details") if not _text(getattr(self, key))]
@@ -69,6 +78,8 @@ class StrategyAbout:
         unknown = sorted(set(self.capabilities) - set(STRATEGY_CAPABILITIES))
         if unknown:
             found.append(f"неизвестные возможности {unknown}; допустимые: {', '.join(STRATEGY_CAPABILITIES)}")
+        if self.entry not in ENTRY_KINDS:
+            found.append(f"неизвестный способ входа {self.entry!r}; допустимые: {', '.join(ENTRY_KINDS)}")
         unknown_needs = sorted(set(self.needs) - set(STRATEGY_NEEDS))
         if unknown_needs:
             found.append(f"неизвестные потребности {unknown_needs}; допустимые: {', '.join(STRATEGY_NEEDS)}")

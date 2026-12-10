@@ -45,6 +45,11 @@ STRATEGY_COLUMNS = {
         "event": ["datetime", "signal", "price"],
         "float": ["price"],
     },
+    # Кластерный разворот (add-cluster-reversal-strategy): ориентир экстремума, длины серии и проторговки, оценка.
+    "cluster_reversal": {
+        "event": ["datetime", "signal", "price", "series_len", "range_bars", "score"],
+        "float": ["price", "series_len", "range_bars", "score"],
+    },
 }
 
 
@@ -154,6 +159,21 @@ def _ma_cloud_rsi_macd_expected_events(
     return strategy.expected_events(ta)
 
 
+def _cluster_reversal_expected_events(ta: pd.DataFrame) -> pd.DataFrame:
+    """События cluster_reversal: сигнальная свеча (экстремум), ориентир High/Low, серия, проторговка, оценка."""
+    signal = ta["cr_signal"].astype(int)
+    events = ta[signal != 0].copy()
+    buy = events["cr_signal"].astype(int) > 0
+    events["signal"] = np.where(buy, "BUY", "SELL")
+    events["signal"] = events["signal"].astype("string")
+    events["price"] = np.where(buy, events["high"], events["low"]).astype("float64")
+    events["series_len"] = events["cr_series_len"].astype("float64")
+    events["range_bars"] = (events["cr_range_end"].astype(int) - events["cr_range_start"].astype(int) + 1
+                            ).astype("float64")
+    events["score"] = events["cr_score"].astype("float64")
+    return events[STRATEGY_COLUMNS["cluster_reversal"]["event"]].reset_index(drop=True)
+
+
 def expected_events(
     strategy_name: str, ta: pd.DataFrame, config: StrategyConfig | None = None
 ) -> pd.DataFrame:
@@ -165,6 +185,8 @@ def expected_events(
         return _harmonic_abcd_expected_events(ta)
     if strategy_name == "ma_cloud_rsi_macd":
         return _ma_cloud_rsi_macd_expected_events(ta, config)
+    if strategy_name == "cluster_reversal":
+        return _cluster_reversal_expected_events(ta)
     raise ValueError(f"Неизвестная стратегия: {strategy_name}")
 
 

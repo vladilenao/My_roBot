@@ -1,6 +1,14 @@
 import pytest
 from typing import get_args
 
+# Модули стратегий регистрируются в настоящем реестре при сборе тестов, а не внутри теста с подменённым
+# реестром (иначе первая регистрация ушла бы в пустой словарь фикстуры и пропала).
+import src.strategies.cluster_reversal_strategy  # noqa: F401
+import src.strategies.flat_triangle_strategy  # noqa: F401
+import src.strategies.harmonic_abcd_strategy  # noqa: F401
+import src.strategies.ma_cloud_rsi_macd_strategy  # noqa: F401
+import src.strategies.macd_rsi_stoch_strategy  # noqa: F401
+
 from src.strategies.contracts import Assignment, Decision, SignalType
 from src.strategies.registry import (
     _discover_strategies,
@@ -88,7 +96,9 @@ def test_literal_names_match_registry():
     from src.strategies.flat_triangle_strategy import FlatTriangleStrategy
     from src.strategies.harmonic_abcd_strategy import HarmonicAbcdStrategy
     from src.strategies.ma_cloud_rsi_macd_strategy import MaCloudRsiMacdStrategy
+    from src.strategies.cluster_reversal_strategy import ClusterReversalStrategy
 
+    register(ClusterReversalStrategy)
     register(MacdRsiStochStrategy)
     register(FlatTriangleStrategy)
     register(HarmonicAbcdStrategy)

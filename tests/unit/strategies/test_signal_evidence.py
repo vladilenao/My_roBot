@@ -93,7 +93,13 @@ def _strategy(name: str):
 
 def _first_signal(name: str, case: str):
     strategy = _strategy(name)
-    ta = strategy.compute(_candles(case))
+    if name == "cluster_reversal":
+        # Стратегии кластерных баров нужны колонки cluster_*: кадр с разворотом после проторговки.
+        from tests.unit.strategies.cluster_frames import long_setup
+
+        ta = strategy.compute(long_setup(background=80))
+    else:
+        ta = strategy.compute(_candles(case))
     holds = 0
     for end in range(strategy.required_history(), len(ta) + 1):
         decision = strategy.decide(ta.iloc[:end], timeframe="1h")

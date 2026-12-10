@@ -41,7 +41,7 @@
 | `api` | `client.py`, `instruments.py`, `retry.py` | Обёртка над Tinkoff API (потоки свечей, ретраи, метаданные контрактов). |
 | `data` | `cache.py`, `loader.py`, `htf_provider.py` | Кэш рыночных данных по парам и загрузка свечей (`load_candles`), провайдер старших ТФ для фильтров. |
 | `market_context` | `context_cache.py`, `models.py`, `sr_levels.py`, `trend.py` | Рыночный контекст по парам: тренд, уровни поддержки/сопротивления. |
-| `market_structure` | `swings.py`, `harmonic.py`, `fibonacci.py` | Структура рынка: свинг-детектор, формация AB=CD, уровни Фибо. |
+| `market_structure` | `swings.py`, `harmonic.py`, `fibonacci.py`, `range.py`, `spread.py` | Структура рынка: свинг-детектор, формация AB=CD, уровни Фибо, детектор проторговки и класс спреда по медиане (add-cluster-reversal-strategy). |
 | `strategies` | `*_strategy.py`, `base_strategy.py`, `registry.py`, `signals.py`, `contracts.py`, `names.py`, `indicators/` | Входные стратегии. `Decision` — входное событие (BUY/SELL/HOLD + ориентир входа и время доступности); контракты `Assignment` несут `id`/`management`/`priority`. |
 | `trade_management` | `models.py`, `actions.py`, `manager.py`, `state.py`, `audit.py`, `profiles/`, `opposite_signals.py` | **Управление сделкой**: `TradePlan`/`TradeState`/`TargetPlan`, адресные команды, `TradeManager` (фазы, маршрутизация, допуск), чистые переходы фаз, `CalculationTrace`, четыре профиля (`levels_rr`, `atr_trend`, `ma_cloud`, `pattern_targets`). |
 | `decision` | `filter.py`, `filters/` | Пост-фильтр **входных** кандидатов (`raw`, `basic_levels`, `triple_screen`); выходы и сокращения фильтр не проходят. |
@@ -136,7 +136,11 @@ PnL, баланс и идентификатор заявки. Журнал со�
 - `registry.get_strategy(name)` мапит имя → класс/конфиг; `validate_assignments`
   сверяет назначения.
 - Реализованные стратегии входа: `macd_rsi_stoch`, `flat_triangle`, `harmonic_abcd`,
-  `ma_cloud_rsi_macd`. MA Cloud отдаёт входные события по трём подтверждениям
+  `ma_cloud_rsi_macd`, `cluster_reversal` (кластерный разворот по меткам баров ClusterSource, вход стоп-заявкой;
+  `docs/strategies/cluster-reversal.md`).
+- Параметры стратегии (если она объявила схему `PARAMETERS`, `src/strategies/parameters.py`) хранятся в
+  справочнике профилем вида `strategy`; привязка ссылается на него полем `strategy_profile`, экземпляр стратегии —
+  на (стратегия, ТФ, профиль, ревизия профиля). MA Cloud отдаёт входные события по трём подтверждениям
   (MA-облако, RSI 50, MACD 0) детерминированно — без ведения «виртуальной» позиции;
   её прежние доборы/выходы перенесены в профиль `ma_cloud`.
 

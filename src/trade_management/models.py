@@ -207,6 +207,8 @@ class TradePlan:
     entry_order_type: EntryOrderType = EntryOrderType.MARKET
     requested_quantity: int | None = None
     price_step: Decimal | None = None
+    # Срок стоп-заявки на вход (add-cluster-reversal-strategy); ``None`` — срок по ТФ, как раньше.
+    entry_expires_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if self.price_step is not None:
@@ -227,9 +229,11 @@ class TradePlan:
             PortfolioBudgetPolicy(admission["portfolio_pct"])
         object.__setattr__(self, "admission_snapshot", _freeze(admission))
         if self.algorithm_version == CURRENT_ALGORITHM and (
-            self.cost_snapshot is None or self.entry_order_type is not EntryOrderType.LIMIT
+            self.cost_snapshot is None or self.entry_order_type not in (EntryOrderType.LIMIT, EntryOrderType.STOP)
         ):
-            raise ValueError("economics-v2 requires a cost snapshot and limit entry")
+            raise ValueError("economics-v2 requires a cost snapshot and limit entry (or stop entry)")
+        if self.entry_order_type is EntryOrderType.STOP and self.entry_expires_at is None:
+            raise ValueError("stop entry requires entry_expires_at")
         if not all((self.trade_id, self.assignment_id, self.instrument_id, self.signal_id)):
             raise ValueError("trade, assignment, instrument, and signal identifiers are required")
         if self.side not in {"BUY", "SELL"}:

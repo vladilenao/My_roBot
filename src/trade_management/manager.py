@@ -6,7 +6,7 @@ import json
 import sqlite3
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Callable, Mapping, Sequence
 from uuid import uuid4
 from contextlib import contextmanager
@@ -17,7 +17,7 @@ from src.market_calendar.expiry import expiry_cutoff
 from src.portfolio.risk import PortfolioRiskManager, RiskLimits, RiskTrade
 from src.scheduler.clock import Clock, as_aware, as_clock
 from src.scheduler.timing import tf_period_minutes
-from src.strategies.contracts import SignalType
+from src.strategies.contracts import Decision, SignalType
 from src.trade_journal.reducer import ExecutionReducer
 from src.trade_journal.observations import observe_bar
 from src.trade_journal.storage import RecoveredTrade, ReservationCandidate, Storage
@@ -228,6 +228,36 @@ def _known_timeframe(timeframe: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def stop_entry_signal(decision: Decision, price_step: Decimal) -> Decision:
+    """Событие со стоп-входом → событие с ценой срабатывания (add-cluster-reversal-strategy): ориентир плюс сдвиг
+    в шагах цены, BUY — вверх на сетку, SELL — вниз. Профиль планирует от этой цены, ``reference_entry`` = она."""
+    if price_step <= 0:
+        raise ValueError("price_step must be positive")
+    base = Decimal(str(decision.price))
+    offset = price_step * decision.entry.offset_ticks
+    if decision.signal_type is SignalType.BUY:
+        trigger = ((base + offset) / price_step).to_integral_value(rounding=ROUND_CEILING) * price_step
+    else:
+        trigger = ((base - offset) / price_step).to_integral_value(rounding=ROUND_FLOOR) * price_step
+    return replace(decision, price=float(trigger))
+
+
+def _entry_overdue(plan_data, acked_at: datetime, now: datetime) -> bool:
+    """Истёк ли срок незаполненного входа: срок стоп-входа плана, иначе срок по ТФ от подтверждения заявки.
+
+    ``plan_data`` — ``TradePlan`` или JSON плана из журнала.
+    """
+    if isinstance(plan_data, Mapping):
+        raw = plan_data.get("entry_expires_at")
+        expires = None if raw is None else datetime.fromisoformat(str(raw))
+        timeframe = str(plan_data.get("timeframe", ""))
+    else:
+        expires, timeframe = getattr(plan_data, "entry_expires_at", None), plan_data.timeframe
+    if expires is not None:
+        return now >= as_aware(expires)
+    return now - as_aware(acked_at) > timedelta(seconds=_entry_ttl_seconds(timeframe))
 
 
 def _entry_ttl_seconds(timeframe: str) -> int:
@@ -450,7 +480,7 @@ class TradeManager:
                 continue  # отмена уже ожидает: вторую не создаём
             ttl = timedelta(seconds=_entry_ttl_seconds(plan.timeframe))
             if recovered.entry_ack_at is not None:
-                if now - as_aware(recovered.entry_ack_at) <= ttl:
+                if not _entry_overdue(plan, recovered.entry_ack_at, now):
                     continue
                 log.info("Сверка сроков %s: отмена незаполненного входа %s (истёк срок ожидания исполнения)",
                          plan.instrument_id, plan.trade_id)
@@ -1052,8 +1082,7 @@ class TradeManager:
                                      "AND status='ACK' ORDER BY updated_at DESC LIMIT 1", (action.trade_id,)).fetchone()
             if ack is None:
                 return deny("entry-ack-unconfirmed")
-            timeframe = json.loads(plan_json).get("timeframe", "")
-            if now - as_aware(datetime.fromisoformat(ack[0])) <= timedelta(seconds=_entry_ttl_seconds(timeframe)):
+            if not _entry_overdue(json.loads(plan_json), datetime.fromisoformat(ack[0]), now):
                 return deny("entry-timeout-not-due")
             self.dispatch_block_reasons.pop(action.command_id, None)
             return True
@@ -1282,6 +1311,9 @@ class TradeManager:
         ``signal.admission`` после (add-decision-trace-api); HOLD трасс не пишет.
         """
         if decision.signal_type is SignalType.HOLD:
+            if getattr(decision, "skip", None) is not None:
+                # Пропуск без внешних данных (cluster_bar_missing): только трасса, без плана и заявок.
+                self._record_signal_trace(assignment, decision)
             return SignalAdmission()
         self._record_signal_trace(assignment, decision)
         admission = self._admit_signal(assignment, decision, instrument, frame, context, timeframe=timeframe)
@@ -2082,7 +2114,7 @@ class TradeManager:
             ack = recovered.entry_ack_at
             if ack is None:
                 continue
-            if now - ack <= timedelta(seconds=_entry_ttl_seconds(plan.timeframe)):
+            if not _entry_overdue(plan, ack, now):
                 continue
             log.info("manage %s: отмена незаполненного входа %s (истёк срок ожидания исполнения)", ticker, plan.trade_id)
             action = CancelEntry(
@@ -2266,6 +2298,8 @@ class TradeManager:
         snapshot = build_profile_snapshot(
             assignment.management, profile_parameters, self._profile_versions.get(assignment.management, 1)
         )
+        if getattr(decision, "entry", None) is not None:
+            decision = stop_entry_signal(decision, Decimal(str(meta.price_step)))
         commission_pct, commission_source = self._commission_percent(instrument)
         market = build_management_market(
             contract=meta,
@@ -2398,6 +2432,7 @@ class TradeManager:
             quantity=quantity,
             order_type=plan.entry_order_type,
             limit_price=plan.reference_entry if plan.entry_order_type == "limit" else None,
+            trigger_price=plan.reference_entry if plan.entry_order_type == "stop" else None,
         )
         go = Decimal(str(meta.go_buy if plan.side == "BUY" else meta.go_sell))
         reservation = ReservationCandidate(
@@ -3140,6 +3175,8 @@ def _plan_payload(plan: TradePlan) -> dict[str, object]:
             "commission": str(plan.cost_snapshot.commission), "slippage": str(plan.cost_snapshot.slippage),
         },
         "admission_snapshot": _json_value(plan.admission_snapshot),
+        # Срок стоп-входа (add-cluster-reversal-strategy) — только у плана со сроком: прежние планы без изменений.
+        **({} if plan.entry_expires_at is None else {"entry_expires_at": plan.entry_expires_at.isoformat()}),
     }
 
 

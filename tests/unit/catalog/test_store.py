@@ -111,7 +111,7 @@ def test_import_journal_has_full_binding_state(tmp_path):
     assert created["action"] == "create" and created["before"] is None
     assert created["after"] == {"id": "sber-macd", "strategy": "macd_rsi_stoch", "management": "levels_rr",
                                 "filter": "basic_levels", "priority": 10, "timeframe": "4h", "clusters": "shadow",
-                                "instrument": {"type": "share", "key": "SBER"}, "status": "active"}
+                                "strategy_profile": None, "instrument": {"type": "share", "key": "SBER"}, "status": "active"}
     [instrument] = store.changes(entity="instrument", entity_id="share:SBER")
     assert instrument["after"] == {"type": "share", "key": "SBER", "timeframe": "4h", "status": "active"}
 
@@ -123,7 +123,7 @@ def test_import_is_idempotent(tmp_path):
     again = store.import_catalog(BindingCatalog.from_mappings({"GAZP": [_a("gazp")]}), source="robot.toml")
     assert not again.imported and again.revision == 1 and (again.instruments, again.bindings) == (2, 3)
     assert store.snapshot().instruments == SMALL.instruments
-    assert _rows(path, "catalog_changes") == 1 + 2 + 3 + 7      # + профили конфигурации (add-binding-catalog-profiles)
+    assert _rows(path, "catalog_changes") == 1 + 2 + 3 + 8      # + профили конфигурации (add-binding-catalog-profiles)
 
 
 def test_import_without_bindings_left_is_not_repeated(tmp_path):

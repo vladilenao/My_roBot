@@ -1204,8 +1204,28 @@ class TradingContour:
     def finish(self) -> None:
         """Отчёт исторического прогона — и для штатного, и для аварийного финиша."""
         storage = None if self.runtime is None else self.runtime.storage
+        self._note_cluster_misses()
         _finish_history(storage, self.settings.session, self.services.data_cache, self.services.timeline,
                         self.settings.state_dir, self.settings.market_data_sync, bindings=self._bindings())
+
+    def _note_cluster_misses(self) -> None:
+        """Пропуски без кластерного бара и параметры стратегий привязок — в блок ``cluster_bars`` отчёта (КБ6)."""
+        from src.clusters.bars_view import needs_cluster_bars
+
+        session = self.settings.session
+        inputs = getattr(self, "binding_inputs", None)
+        bindings = [binding for binding in self.settings.catalog.bindings() if needs_cluster_bars(binding)]
+        if inputs is None or not bindings or session is None:
+            return
+        profiles = self.settings.catalog.strategy_profiles()
+        summary = dict(getattr(session, "cluster_bars", None) or {})
+        summary["bindings"] = [
+            {"binding": binding.id, "strategy_profile": binding.strategy_profile,
+             "parameters": (profiles.get(binding.strategy_profile) or (None, None))[1],
+             "missing_decisions": inputs.missing.get(binding.id, 0),
+             "missing_candidates": inputs.missing_candidates.get(binding.id, 0)}
+            for binding in bindings]
+        session.cluster_bars = summary
 
     def _bindings(self) -> list | None:
         """Связки, по которым торговал прогон, — в ``report.json`` (add-history-preflight-api)."""

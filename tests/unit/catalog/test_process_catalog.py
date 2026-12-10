@@ -35,12 +35,12 @@ def test_robot_imports_starter_once_and_trades_the_stored_catalog(tmp_path, capl
     assert info == {"revision": 1, "edited": False, "legacy_config": None}
     assert run._catalog().revision == 1 and run._catalog().instruments == STARTER.instruments
     assert ("Справочник привязок импортирован из default-catalog.json в core.sqlite3: инструментов 23, привязок 88, "
-            "профилей 7") in caplog.text
+            "профилей 8") in caplog.text
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="run"):
         assert run._prepare_catalog(path, legacy=None) == info
     assert "импортирован" not in caplog.text
-    assert len(CatalogStore(path).changes(limit=1000)) == 1 + 23 + 88 + 7
+    assert len(CatalogStore(path).changes(limit=1000)) == 1 + 23 + 88 + 8
 
 
 def test_robot_refuses_catalog_with_unknown_profile(tmp_path, monkeypatch):
