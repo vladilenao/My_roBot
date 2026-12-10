@@ -1,4 +1,6 @@
-"""``TInvestBroker`` — исполнение команд ``TradeManager`` настоящими заявками (add-tinvest-orders).
+"""``LiveBroker`` — исполнение команд ``TradeManager`` настоящими заявками (add-tinvest-orders, refactor-broker-port).
+
+Брокер — через порты ``src.broker_contour.port``: адаптер передаёт сборка, SDK здесь неизвестен.
 
 ``submit`` отвечает сразу: ``ACK`` (принята или судьба неизвестна) либо
 ``REJECT``. Исполнения, подтверждённые снятия и поздние отказы приходят позже:
@@ -23,13 +25,12 @@ from typing import Callable, Mapping
 
 from src.broker.journal_broker import JournalBroker, stop_triggered
 from src.broker.port import BrokerPort, ExecutionEvent, ExecutionStatus, FeeSource
-from src.broker_contour.api import OrderFailure, OrderReport
+from src.broker_contour.port import BrokerApi, MarginLimits, OrderFailure, OrderReport
 from src.broker_contour.orders import (ACCEPTED, CANCELLED, CANCELLING, FILLED, PARTIAL, REJECTED, SENDING, UNKNOWN,
                                        LedgerExecution, LedgerOrder, OrderLedger, order_key)
 from src.broker_contour.stops import StopKeeping, StopLedger
-from src.broker_contour.prices import (PriceCard, card_from_meta, entry_limit, executed_lots, exit_limit,
-                                       fill_average, in_band, target_limit, to_step, trade_lots, trade_price,
-                                       with_margin)
+from src.broker_contour.prices import (PriceBook, PriceCard, card_from_meta, entry_limit, executed_lots, exit_limit,
+                                       in_band, target_limit, to_step, trade_lots, with_margin)
 from src.events.event import Event
 from src.events.types import EventType
 from src.logging_setup import get_logger
@@ -43,11 +44,16 @@ _STATE = {"new": ACCEPTED, "partial": PARTIAL, "fill": FILLED, "cancelled": CANC
 ENTRY_KINDS = ("entry", "add")
 EXIT_KINDS = ("exit", "stop", "emergency", "broker_stop")
 CANCEL_CONFIRM_SECS = 10
+ORDER_LOST = timedelta(seconds=15)   # сколько ждать заявку с потерянным ответом, прежде чем верить, что её нет
 SYNC_EVERY_SECS = 60
-MARGIN_EVERY = timedelta(days=1)
 MINUTE = timedelta(minutes=1)
+MARGIN_RETRY = timedelta(minutes=5)   # ГО не прочитано — следующая попытка не раньше (fix-margin-refresh-retry)
+# Цель отклонена «торги закрыты» (fix-target-retry-closed-market): следующая попытка — в начале окна торгов
+# по расписанию с запасом, без расписания — через паузу; ошибка расписания задерживает цель не дольше потолка.
+CLOSED_TARGET_RETRY = timedelta(minutes=5)
+CLOSED_TARGET_GRACE = timedelta(seconds=10)
+CLOSED_TARGET_LONGEST = timedelta(hours=6)
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-BY_ORDER = "tinvest-order:"    # исполнение без сделок биржи: tinvest-order:<номер заявки>:<итог lots_executed>
 _CENT = Decimal("0.01")
 
 
@@ -113,8 +119,16 @@ class ExitJob:
     rejected_reported: bool = False
 
 
-class TInvestBroker(StopKeeping, BrokerPort):
-    def __init__(self, api, ledger: OrderLedger, *, contour: str, policy: ExitPolicy = ExitPolicy(),
+class LiveBroker(StopKeeping, BrokerPort):
+    """Брокер контура на настоящих заявках.
+
+    ``book`` — карточки цен, общие с адаптером; ``margin_limits`` — объём по обеспечению брокера (только у
+    «Счёта»); ``fills_prefix`` — номера исполнений ``<префикс>:<сделка>`` и ``<префикс>-order:<заявка>:<лоты>``
+    (у Т-Инвест ``tinvest``: номера старых баз не меняются); ``margin_every`` — как часто перечитывать ГО.
+    """
+
+    def __init__(self, api: BrokerApi, ledger: OrderLedger, *, contour: str, book: PriceBook, fills_prefix: str,
+                 margin_every: timedelta, margin_limits: MarginLimits | None = None, policy: ExitPolicy = ExitPolicy(),
                  publish: Callable[[Event], None] = lambda event: None,
                  journal_has: Callable[[str], bool] = lambda execution_id: False,
                  entry_ttl: Callable[[str], int] = lambda timeframe: 3600,
@@ -122,6 +136,10 @@ class TInvestBroker(StopKeeping, BrokerPort):
                  stops: StopLedger | None = None,
                  order_outcome: Callable[[bool, str], None] = lambda accepted, reason: None):
         self._api = api
+        self._margin_limits = margin_limits   # «Счёт»: объём входа не больше GetMaxLots (fix 30042)
+        self._fill = f"{fills_prefix}:"              # исполнение по сделке биржи: <префикс>:<номер сделки>
+        self._by_order = f"{fills_prefix}-order:"    # без сделок биржи: <префикс>-order:<заявка>:<итог lots_executed>
+        self._margin_every = margin_every
         self._ledger = ledger
         ledger.clock = clock
         self._contour = contour
@@ -139,15 +157,21 @@ class TInvestBroker(StopKeeping, BrokerPort):
         self._emitted: set[str] = set()
         self._applied: dict[str, tuple[str, dict]] = {}   # исполнение → (сделка, что оно изменило в представлении)
         self._contracts: dict = {}
-        self._cards: dict[str, PriceCard] = {}
+        self._book = book
+        self._cards: dict[str, PriceCard] = book.cards
         self._margins: dict[str, dict] = {}
         self._margin_at: dict[str, datetime] = {}
+        self._margin_retry_at: dict[str, datetime] = {}   # UID → не спрашивать ГО раньше (после отказа)
         self._names: dict[str, str] = {}
-        self._keys: dict[str, str] = {}              # UID брокера → ключ инструмента контура (тикер или UID)
+        self._keys: dict[str, str] = book.keys       # UID брокера → ключ инструмента контура (тикер или UID)
         self._last_close: dict[str, Decimal] = {}
         self._processed_bars: set[tuple[str, datetime]] = set()
         self._sync: set[str] = set()
         self._target_retry: dict[str, datetime] = {}
+        self._target_alarmed: set[str] = set()       # «сделка:цель» с тревогой об отказе до успешной постановки
+        self._closed_rejects: set[str] = set()       # ключи заявок, отклонённых «торги закрыты»
+        # ``(ключ инструмента, now) → начало ближайшего окна торгов`` (UTC); ``None`` — окно идёт или неизвестно.
+        self._order_window: Callable[[str, datetime], datetime | None] = lambda key, now: None
         self._last_sync: datetime | None = None
         self.fills_since_capital = False
         self.stream_link = "ok"
@@ -164,6 +188,10 @@ class TInvestBroker(StopKeeping, BrokerPort):
     def set_names(self, names: Mapping[str, str] | None) -> None:
         self._names.update(names or {})
 
+    def set_order_window(self, provider: Callable[[str, datetime], datetime | None]) -> None:
+        """Расписание инструментов контура: когда снова ставить цель после отказа «торги закрыты»."""
+        self._order_window = provider
+
     def contract_for(self, uid: str):
         """Карточка для допуска и бюджета ``TradeManager``: ГО — из ``GetFuturesMargin``, если прочитано."""
         meta = self._contracts.get(uid)
@@ -172,24 +200,60 @@ class TInvestBroker(StopKeeping, BrokerPort):
             return meta
         return replace(meta, go_buy=float(margin["go_buy"]), go_sell=float(margin["go_sell"]))
 
+    def entry_lots_limit(self, key: str, side: str, price: Decimal) -> int | None:
+        """Лоты входа, которые брокер даёт по обеспечению счёта; ``None`` — не спрашиваем или нет ответа.
+
+        Цена — та же, что уйдёт в заявку (на сетке шага в безопасную сторону).
+        Сбой запроса не запрещает вход: остаётся проверка ГО бюджета.
+        """
+        if self._margin_limits is None:
+            return None
+        card = self._card_for(key)
+        if card is None:
+            return None
+        try:
+            return int(self._margin_limits.max_lots(card.uid, side, entry_limit(card, Decimal(str(price)), side)))
+        except OrderFailure as failure:
+            log.warning("Лимит лотов %s у брокера не прочитан: %s", self._display(key), failure.kind)
+            return None
+
     def refresh_margins(self, now: datetime) -> list[str]:
-        """ГО фьючерсов из ``GetFuturesMargin``: при допуске инструмента и раз в сутки."""
+        """ГО фьючерсов у брокера: при допуске инструмента и раз в ``margin_every``.
+
+        Истёкший контракт не спрашивается: брокер его уже не знает, а карточка остаётся для сделок по нему.
+        Отказ откладывает следующую попытку на ``MARGIN_RETRY``, но не дальше ``margin_every``
+        (fix-margin-refresh-retry: Финам 03.12 отклонял ГО истёкшего BR-12.26 дважды в секунду).
+        """
         updated = []
         for uid in list(self._cards):
             card = self._card_for(uid)
-            if card is None or not card.future or (uid in self._margin_at and now - self._margin_at[uid] < MARGIN_EVERY):
+            if card is None or not card.future or self._expired(uid, now):
+                continue
+            if uid in self._margin_at and now - self._margin_at[uid] < self._margin_every:
+                continue
+            if uid in self._margin_retry_at and now < self._margin_retry_at[uid]:
                 continue
             try:
                 margin = self._api.futures_margin(card.uid)
             except OrderFailure as failure:
+                self._margin_retry_at[uid] = now + min(MARGIN_RETRY, self._margin_every)
                 log.warning("ГО %s не прочитано: %s", self._display(uid), failure.kind)
                 continue
             with self._lock:
                 self._margins[uid] = margin
                 self._margin_at[uid] = now
+                self._margin_retry_at.pop(uid, None)
                 self._cards[uid] = with_margin(card, margin)
             updated.append(uid)
         return updated
+
+    def _expired(self, uid: str, now: datetime) -> bool:
+        """Контракт истёк: ``expiration_date`` карточки ядра (naive UTC) не позже ``now``."""
+        expiration = getattr(self._contracts.get(uid), "expiration_date", None)
+        if expiration is None:
+            return False
+        moment = now.astimezone(timezone.utc).replace(tzinfo=None) if now.tzinfo else now
+        return expiration <= moment
 
     def _display(self, uid: str) -> str:
         key = self._keys.get(uid, uid)
@@ -215,7 +279,7 @@ class TInvestBroker(StopKeeping, BrokerPort):
         return card
 
     def _card_by_uid(self, uid: str) -> PriceCard:
-        return self._cards.get(self._keys.get(uid, uid)) or PriceCard(uid, Decimal(0), Decimal(0))
+        return self._book.by_uid(uid)
 
     def key_for(self, uid: str) -> str:
         return self._keys.get(uid, uid)
@@ -351,7 +415,7 @@ class TInvestBroker(StopKeeping, BrokerPort):
     def _send(self, row: LedgerOrder, now: datetime, *, resend: bool = False) -> LedgerOrder:
         """Строка журнала до вызова, затем ``PostOrder``; ошибки по виду из ``api.classify``."""
         if resend:
-            row = self._ledger.update(row.key, state=SENDING, sends=row.sends + 1)
+            row = self._ledger.update(row.key, state=SENDING, sends=row.sends + 1, sent_at=now.isoformat())
             self._notify("resent", row)
         else:
             row = self._ledger.create(row)
@@ -384,6 +448,9 @@ class TInvestBroker(StopKeeping, BrokerPort):
             self._notify("unknown", row)
             return row
         reason = "rate-limited" if failure.kind == "rate_limited" else failure.reason
+        if failure.kind == "market_closed" and row.kind == "target":
+            self._closed_rejects.add(row.key)       # штатно: цель встанет после открытия, без тревоги
+            return self._ledger.update(row.key, state=REJECTED, reason=reason)
         log.warning("Заявка %s %s отклонена: %s", row.kind, self._display(row.instrument_uid), failure)
         return self._ledger.update(row.key, state=REJECTED, reason=reason)
 
@@ -429,13 +496,13 @@ class TInvestBroker(StopKeeping, BrokerPort):
         card = self._card_by_uid(row.instrument_uid)
         known = self._ledger.executions(row.key)
         seen = {e.execution_id for e in known}
-        fresh = [trade for trade in report.trades if f"tinvest:{trade.trade_id}" not in seen]
+        fresh = [trade for trade in report.trades if f"{self._fill}{trade.trade_id}" not in seen]
         if fresh:
             self.note_fill(row.instrument_uid)
             lots = trade_lots(card, [t.quantity for t in fresh], report.lots_executed - sum(e.lots for e in known))
             for trade, quantity in zip(fresh, lots):
-                self._ledger.add_execution(LedgerExecution(f"tinvest:{trade.trade_id}", row.key, quantity,
-                                                           trade_price(card, trade.price, trade.in_rub), trade.at))
+                self._ledger.add_execution(LedgerExecution(f"{self._fill}{trade.trade_id}", row.key, quantity,
+                                                           trade.price, trade.at))
             self._settle(row)
         values = self._executed(row)
         if min(report.lots_executed, row.lots) > values["lots_executed"]:
@@ -465,20 +532,20 @@ class TInvestBroker(StopKeeping, BrokerPort):
     def _settle(self, row: LedgerOrder) -> bool:
         """Объём исполнений заявки не больше её лотов и итога брокера; ``True`` — что-то перекрыто.
 
-        Исполнение ``tinvest-order:`` пишется по сумме заявки, когда сделок биржи ещё нет. Сделки стрима,
+        Исполнение ``<префикс>-order:`` пишется по сумме заявки, когда сделок биржи ещё нет. Сделки стрима,
         пришедшие после, — те же лоты: лишнее снимается с непроведённых исполнений, сначала с исполнения
         без сделок, затем с последних сделок. Проведённое в журнал сделок не трогается.
         """
         executions = self._ledger.executions(row.key)
         limit = min([row.lots, *(int(e.execution_id.rsplit(":", 1)[1]) for e in executions
-                                 if e.execution_id.startswith(BY_ORDER))])
+                                 if e.execution_id.startswith(self._by_order))])
         excess = sum(e.lots for e in executions) - limit
         if excess <= 0:
             return False
         free = [e for e in executions if not e.consumed and e.execution_id not in self._emitted
                 and not self._journal_has(e.execution_id)]
-        free = [e for e in free if e.execution_id.startswith(BY_ORDER)] + [
-            e for e in reversed(free) if not e.execution_id.startswith(BY_ORDER)]
+        free = [e for e in free if e.execution_id.startswith(self._by_order)] + [
+            e for e in reversed(free) if not e.execution_id.startswith(self._by_order)]
         log.warning("Исполнения заявки %s %s сверх итога брокера на %d лот.: лишнее перекрыто",
                     row.kind, self._display(row.instrument_uid), excess)
         for execution in free:
@@ -494,9 +561,9 @@ class TInvestBroker(StopKeeping, BrokerPort):
 
     # --- неизвестные заявки и досверка ----------------------------------------
     def _resolve(self, row: LedgerOrder, now: datetime) -> None:
-        """Поиск по ключу: найдена — её состояние; пусто — повтор тем же ключом или итог «не дошла»."""
+        """Поиск по ключу: найдена — её состояние; пусто дольше ``ORDER_LOST`` — повтор тем же ключом или «не дошла»."""
         try:
-            report = self._api.order_by_key(row.key)
+            report = self._api.order_state(row.instrument_uid, row.key, row.broker_order_id or None)
         except OrderFailure as failure:
             log.warning("Поиск заявки по ключу не удался: %s", failure.kind)
             return
@@ -509,6 +576,8 @@ class TInvestBroker(StopKeeping, BrokerPort):
             return
         if row.reason == "duplicate":
             return  # брокер назвал ключ занятым, а поиск пуст — спросим снова на следующем шаге
+        if now - datetime.fromisoformat(row.sent_at) < ORDER_LOST:
+            return  # брокер мог ещё не зарегистрировать принятую заявку (fix-lost-order-resend)
         if self._actual(row, now):
             self._send(row, now, resend=True)
         else:
@@ -561,8 +630,9 @@ class TInvestBroker(StopKeeping, BrokerPort):
 
     def _refresh(self, row: LedgerOrder, now: datetime) -> None:
         try:
-            report = (self._api.order_by_exchange_id(row.broker_order_id) if row.kind == "broker_stop"
-                      else self._api.order_by_key(row.key))
+            # Заявку, порождённую стоп-заявкой, брокер знает только по номеру: нашего ключа у неё нет.
+            report = self._api.order_state(row.instrument_uid, None if row.kind == "broker_stop" else row.key,
+                                           row.broker_order_id or None)
             if report is not None and row.kind == "broker_stop":
                 report = replace(report, key=row.key)
         except OrderFailure as failure:
@@ -575,13 +645,12 @@ class TInvestBroker(StopKeeping, BrokerPort):
         self._apply_report(row, report, now)
         executed = sum(e.lots for e in self._ledger.executions(row.key))
         rest = min(report.lots_executed, row.lots) - executed
-        if report.terminal and rest > 0 and not report.trades and report.executed_rub:
+        if report.terminal and rest > 0 and not report.trades and report.average is not None:
             # Брокер сообщил исполнение без сделок биржи и в stages (в песочнице stages всегда пусты):
             # остаток проводится по средней заявки за вычетом уже известных сделок.
             card = self._card_by_uid(row.instrument_uid)
             known = self._ledger.executions(row.key)
-            average = fill_average(card, report.executed_rub, report.lots_executed, report.initial_rub,
-                                   report.lots_requested)
+            average = report.average
             price = average
             if known:
                 price = to_step((average * report.lots_executed - sum(e.price * e.lots for e in known)) / rest,
@@ -593,7 +662,7 @@ class TInvestBroker(StopKeeping, BrokerPort):
             # по операциям её не сопоставить, номера сделки биржи у заглушки нет.
             fee = fee_share(report.executed_fee, rest, report.lots_executed)
             self._ledger.add_execution(LedgerExecution(
-                f"tinvest-order:{report.broker_order_id}:{report.lots_executed}", row.key, rest, price, now, fee=fee))
+                f"{self._by_order}{report.broker_order_id}:{report.lots_executed}", row.key, rest, price, now, fee=fee))
             self._apply_report(self._ledger.get(row.key), replace(report, trades=()), now)
 
     # --- обслуживание: выходы, цели, итоги ------------------------------------
@@ -784,10 +853,32 @@ class TInvestBroker(StopKeeping, BrokerPort):
             row = self._send(LedgerOrder(order_key(f"{trade_id}:tp:{target.target_id}:{number}"),
                                          f"{trade_id}:tp:{target.target_id}", trade_id, "target", card.uid,
                                          view.exit_side, "limit", wanted, price, target_id=target.target_id), now)
-            if row.state == REJECTED:
-                self._target_retry[f"{trade_id}:{target.target_id}"] = now + timedelta(seconds=self._policy.retry_secs)
-                if retry is None:
+            mark = f"{trade_id}:{target.target_id}"
+            if row.key in self._closed_rejects:
+                self._closed_rejects.discard(row.key)
+                self._target_retry[mark] = self._closed_retry(view.plan.instrument_id, row, now)
+            elif row.state == REJECTED:
+                self._target_retry[mark] = now + timedelta(seconds=self._policy.retry_secs)
+                if mark not in self._target_alarmed:
+                    self._target_alarmed.add(mark)
                     self._notify("exit_rejected", row, reason=row.reason)
+            else:
+                self._target_retry.pop(mark, None)
+                self._target_alarmed.discard(mark)    # следующий настоящий отказ — снова с тревогой
+
+    def _closed_retry(self, key: str, row: LedgerOrder, now: datetime) -> datetime:
+        """Когда снова ставить цель, отклонённую «торги закрыты»: начало окна торгов по расписанию."""
+        try:
+            opens = self._order_window(key, now)
+        except Exception as exc:   # расписание не должно ломать сопровождение сделки
+            log.warning("Расписание %s недоступно: %s", self._display(row.instrument_uid), type(exc).__name__)
+            opens = None
+        wait = CLOSED_TARGET_RETRY if opens is None else \
+            max(MINUTE, min(_utc_naive(opens) - _utc_naive(now) + CLOSED_TARGET_GRACE, CLOSED_TARGET_LONGEST))
+        at = now + wait
+        log.info("Цель %s %s: торги закрыты, следующая попытка %s UTC", row.target_id,
+                 self._display(row.instrument_uid), f"{_utc_naive(at):%d.%m %H:%M:%S}")
+        return at
 
     def _unsettled(self, trade_id: str, job_id: str | None = None) -> bool:
         """Исполнения сделки ещё не учтены её представлением — объём выхода и целей по нему считать нельзя.
@@ -903,7 +994,7 @@ class TInvestBroker(StopKeeping, BrokerPort):
             view.target_filled[row.target_id] = view.target_filled.get(row.target_id, 0) + execution.lots
             applied["target"] = (row.target_id, execution.lots)
             target = next((t for t in plan.targets if t.target_id == row.target_id), None)
-            command = f"{row.trade_id}:pv:tp:{row.target_id}:{execution.execution_id.removeprefix('tinvest:')}"
+            command = f"{row.trade_id}:pv:tp:{row.target_id}:{execution.execution_id.removeprefix(self._fill)}"
             return ExecutionEvent(command_id=command, order_id=command, status=ExecutionStatus.FILL,
                                   reason=f"tp:{row.target_id}",
                                   reference_price=None if target is None else target.price, reference_kind="target",
@@ -913,7 +1004,7 @@ class TInvestBroker(StopKeeping, BrokerPort):
             job.executed += execution.lots
             applied["job"] = (job.job_id, execution.lots)
         if ":pv:stop:" in row.job:
-            command = f"{row.job}:{execution.execution_id.removeprefix('tinvest:')}"
+            command = f"{row.job}:{execution.execution_id.removeprefix(self._fill)}"
             return ExecutionEvent(command_id=command, order_id=command, status=ExecutionStatus.FILL, reason="protective",
                                   reference_price=view.confirmed_stop, reference_kind="stop",
                                   order_side=view.exit_side, slippage_source="broker", **common)
@@ -1024,7 +1115,7 @@ class TInvestBroker(StopKeeping, BrokerPort):
 
     @staticmethod
     def _outcome(action: TradeAction, now: datetime, status: ExecutionStatus, reason: str) -> ExecutionEvent:
-        return TInvestBroker._outcome_ids(action.command_id, action.trade_id, now, status, reason)
+        return LiveBroker._outcome_ids(action.command_id, action.trade_id, now, status, reason)
 
     @staticmethod
     def _outcome_ids(command_id: str, trade_id: str, now: datetime, status: ExecutionStatus,
@@ -1035,6 +1126,10 @@ class TInvestBroker(StopKeeping, BrokerPort):
         return ExecutionEvent(execution_id=execution_id, order_id=command_id, command_id=command_id,
                               trade_id=trade_id, status=status, filled_quantity=0, price=None, fee=Decimal("0"),
                               timestamp=now, reason=reason, fee_source=FeeSource.UNKNOWN)
+
+
+def _utc_naive(moment: datetime) -> datetime:
+    return moment if moment.tzinfo is None else moment.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def _broker_reject(reason: str | None) -> bool:

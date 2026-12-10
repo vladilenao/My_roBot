@@ -57,6 +57,11 @@ class LaunchRequest:
     wait_command: bool = False
     # Ревизия из If-Match команды эмуляции (rework-contour-api); None — без проверки.
     expected_revision: int | None = None
+    # Черновики привязок, которые прогон истории торгует наравне с активными (add-binding-catalog-edit).
+    drafts: tuple[str, ...] = ()
+    # Привязки, которые прогон истории торгует одни, и отметка отложенной проверки (add-history-series).
+    bindings: tuple[str, ...] = ()
+    holdout: bool = False
 
 
 @dataclass(frozen=True)
@@ -391,7 +396,9 @@ def describe_choice(chosen: Chosen) -> str:
 
 
 def equivalent_command(request: LaunchRequest, chosen: list[Chosen]) -> str:
-    """Тело ``PUT /api/v1/emulation/target``, повторяющее запуск эмуляции; контракты — коротким именем."""
+    """Тело ``PUT /api/v1/emulation/target``, повторяющее запуск эмуляции.
+
+    Состав эмуляции задаёт справочник (add-binding-catalog-emulation): повтор запуска — ``{"mode": "on"}``."""
     import json
 
-    return json.dumps({"mode": "on", "instruments": [item.name for item in chosen]}, ensure_ascii=False)
+    return json.dumps({"mode": "on"}, ensure_ascii=False)

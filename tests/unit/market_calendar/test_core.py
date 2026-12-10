@@ -9,6 +9,7 @@ from src.market_calendar import (
     TradingCalendar,
     expect,
     expected_bars,
+    next_order_window,
     scheduled_closed_eligible,
 )
 
@@ -245,3 +246,17 @@ def test_cross_midnight_weekend_window_uses_its_trading_date():
     assert result.phase is MarketPhase.TRADING
     assert result.schedule is not None
     assert result.schedule.days == ((date(2026, 10, 17), "v-17"),)
+
+
+def test_next_order_window_starts_at_opening_auction():
+    """Цель после отказа «торги закрыты» ждёт аукциона открытия (fix-target-retry-closed-market)."""
+    schedule = calendar(
+        day(13, window(at(13, 16), at(13, 20, 50))),
+        day(14, window(at(14, 3, 50), at(14, 3, 59, 59), "auction"), window(at(14, 4), at(14, 6)),
+            window(at(14, 20, 50, 1), at(14, 21, 30), "clearing")),
+    )
+
+    assert next_order_window(schedule, at(14, 1, aware=True)) == at(14, 3, 50)
+    assert next_order_window(schedule, at(14, 3, 55)) is None          # аукцион уже идёт
+    assert next_order_window(schedule, at(14, 6, 30)) is None          # окна после нет, клиринг не в счёт
+    assert next_order_window(calendar(day(14, is_trading_day=False)), at(14, 1)) is None

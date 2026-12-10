@@ -12,6 +12,8 @@ import pandas as pd
 import pytest
 
 from src.assembly import contour
+from src.catalog import BindingCatalog
+from tests.unit.catalog.support import with_management
 from src.data.cache import MarketDataCache
 from src.data.follower import FeedReader, FollowerMarketDataCache
 from src.data.market_store import MarketDataStore
@@ -100,7 +102,7 @@ def executed_minutes(tmp_path, cache):
         "src.trade_management.manager.TradeManager", return_value=MagicMock()
     ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
         "src.assembly.contour.print_contract_metadata"), patch("src.assembly.contour._risk_limits"):
-        runtime = contour._build_runtime([A, B], cache, MagicMock(), tmp_path / "state")
+        runtime = contour._build_runtime([A, B], cache, MagicMock(), tmp_path / "state", catalog=BindingCatalog())
     assert runtime.post_tick({"1m"}) is True
     executed = {}
     for call in broker.track_bar.call_args_list:
@@ -318,7 +320,8 @@ def test_core_start_drops_previous_readiness(tmp_path, monkeypatch):
     store.publish_pair_readiness(source="tbank_exchange", instrument_uid="bbb", interval="1m", status={"state": "READY"})
     monkeypatch.setattr(assembly_core, "MARKET_DATA_DATABASE_FILE", "market-data.sqlite3")
     provider = SimpleNamespace(calendar_source=lambda *a, **k: None)
-    assembly_core._build_market_data(state_dir=tmp_path, clock=None, provider=provider, history=False)
+    assembly_core._build_market_data(state_dir=tmp_path, clock=None, provider=provider, history=False,
+                                     timeframes=["1m"])
     assert store.pair_readiness_all(source="tbank_exchange") == []
 
 
@@ -343,6 +346,7 @@ ENTRY_FILLED = 5                                    # шагов контура 
 BINDING = {"SBER": [Assignment("sber-1m", "macd_rsi_stoch", "levels_rr", "raw", timeframe="1m")]}
 PROFILES = {"levels_rr": {"buffer_ticks": 1, "target_R": [2.0], "shares": [1.0], "max_adds": 0,
                           "min_stop_atr": 0, "min_stop_ticks": 1, "stop_beyond_bar": 0, "max_stop_atr": None}}
+CATALOG = BindingCatalog.from_mappings(BINDING, profiles=with_management(PROFILES))
 NOISE = {EventType.MARKET_DATA_STATUS, EventType.TICK_STARTED, EventType.TICK_FINISHED, EventType.HEARTBEAT,
          EventType.STARTUP_ANALYSIS}
 FILLS = [("OPEN", "102.0", "2026-10-13T09:03:00+00:00"), ("TARGET:tp-1", "120", "2026-10-13T09:05:00+00:00")]
@@ -430,17 +434,12 @@ def _patch_contour(monkeypatch):
     registry._discover_strategies()
     monkeypatch.setitem(registry._registry, "macd_rsi_stoch", lambda config=None: BuyOn102())
     monkeypatch.setattr(contour, "trading_enabled", lambda: True)
-    monkeypatch.setattr(contour, "SHARE_STRATEGIES", BINDING)
-    monkeypatch.setattr(contour, "FUTURE_STRATEGIES", {})
     monkeypatch.setattr(contour, "RISK_LIMITS", {"max_qty": 1, "commission": 1, "slippage": 0})
-    monkeypatch.setattr(contour, "TRADE_MANAGEMENT_PROFILES", PROFILES)
-    monkeypatch.setattr("src.bot.live_analysis.TRADE_MANAGEMENT_PROFILES", PROFILES)
     monkeypatch.setattr(contour, "MarketContextCache", Levels)
     monkeypatch.setattr(contour, "print_contract_metadata", lambda *a: None)
     # Сценарий прогревает ровно WARMUP минут: глубина расчёта не длиннее прогрева.
     monkeypatch.setattr(contour, "ANALYSIS_DEPTH", 50)
     monkeypatch.setattr("src.bot.trading_bot.ANALYSIS_DEPTH", 50)
-    monkeypatch.setattr(feed, "CLUSTERS_ENABLED", False)
     monkeypatch.setattr(feed, "MARKET_DATA_SETTINGS",
                         dataclasses.replace(feed.MARKET_DATA_SETTINGS, startup_wait_timeout_secs=5))
 
@@ -470,7 +469,7 @@ def _run_contour(path, monkeypatch, *, feed, first=0, last=len(SCRIPT), before_c
         if before_contour is not None:
             before_contour(core, poller)
         services = FeedMarketServices(core.store, contour_id="emulation", data_dir=path, tracks_obligations=True,
-                                      poll_seconds=0.01, timeline=MultiTimeframeScheduler(["1m"], clock=lambda: clock[0]))
+                                      catalog=CATALOG, poll_seconds=0.01, timeline=MultiTimeframeScheduler(["1m"], clock=lambda: clock[0]))
     else:
         poller = None
         services = SimpleNamespace(data_cache=core.cache, timeline=core.timeline, tracks_obligations=True,
@@ -506,7 +505,7 @@ def _run_contour(path, monkeypatch, *, feed, first=0, last=len(SCRIPT), before_c
     built = TradingContour(ContourSettings(
         kind="emulation", state_dir=path / "contours" / "emulation", channel_names=None,
         clock=FunctionClock(lambda: clock[0]), session=Session(), client_provider=None, instruments=[SBER],
-        contracts={SBER.uid: ContractMeta(SBER.uid, 1, 1, 0, 0)}), services)
+        catalog=CATALOG, contracts={SBER.uid: ContractMeta(SBER.uid, 1, 1, 0, 0)}), services)
     sync()
     try:
         built.build()

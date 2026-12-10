@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import queue
+import sys
 import threading
 import time
 from collections import deque
@@ -16,7 +17,7 @@ from src.events.event import Event
 from src.events.types import TRADING_EVENT_TYPES, EventType
 from src.logging_setup import get_logger
 from src.notifier.channel import Channel
-from src.notifier.telegram_chart import build_scene, compact_png, render_png
+from src.notifier.telegram_chart import build_scene, compact_png, render_png, warm_up
 from src.notifier.telegram_delivery import DeliveryRepository, markup, namespace
 from src.notifier.telegram_html import split_html
 from src.notifier.telegram_navigation import event_navigation, message_link, register_confirmed
@@ -133,6 +134,10 @@ class TelegramChannel(Channel):
                 log.warning("Telegram отключён: delivery-состояние недоступно (%s).", type(exc).__name__)
                 return
             next_cleanup = time.monotonic() + FILE_CLEANUP_INTERVAL
+            if getattr(sys, "frozen", False):
+                # Сборка onefile: matplotlib и Pillow грузятся из временной распаковки, которую система
+                # чистит через ~3 суток. Первый график — сразу, пока файлы на месте (fix-onefile-bundle-resources).
+                warm_up()
             self._restore(repository)
             while True:
                 if time.monotonic() >= next_cleanup:

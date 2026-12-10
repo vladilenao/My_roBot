@@ -7,11 +7,13 @@ import pandas as pd
 
 from src.assembly.feed import FeedMarketServices, StoreCoreLink
 from src.assembly.services import ContourDemand
+from src.catalog import BindingCatalog
 from src.data.cache import MarketDataCache
 from src.data.market_store import MarketDataStore
 from src.data.request_budget import RequestBudget
 from src.instruments import Instrument
 from src.scheduler.timing import MultiTimeframeScheduler
+from src.strategies.contracts import Assignment
 
 NOW = datetime(2026, 10, 12, 12, 3, 30)
 NG = Instrument("NG", "NGZ6", "future", "NG-12.26", "uid-ng")
@@ -34,10 +36,10 @@ def _core(store):
     return timeline
 
 
-def _services(tmp_path, monkeypatch, store, timeline):
+def _services(tmp_path, monkeypatch, store, timeline, catalog=None):
     monkeypatch.setattr("src.assembly.feed.MARKET_DATA_SETTINGS", SETTINGS)
     return FeedMarketServices(store, contour_id="emulation", data_dir=tmp_path, tracks_obligations=True,
-                              poll_seconds=0.05, timeline=timeline)
+                              catalog=catalog or BindingCatalog(), poll_seconds=0.05, timeline=timeline)
 
 
 def test_serve_writes_demand_waits_for_feed_and_acknowledges_after_tick(tmp_path, monkeypatch):
@@ -96,8 +98,9 @@ def test_link_grows_demand_and_touch_registers_pair(tmp_path):
 
 def test_cluster_gate_reads_core_store_only(tmp_path, monkeypatch):
     store = MarketDataStore(tmp_path / "market.sqlite3")
-    services = _services(tmp_path, monkeypatch, store, _core(store))
-    monkeypatch.setattr("src.assembly.feed.CLUSTERS_ENABLED", True)
+    clusters = BindingCatalog.from_mappings({"SBER": [Assignment("sber", "macd_rsi_stoch", "levels_rr", timeframe="1h",
+                                                                 clusters="shadow")]})
+    services = _services(tmp_path, monkeypatch, store, _core(store), catalog=clusters)
 
     gate = services.cluster_gate(tmp_path / "contours" / "emulation")
 

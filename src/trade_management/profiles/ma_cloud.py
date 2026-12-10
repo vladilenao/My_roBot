@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Mapping
 
+from src.part_about import PartAbout
 from src.strategies.contracts import SignalType
 from src.trade_management.actions import AddToTrade, CloseTrade, MoveStop, ReduceTrade
 from src.trade_management.models import TradePlan
@@ -28,6 +29,13 @@ class MaCloudProfile(TradeManagementProfile):
     """Protect actual positions with an MA cloud and manage signal exits."""
 
     NAME = "ma_cloud"
+    ABOUT = PartAbout(
+        title="По облаку MA",
+        summary=(
+            "Стоп за облаком средних 10/40 и подтягивается за ним; закрытие за MA40 — полный выход, за MA10 —"
+            " сокращение на один лот; фиксированной цели нет."
+        ),
+    )
 
     @shared_planning_rules
     def plan(self, context: PlanningContext) -> TradePlan | ProfileResult:

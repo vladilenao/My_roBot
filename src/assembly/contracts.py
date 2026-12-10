@@ -10,8 +10,8 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 from datetime import datetime
 
-from src.bot.trading_bot import assignments_for
-from src.config import FUTURE_STRATEGIES, SHARE_STRATEGIES, TINKOFF_TOKEN
+from src.catalog import BindingCatalog
+from src.config import TINKOFF_TOKEN
 from src.instruments import Instrument, normalize_instrument
 from src.instruments.model import instrument_key
 from src.logging_setup import get_logger
@@ -150,15 +150,10 @@ def _instrument_type(instrument) -> str:
     return str(getattr(instrument, "instrument_type", "") or "")
 
 
-def _pattern_pairs(instruments) -> tuple:
+def _pattern_pairs(instruments, catalog: BindingCatalog) -> tuple:
     """ТФ привязок выбранных инструментов: их закрытые бары ядро ставит воркеру паттернов."""
-    pairs = []
-    for item in instruments:
-        instrument = item if isinstance(item, Instrument) else normalize_instrument(item)
-        timeframes = {assignment.timeframe for assignment in
-                      assignments_for(instrument, SHARE_STRATEGIES, FUTURE_STRATEGIES)}
-        pairs.extend((instrument, timeframe) for timeframe in sorted(timeframes))
-    return tuple(pairs)
+    return catalog.pairs(item if isinstance(item, Instrument) else normalize_instrument(item)
+                         for item in instruments)
 
 
 def instrument_payload(instrument: Instrument) -> dict:

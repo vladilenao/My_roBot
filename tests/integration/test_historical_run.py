@@ -17,7 +17,10 @@ from t_tech.invest.schemas import CandleInterval
 
 import run
 from src.assembly.history_runs import prepare_import
-from src.assembly import contour, history, services
+from src.assembly import contour, history
+from src.catalog import BindingCatalog
+from src.part_about import StrategyAbout
+from tests.unit.catalog.support import STARTER
 from src.data.timeutil import to_naive
 from src.history.preflight import PreflightReport
 from src.history.report import REPORT_JSON, REPORT_TXT
@@ -191,6 +194,9 @@ class AlwaysBuyStrategy:
 
     NAME = "always_buy"
     STRATEGY_WINDOW = 1
+    # Описание обязательно при регистрации (add-strategy-parts-api).
+    ABOUT = StrategyAbout(title="Всегда покупает", style="trend", summary="Покупает на каждой свече.",
+                          details="Только для теста прогона истории.")
 
     def __init__(self, config=None):
         self._config = config
@@ -231,13 +237,10 @@ INSTRUMENT = (NAME, TICKER, "future", NAME)
 
 def _assignment_patch():
     return (
-        patch.object(run, "FUTURE_STRATEGIES", {TICKER[:2]: [ASSIGNMENT]}, create=True),
-        patch.object(run, "SHARE_STRATEGIES", {}, create=True),
-        patch.object(contour, "FUTURE_STRATEGIES", {TICKER[:2]: [ASSIGNMENT]}),
-        patch.object(contour, "SHARE_STRATEGIES", {}),
+        patch.object(run, "_CATALOG", BindingCatalog.from_mappings({}, {TICKER[:2]: [ASSIGNMENT]},
+                                                                   profiles=STARTER.profiles)),
         patch.object(run, "_strategy_map", return_value={"always_buy": AlwaysBuyStrategy()}),
         patch.object(contour, "_strategy_map", return_value={"always_buy": AlwaysBuyStrategy()}),
-        patch.object(services, "ACTIVE_TIMEFRAMES", frozenset({TF})),
     )
 
 

@@ -4,6 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Mapping
 
+from src.part_about import PartAbout
 from src.strategies.contracts import SignalType
 from src.trade_management.actions import AddToTrade, MoveStop
 from src.trade_management.models import TargetPlan, TradePlan
@@ -31,6 +32,13 @@ class LevelsRrProfile(TradeManagementProfile):
     """Plan from correctly sided S/R and move protection after the first target."""
 
     NAME = "levels_rr"
+    ABOUT = PartAbout(
+        title="От уровня, цели в R",
+        summary=(
+            "Стоп за ближайшим уровнем поддержки или сопротивления; частичные выходы на целях, кратных риску "
+            "(в стартовом профиле — 1R и 2R по половине); после первой цели стоп переносится в безубыток."
+        ),
+    )
 
     @shared_planning_rules
     def plan(self, context: PlanningContext) -> TradePlan | ProfileResult:

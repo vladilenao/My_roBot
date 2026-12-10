@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 
 from src.assembly import contour
+from src.catalog import BindingCatalog
 from src.instruments.model import Instrument
 
 SBER = Instrument("SBER", "SBER", "share", "SBER")
@@ -38,7 +39,7 @@ def test_boundary_read_on_first_bar_sees_fill_consumed_after_build(tmp_path):
     ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
         "src.assembly.contour.print_contract_metadata"
     ), patch("src.assembly.contour._risk_limits"):
-        runtime = contour._build_runtime([SBER], cache, MagicMock(), tmp_path)
+        runtime = contour._build_runtime([SBER], cache, MagicMock(), tmp_path, catalog=BindingCatalog())
 
     boundaries["SBER"] = (T0 + timedelta(minutes=4), True)  # вход, исполненный за простой, проведён при старте
     runtime.post_tick({"1m"})

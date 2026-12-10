@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pandas as pd
 
 from src.assembly import contour
+from src.catalog import BindingCatalog
 from src.assembly.contour import BrokerTrading, _ExecutionWatch
 from src.instruments.model import Instrument
 
@@ -87,8 +88,24 @@ def _runtime(tmp_path, cache, manager, alarm):
     ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
         "src.assembly.contour.print_contract_metadata"
     ), patch("src.assembly.contour._risk_limits"):
-        runtime = contour._build_runtime([ED], cache, MagicMock(), tmp_path, broker_trading=trading)
+        runtime = contour._build_runtime([ED], cache, MagicMock(), tmp_path, broker_trading=trading, catalog=BindingCatalog())
     return runtime, broker
+
+
+def test_commission_rate_reaches_trade_manager(tmp_path):
+    """Ставка комиссии контура на брокере передаётся менеджеру (fix-finam-fee-estimate)."""
+    rate = MagicMock()
+    storage = MagicMock()
+    storage.load_trades.return_value = ()
+    trading = BrokerTrading(broker_factory=lambda storage: MagicMock(), capital=lambda: Decimal(1),
+                            initial_deposit=Decimal(1), commission_rate=rate)
+    with patch("src.trade_journal.storage.Storage", return_value=storage), patch(
+        "src.trade_management.manager.TradeManager"
+    ) as manager_cls, patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
+        "src.assembly.contour.print_contract_metadata"
+    ), patch("src.assembly.contour._risk_limits"):
+        contour._build_runtime([ED], MagicMock(), MagicMock(), tmp_path, broker_trading=trading, catalog=BindingCatalog())
+    assert manager_cls.call_args.kwargs["commission_rate"] is rate
 
 
 def test_held_execution_with_open_trade_reaches_owner_and_seeds_price(tmp_path):

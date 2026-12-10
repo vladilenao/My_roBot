@@ -157,11 +157,11 @@ class TestResolveHistory:
 
 
 class TestCommandAndMenu:
-    def test_emulation_command_is_api_body_with_short_names(self):
-        request = LaunchRequest(MODE_EMULATION, SOURCE_API, ("NG", "SBER"))
+    def test_emulation_command_is_api_body_without_instruments(self):
+        """add-binding-catalog-emulation: состав задаёт справочник, повтор запуска — ``{"mode": "on"}``."""
+        request = LaunchRequest(MODE_EMULATION, SOURCE_API, ("ALL",))
         chosen = [Chosen("NG", "NG-12.26", "future", 52, "NG", True), Chosen("SBER", "SBER", "share")]
-        assert json.loads(equivalent_command(request, chosen)) == {"mode": "on",
-                                                                   "instruments": ["NG-12.26", "SBER"]}
+        assert json.loads(equivalent_command(request, chosen)) == {"mode": "on"}
 
     def test_days_word(self):
         assert describe_choice(Chosen("NG", "NG-12.26", "future", 52, "NG", True)).endswith("52 суток")

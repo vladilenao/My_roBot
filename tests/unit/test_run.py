@@ -9,6 +9,7 @@ import pytest
 
 import run
 from src.assembly import contour, services
+from src.catalog import BindingCatalog
 from src.bot.launch import Chosen, LaunchRequest, Resolution
 from src.bot.run_session import HistoricalRunSession
 from src.data.cache import DataExhaustion
@@ -66,7 +67,9 @@ class TestSmokeCommands:
 
         assert loaded["bundled_file"].name == "default.toml"
         assert loaded["config_file"].name == "missing-robot.toml"
-        assert capsys.readouterr().out == "Конфигурация по умолчанию загружена.\n"
+        assert capsys.readouterr().out == ("Конфигурация по умолчанию загружена.\n"
+                                           "Стартовый набор справочника загружен: инструментов 23, привязок 88, "
+                                           "профилей 7.\n")
 
     def test_unrecognized_arguments_are_not_smoke_commands(self):
         assert not run._run_smoke_command(["--no-prompt"])
@@ -257,7 +260,7 @@ class TestRuntimeComposition:
         ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
             "src.assembly.contour.print_contract_metadata"
         ), patch("src.assembly.contour._risk_limits"):
-            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir())
+            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir(), catalog=BindingCatalog())
 
         assert runtime.post_tick({"1m"}) is False
         assert runtime.post_tick({"1m"}) is True
@@ -282,7 +285,7 @@ class TestRuntimeComposition:
         ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
             "src.assembly.contour.print_contract_metadata"
         ), patch("src.assembly.contour._risk_limits"):
-            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir())
+            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir(), catalog=BindingCatalog())
 
         with pytest.raises(contour._UnsafeExecutionState):
             runtime.post_tick(("1m",))
@@ -293,7 +296,7 @@ class TestRuntimeComposition:
         with patch("src.assembly.contour.trading_enabled", return_value=False), patch(
             "src.trade_journal.storage.Storage"
         ) as storage, patch("src.broker.create_addressable_journal_broker") as broker:
-            runtime = contour._build_runtime([], MagicMock(), MagicMock(), run.runtime_dir())
+            runtime = contour._build_runtime([], MagicMock(), MagicMock(), run.runtime_dir(), catalog=BindingCatalog())
 
         assert runtime.trade_manager is None
         assert runtime.post_tick is None
@@ -317,7 +320,7 @@ class TestRuntimeComposition:
         ) as manager_cls, patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
             "src.assembly.contour.print_contract_metadata"
         ), patch("src.assembly.contour._risk_limits") as limits:
-            runtime = contour._build_runtime([], MagicMock(), bus, run.runtime_dir())
+            runtime = contour._build_runtime([], MagicMock(), bus, run.runtime_dir(), catalog=BindingCatalog())
 
         storage_cls.assert_called_once_with(
             run.runtime_dir() / contour.DATABASE_FILE,
@@ -328,6 +331,8 @@ class TestRuntimeComposition:
             audit_backup_count=contour.AUDIT_BACKUP_COUNT,
             initial_deposit=str(contour.INITIAL_DEPOSIT),
             clock=None,
+            export_interval=None,
+            csv_on_flush_only=False,
         )
         broker_factory.assert_called_once_with(
             contour.INITIAL_DEPOSIT, contour.CLEARING_TIMES, contract_names={}
@@ -339,10 +344,13 @@ class TestRuntimeComposition:
             capital_provider=None,
             budget_observer=ANY,
             execution_observer=ANY,
-            profiles_config=contour.TRADE_MANAGEMENT_PROFILES,
+            profiles_config=BindingCatalog().management_profiles(),
+            profile_versions=BindingCatalog().profile_versions(),
             risk_limits=limits.return_value,
             max_qty=contour.RISK_LIMITS.get("max_qty"),
             commission=contour.RISK_LIMITS.get("commission"),
+            commission_pct=contour.RISK_LIMITS.get("commission_pct"),
+            commission_rate=None,                 # ставка инструмента — только у контура на брокере
             slippage=contour.RISK_LIMITS.get("slippage"),
             slippage_tolerance=contour.RISK_LIMITS.get("slippage_tolerance"),
             min_trade_risk_pct=contour.RISK_LIMITS.get("min_trade_risk_pct"),
@@ -400,7 +408,7 @@ class TestRuntimeComposition:
         ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
             "src.assembly.contour.print_contract_metadata"
         ), patch("src.assembly.contour._risk_limits"):
-            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir())
+            runtime = contour._build_runtime([SELECTOR_NG], cache, MagicMock(), run.runtime_dir(), catalog=BindingCatalog())
 
         storage.set_names.assert_called_once_with({"NGV6": "NG-10.26"})
         broker.set_names.assert_called_once_with({"NGV6": "NG-10.26"})
@@ -438,7 +446,7 @@ class TestRuntimeComposition:
         ), patch("src.assembly.contour._load_contracts_metadata", return_value={}), patch(
             "src.assembly.contour.print_contract_metadata"
         ), patch("src.assembly.contour._risk_limits"), patch("src.assembly.contour._broker_event", side_effect=lambda event: event):
-            runtime = contour._build_runtime([SELECTOR_NG], cache, bus, run.runtime_dir())
+            runtime = contour._build_runtime([SELECTOR_NG], cache, bus, run.runtime_dir(), catalog=BindingCatalog())
             assert runtime.post_tick(("1m",)) is True
 
         broker.track_bar.assert_not_called()
@@ -653,6 +661,28 @@ class TestFinishHistoryReportsCheckedHorizon:
         text = (state_dir / "report.txt").read_text(encoding="utf-8")
         return payload, text
 
+    def test_deferred_journal_projections_are_written_before_report(self, tmp_path):
+        storage = Storage(
+            tmp_path / "trades.sqlite3", initial_deposit="100000",
+            journal_path=tmp_path / "trade_event.csv", positions_path=tmp_path / "trade_summary.csv",
+            export_interval=3600, csv_on_flush_only=True,
+        )
+        with storage.transaction() as connection:
+            connection.execute("UPDATE account SET balance = '99000'")
+        assert storage._csv_pending
+        cache = MagicMock(missed_bars=0, gaps=0, longest_gap=None)
+        timeline = MagicMock()
+        timeline.now.return_value = pd.Timestamp("2026-09-25 12:05")
+
+        contour._finish_history(storage, self._session(None), cache, timeline, tmp_path / "run-1")
+
+        assert not storage._csv_pending
+        required, exported = storage.connection.execute(
+            "SELECT required_revision, exported_revision FROM export_state"
+        ).fetchone()
+        assert exported == required
+        storage.close()
+
     def test_limited_horizon_is_reported_as_limited(self, tmp_path):
         session = self._session(
             DataExhaustion(
@@ -831,3 +861,155 @@ def test_binding_resolver_asks_catalog_once_and_margin_once_per_contract(monkeyp
     assert calls.count(("futures", 1)) == 1
     assert sorted(call for call in calls if call[0] == "margin") == [("margin", "uid-BRZ6"), ("margin", "uid-EDZ6"),
                                                                        ("margin", "uid-NGZ6")]
+
+
+class TestHistoryPreflight:
+    """Проверка без очереди идёт теми же шагами, что процесс прогона (add-history-preflight-api)."""
+
+    START = datetime(2024, 1, 1, 0, 0)
+    END = datetime(2024, 1, 5, 0, 0)
+    REQUEST = LaunchRequest("history", "api", ("SBER",), start=START, end=END, pause=0.0)
+
+    def _resolution(self):
+        return Resolution([SELECTOR_SBER], [Chosen("SBER", "SBER", "share")], [])
+
+    def _patches(self, report):
+        return (
+            patch.object(run, "setup_logging"),
+            patch.object(run, "_resolve_request", return_value=self._resolution()),
+            patch.object(run, "active_pairs", return_value=[("SBER", "1m")]),
+            patch.object(run, "_warmup_bars", return_value=41),
+            patch.object(run, "run_preflight", **({"side_effect": report} if isinstance(report, list)
+                                                  else {"return_value": report})),
+            patch.object(contour, "build_channels"),
+        )
+
+    def _check(self, report):
+        p = self._patches(report)
+        with p[0], p[1], p[2], p[3], p[4] as preflight, p[5]:
+            outcome = run._history_preflight(self.REQUEST, MagicMock())
+        return outcome, preflight
+
+    def test_reason_is_the_reason_of_refused_run(self, tmp_path):
+        report = _preflight_report(start=self.START, ok=False)
+        progress = MagicMock()
+        p = self._patches(report)
+        with p[0], p[1], p[2], p[3], p[4], p[5]:
+            code, _, _ = run._launch(state_dir=tmp_path / "state", client_provider=MagicMock(),
+                                     clock=MagicMock(), session=MagicMock(start=self.START, end=self.END),
+                                     channel_names=[], launch=self.REQUEST, progress=progress)
+        outcome, _ = self._check(report)
+        assert code == 2 and not outcome.ok
+        progress.fail.assert_called_once_with(outcome.reason)
+        assert outcome.problems() == list(report.problems)
+
+    def test_ok_check_has_bindings_and_writes_nothing(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        outcome, preflight = self._check(_preflight_report(start=self.START))
+        assert outcome.ok and outcome.reason is None and outcome.start == self.START
+        assert [row["instrument"] for row in outcome.bindings] == ["SBER"] * len(run._catalog().share.get("SBER", []))
+        assert preflight.call_count == 1 and list(tmp_path.iterdir()) == []
+
+    def test_shifted_start_is_checked_again_like_run(self):
+        shifted = _preflight_report(start=self.START, shift_to=SHIFTED_START)
+        outcome, preflight = self._check([shifted, _preflight_report(start=SHIFTED_START)])
+        assert outcome.ok and outcome.start == SHIFTED_START
+        assert [call.kwargs["start"] for call in preflight.call_args_list] == [self.START, SHIFTED_START]
+        assert outcome.all_notes()[0] == "начало диапазона сдвинуто"
+
+    def test_second_shift_is_service_code(self):
+        shifted = _preflight_report(start=self.START, shift_to=SHIFTED_START)
+        again = _preflight_report(start=SHIFTED_START, shift_to=SHIFTED_START + timedelta(hours=1))
+        outcome, preflight = self._check([shifted, again])
+        assert outcome.exit_code == 3 and outcome.reason == "процесс прогона завершился с кодом 3"
+        assert preflight.call_count == 2
+
+    def test_rejections_of_emulator(self):
+        from src.bot.launch import Rejection
+
+        rejected = Resolution([], [], [Rejection("NG-03.20", "Контракт не найден.")])
+        with patch.object(run, "_resolve_request", return_value=rejected), \
+                patch.object(run, "run_preflight") as preflight:
+            outcome = run._history_preflight(self.REQUEST, MagicMock())
+        assert outcome.reason == "NG-03.20: Контракт не найден." and not preflight.called
+
+    def test_unavailable_emulator_raises_before_resolution(self):
+        from src.api.emulator_client import EmulatorError
+
+        provider = MagicMock()
+        provider.client_context.return_value.__enter__.return_value.ping.side_effect = EmulatorError(
+            "SOURCE_UNAVAILABLE", "Эмулятор недоступен: Connection refused")
+        with patch.object(run, "_resolve_request") as resolve, pytest.raises(EmulatorError):
+            run._history_preflight(self.REQUEST, provider)
+        resolve.assert_not_called()
+
+
+def _catalog_broker(monkeypatch):
+    """Брокер для состава эмуляции из справочника: NG — два контракта, TCSG не подтверждается."""
+    from contextlib import contextmanager
+
+    from src.api import instruments as api_instruments
+    from src.assembly import contracts as assembly_contracts
+    from src.instruments import selector
+    from src.portfolio import ContractMeta
+
+    now = datetime.now()
+    futures = [("NG (Природный газ) — NG-11.26", "NGX6", "future", "NG-11.26", now + timedelta(days=1)),
+               ("NG (Природный газ) — NG-12.26", "NGZ6", "future", "NG-12.26", now + timedelta(days=30))]
+    monkeypatch.setattr(selector, "active_futures_with_expiry", lambda client, market_now=None: futures)
+
+    def validate(client, ticker, kind, market_now=None):
+        if ticker == "TCSG":
+            raise ValueError("нет свечей")
+        return ("uid-" + ticker, None)
+
+    monkeypatch.setattr(api_instruments, "find_working_instrument_with_name", validate)
+    monkeypatch.setattr(assembly_contracts, "_load_contracts_metadata", lambda instruments, **_: {
+        item.ticker: ContractMeta("uid-" + item.ticker, 0.001, 8.07, 6000, 6100) for item in instruments})
+
+    @contextmanager
+    def client_context():
+        yield object()
+
+    return SimpleNamespace(client_provider=SimpleNamespace(client_context=client_context), request_budget=None)
+
+
+def _k3_catalog():
+    from src.catalog.model import BindingCatalog
+    from src.strategies.contracts import Assignment
+
+    flat = Assignment("share-sber-flat", "flat_triangle", "levels_rr", timeframe="1h")
+    tcsg = Assignment("share-tcsg-flat", "flat_triangle", "levels_rr", timeframe="1h")
+    macd = Assignment("future-ng-macd", "macd_rsi_stoch", "levels_rr", timeframe="15m")
+    return BindingCatalog.from_mappings({"SBER": [flat], "TCSG": [tcsg]}, {"NG": [macd]}, revision=3)
+
+
+def test_catalog_resolver_maps_refs_to_members(monkeypatch):
+    """add-binding-catalog-emulation: инструменты справочника → участники с контрактом; отказ — причина."""
+    from src.assembly.emulation_catalog import Resolved
+
+    core = _catalog_broker(monkeypatch)
+    monkeypatch.setattr(run, "_catalog", _k3_catalog)
+    results = run._catalog_resolver(core)([("share", "SBER"), ("share", "TCSG"), ("future", "NG")])
+    assert isinstance(results[("share", "SBER")], Resolved) and results[("share", "SBER")].member.key == "SBER"
+    ng = results[("future", "NG")]
+    assert ng.member.key == "NGZ6" and ng.member.name == "NG-12.26" and ng.member.contract["NGZ6"]["go_buy"] == 6000
+    assert "Брокер не подтвердил" in results[("share", "TCSG")]
+
+
+def test_catalog_launch_skips_excluded_and_keeps_unresolved(monkeypatch):
+    from src.assembly.core_state import Exclusion
+    from src.bot.launch import ALL, MODE_EMULATION, SOURCE_API, LaunchRequest
+
+    core = _catalog_broker(monkeypatch)
+    monkeypatch.setattr(run, "_catalog", _k3_catalog)
+    noted = {}
+    composer = SimpleNamespace(exclusions=lambda: (Exclusion("future", "NG"),), note_unresolved=noted.update)
+    request = LaunchRequest(MODE_EMULATION, SOURCE_API, (ALL,))
+    resolution = run._catalog_launch(request, core.client_provider, None, None, composer)
+    assert resolution.ok and [item.name for item in resolution.chosen] == ["SBER"]
+    assert list(noted) == [("share", "TCSG")]
+    nothing = SimpleNamespace(exclusions=lambda: (Exclusion("future", "NG"), Exclusion("share", "SBER"),
+                                                  Exclusion("share", "TCSG")), note_unresolved=noted.update)
+    refused = run._catalog_launch(request, core.client_provider, None, None, nothing)
+    assert not refused.ok and "нет активных привязок" in refused.rejections[0].reason

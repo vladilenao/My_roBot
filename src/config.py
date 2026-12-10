@@ -1,24 +1,22 @@
 import os
 from pathlib import Path
-from typing import cast
 from dotenv import load_dotenv
 from t_tech.invest import CandleInterval
 import pandas as pd
 
 from src.data.ingestion_settings import MarketDataSettings
 from src.config_loader import (
+    broker_contour_defaults,
     HISTORY_LOGGING_DEFAULTS,
     HISTORY_SCHEDULE_DEFAULTS,
-    ConfigError,
+    LEGACY_KEY,
     app_dir,
+    ConfigError,
     load_config,
-    validate_triple_screen_hierarchy,
 )
+from src.catalog.legacy import LegacyConfig
 from src.clusters.settings import ClusterSettings
 from src.trade_management.intraday_settings import IntradaySettings
-from src.decision.filters.triple_screen import TripleScreenParams
-from src.strategies.contracts import DEFAULT_FILTER_PROFILE, Assignment
-from src.strategies.names import StrategyName
 from src.events.types import NOTIFICATION_EVENT_TYPES, TRADING_EVENT_TYPES
 
 load_dotenv()  # загружает переменные из .env
@@ -27,6 +25,15 @@ load_dotenv()  # загружает переменные из .env
 TINKOFF_TOKEN = os.getenv("TINKOFF_TOKEN")
 # Токен песочницы Т-Инвест: только команда песочницы и контур «Песочница» (add-sandbox-probe).
 TINKOFF_SANDBOX_TOKEN = os.getenv("TINKOFF_SANDBOX_TOKEN")
+# Контур «Счёт» (add-account-contour): токен только на брокерский счёт робота и его номер.
+TINKOFF_TRADE_TOKEN = os.getenv("TINKOFF_TRADE_TOKEN")
+TINKOFF_ACCOUNT_ID = os.getenv("TINKOFF_ACCOUNT_ID")
+# Finam Trade API (add-finam-probe): секрет портала и номер счёта; демо — отдельной парой,
+# демо-секрет можно не задавать, если демо-счёт выдан тем же секретом.
+FINAM_SECRET_TOKEN = os.getenv("FINAM_SECRET_TOKEN")
+FINAM_ACCOUNT_ID = os.getenv("FINAM_ACCOUNT_ID")
+FINAM_DEMO_SECRET_TOKEN = os.getenv("FINAM_DEMO_SECRET_TOKEN")
+FINAM_DEMO_ACCOUNT_ID = os.getenv("FINAM_DEMO_ACCOUNT_ID")
 MARKET_DATA_EXPORT_TOKEN = os.getenv("MARKET_DATA_EXPORT_TOKEN")
 # Ключ управления запуском через локальный API (схема ControlToken); отдельно от экспортного.
 ROBOT_CONTROL_TOKEN = os.getenv("ROBOT_CONTROL_TOKEN")
@@ -104,36 +111,12 @@ _DEFAULTS = {
     # Одновременных прогонов истории, остальные ждут в очереди (add-history-contour).
     "contours_max_history_runs": 2,
     "contours_emulation_telegram_channel_env": "TELEGRAM_CHANNEL_ID",
-    "contours_sandbox_telegram_bot_env": "TELEGRAM_ACCOUNT_BOT_TOKEN",
-    "contours_sandbox_telegram_channel_env": "TELEGRAM_SANDBOX_CHANNEL_ID",
-    "contours_sandbox_reconcile_every_min": 1,
-    "contours_sandbox_orders": True,
-    "contours_sandbox_exit_offset_steps": 5,
-    "contours_sandbox_exit_requote_secs": 15,
-    "contours_sandbox_exit_requote_attempts": 3,
-    "contours_sandbox_stop_place_secs": 30,
-    "contours_sandbox_max_daily_loss_pct": 3.0,
-    "contours_sandbox_max_rejects_in_row": 3,
+    # Контуры на брокере (add-finam-contour, решение 12): значения [contours.<номер>] по умолчанию — общие
+    # и из описаний контуров (боты, каналы, orders). «Счёт» до Р2 и «Счёт Финам» до Ф3 — только чтение.
+    **broker_contour_defaults(),
     # Live-ingestion: предварительный инженерный профиль design 11c. Значения
     # не являются SLA брокера и не наследуются от [tick] timeout_secs.
     **{f"market_data_{name}": value for name, value in MarketDataSettings().as_dict().items()},
-    # Привязки инструментов к активным стратегиям (имена из реестра src.strategies)
-    "share_strategies": {
-        "SBER": {
-            "strategies": [
-                {"id": "share-sber-macd", "name": "macd_rsi_stoch", "management": "levels_rr"},
-                {"id": "share-sber-flat", "name": "flat_triangle", "management": "levels_rr"},
-                {"id": "share-sber-harmonic", "name": "harmonic_abcd", "management": "pattern_targets"},
-                {"id": "share-sber-ma", "name": "ma_cloud_rsi_macd", "management": "ma_cloud"},
-            ],
-        },
-    },
-    "future_strategies": {
-        "NG": {"strategies": [{"id": "future-ng-macd", "name": "macd_rsi_stoch", "management": "levels_rr"}]},
-        "BR": {"strategies": [{"id": "future-br-macd", "name": "macd_rsi_stoch", "management": "levels_rr"}]},
-        "SI": {"strategies": [{"id": "future-si-macd", "name": "macd_rsi_stoch", "management": "levels_rr"}]},
-        "ED": {"strategies": [{"id": "future-ed-macd", "name": "macd_rsi_stoch", "management": "levels_rr"}]},
-    },
     # Логирование (секция [logging] в robot.toml)
     "logging_service_uid": "b7e3a1c4-92f8-4d5e-a016-7f8b2c3d4e5a",
     "logging_file": "bot_debug.log",
@@ -209,6 +192,35 @@ CONTOUR_SANDBOX_EXIT_REQUOTE_ATTEMPTS = _CONFIG["contours_sandbox_exit_requote_a
 CONTOUR_SANDBOX_STOP_PLACE_SECS = _CONFIG["contours_sandbox_stop_place_secs"]
 CONTOUR_SANDBOX_MAX_DAILY_LOSS_PCT = _CONFIG["contours_sandbox_max_daily_loss_pct"]
 CONTOUR_SANDBOX_MAX_REJECTS_IN_ROW = _CONFIG["contours_sandbox_max_rejects_in_row"]
+CONTOUR_ACCOUNT_TELEGRAM_BOT_ENV = _CONFIG["contours_account_telegram_bot_env"]
+CONTOUR_ACCOUNT_TELEGRAM_CHANNEL_ENV = _CONFIG["contours_account_telegram_channel_env"]
+CONTOUR_ACCOUNT_RECONCILE_EVERY_MIN = _CONFIG["contours_account_reconcile_every_min"]
+CONTOUR_ACCOUNT_ORDERS = _CONFIG["contours_account_orders"]
+CONTOUR_ACCOUNT_EXIT_OFFSET_STEPS = _CONFIG["contours_account_exit_offset_steps"]
+CONTOUR_ACCOUNT_EXIT_REQUOTE_SECS = _CONFIG["contours_account_exit_requote_secs"]
+CONTOUR_ACCOUNT_EXIT_REQUOTE_ATTEMPTS = _CONFIG["contours_account_exit_requote_attempts"]
+CONTOUR_ACCOUNT_STOP_PLACE_SECS = _CONFIG["contours_account_stop_place_secs"]
+CONTOUR_ACCOUNT_MAX_DAILY_LOSS_PCT = _CONFIG["contours_account_max_daily_loss_pct"]
+CONTOUR_ACCOUNT_MAX_REJECTS_IN_ROW = _CONFIG["contours_account_max_rejects_in_row"]
+# Свой риск портфеля контура (add-contour-risk-limit); None — общий [trading.risk_limits] portfolio_pct.
+CONTOUR_EMULATION_PORTFOLIO_PCT = _CONFIG.get("contours_emulation_portfolio_pct")
+CONTOUR_SANDBOX_PORTFOLIO_PCT = _CONFIG.get("contours_sandbox_portfolio_pct")
+CONTOUR_ACCOUNT_PORTFOLIO_PCT = _CONFIG.get("contours_account_portfolio_pct")
+# Своя комиссия контура, % стоимости контракта за сторону (add-commission-pct); None — общий [trading.risk_limits].
+CONTOUR_EMULATION_COMMISSION_PCT = _CONFIG.get("contours_emulation_commission_pct")
+CONTOUR_SANDBOX_COMMISSION_PCT = _CONFIG.get("contours_sandbox_commission_pct")
+CONTOUR_ACCOUNT_COMMISSION_PCT = _CONFIG.get("contours_account_commission_pct")
+
+
+def contour_setting(contour_id: str, key: str, default=None):
+    """Ключ ``[contours.<номер>]`` по номеру контура (refactor-broker-port); не задан — ``default``."""
+    return _CONFIG.get(f"contours_{contour_id}_{key}", default)
+
+
+def contour_env(contour_id: str, key: str) -> str | None:
+    """Значение переменной окружения, названной ключом ``[contours.<номер>] <key>`` (токен бота, канал)."""
+    name = contour_setting(contour_id, key)
+    return (os.getenv(name) or None) if name else None
 
 
 def telegram_channel_id() -> str | None:
@@ -224,6 +236,16 @@ def sandbox_bot_token() -> str | None:
 def sandbox_channel_id() -> str | None:
     """Id канала контура «Песочница» из переменной, названной в ``[contours.sandbox]``."""
     return os.getenv(CONTOUR_SANDBOX_TELEGRAM_CHANNEL_ENV) or None
+
+
+def account_bot_token() -> str | None:
+    """Токен бота контура «Счёт» из переменной, названной в ``[contours.account]`` (секрет лога)."""
+    return os.getenv(CONTOUR_ACCOUNT_TELEGRAM_BOT_ENV) or None
+
+
+def account_channel_id() -> str | None:
+    """Id канала «Счёт» из переменной, названной в ``[contours.account]``."""
+    return os.getenv(CONTOUR_ACCOUNT_TELEGRAM_CHANNEL_ENV) or None
 MARKET_DATA_EXPORT_HOST = _CONFIG["market_data_export_host"]
 MARKET_DATA_EXPORT_PORT = _CONFIG["market_data_export_port"]
 MARKET_STRUCTURE_PATTERNS_ENABLED = _CONFIG["market_structure_patterns_enabled"]
@@ -247,106 +269,15 @@ NOTIFIER_TELEGRAM_MAX_TRANSPORT_ATTEMPTS: int = int(
     _CONFIG["notifier_telegram_max_transport_attempts"]
 )
 
-def _checked_timeframe(value: str, where: str) -> str:
-    """Таймфрейм привязки/тикера обязан быть ключом TIMEFRAMES (иначе ConfigError)."""
-    if value not in TIMEFRAMES:
-        raise ConfigError(
-            f"robot.toml: недопустимый таймфрейм {value!r} ({where}); "
-            f"допустимые: {', '.join(sorted(TIMEFRAMES))}"
-        )
-    return value
-
-
-def _to_assignments(raw: dict[str, dict]) -> dict[str, list[Assignment]]:
-    """Раскрытие явной записи привязок в Assignment.
-
-    Каскад таймфрейма: `tf` инлайн-записи → `timeframe` таблицы тикера →
-    глобальный TIMEFRAME раздела робота.
-    """
-    result: dict[str, list[Assignment]] = {}
-    assignment_ids: set[str] = set()
-    for ticker, table in raw.items():
-        ticker_tf = table.get("timeframe")
-        if ticker_tf is not None:
-            _checked_timeframe(ticker_tf, f"timeframe тикера {ticker!r}")
-        assignments: list[Assignment] = []
-        for item in table["strategies"]:
-            if isinstance(item, str):
-                raise ConfigError(f"robot.toml: привязка для {ticker!r} должна содержать id и management")
-            assignment_id = item.get("id")
-            management = item.get("management")
-            if not isinstance(assignment_id, str) or not assignment_id:
-                raise ConfigError(f"robot.toml: у привязки {item.get('name')!r} для {ticker!r} отсутствует непустой id")
-            if assignment_id in assignment_ids:
-                raise ConfigError(f"robot.toml: повторяющийся id привязки {assignment_id!r}")
-            if not isinstance(management, str) or not management:
-                raise ConfigError(f"robot.toml: у привязки {assignment_id!r} отсутствует management")
-            assignment_ids.add(assignment_id)
-            tf = item.get("tf") or ticker_tf or TIMEFRAME
-            _checked_timeframe(tf, f"tf привязки {item['name']!r} для {ticker!r}")
-            assignments.append(
-                Assignment(
-                    id=assignment_id,
-                    strategy=cast(StrategyName, item["name"]),
-                    management=management,
-                    filter_profile=item.get("filter", DEFAULT_FILTER_PROFILE),
-                    priority=item.get("priority", 0),
-                    timeframe=tf,
-                    clusters=item.get("clusters", "off"),
-                )
-            )
-        result[ticker] = assignments
-    return result
-
-
-def _validate_global_assignment_ids(*sources: dict[str, list[Assignment]]) -> None:
-    assignment_ids = [
-        assignment.id
-        for source in sources
-        for assignments in source.values()
-        for assignment in assignments
-    ]
-    if len(assignment_ids) != len(set(assignment_ids)):
-        raise ConfigError("robot.toml: id привязки должен быть глобально уникальным")
-
-
-SHARE_STRATEGIES: dict[str, list[Assignment]] = _to_assignments(_CONFIG["share_strategies"])
-
-# Фьючерсы: ключ — двухбуквенный код базового актива в верхнем регистре.
-# Запись не привязана к конкретному контракту и действует на любой контракт актива
-# (например "NG" покрывает NGU6, NGZ7 и любые последующие контракты природного газа).
-FUTURE_STRATEGIES: dict[str, list[Assignment]] = _to_assignments(_CONFIG["future_strategies"])
-
-_validate_global_assignment_ids(SHARE_STRATEGIES, FUTURE_STRATEGIES)
-
-# Параметры профиля triple_screen (методика Элдера) из [strategies.filter.triple_screen];
-# при отсутствии секции — дефолты (множитель 5, MACD 12/26/9, Stochastic 14/3/3, 20/80).
-TRIPLE_SCREEN_PARAMS: TripleScreenParams = TripleScreenParams.from_config(
-    _CONFIG.get("triple_screen_params") or {}
-)
+# Инструменты, привязки, профили управления и фильтры — справочник в core.sqlite3 (refactor-binding-catalog,
+# К0–К5): модули получают снимок от точки сборки (run.py). Старые секции [strategies.*] и
+# [trade_management.profiles.*] в robot.toml конфигурация не читает: файл и имена секций — для однократного
+# переноса при пустом справочнике и предупреждения (add-binding-catalog-export); иначе None.
+_LEGACY = _CONFIG.get(LEGACY_KEY)
+LEGACY_CONFIG: LegacyConfig | None = None if _LEGACY is None else LegacyConfig(Path(_LEGACY[0]), _LEGACY[1])
 
 # Кластерный фильтр входа: пороги из [clusters], режим — у каждой привязки.
 CLUSTER_SETTINGS: ClusterSettings = ClusterSettings.from_config(_CONFIG.get("clusters_params") or {})
-CLUSTERS_ENABLED: bool = any(
-    assignment.clusters != "off"
-    for items in (*SHARE_STRATEGIES.values(), *FUTURE_STRATEGIES.values())
-    for assignment in items
-)
-
-# Fail-fast на недопустимую иерархию ТФ: шаг множителя не должен выходить за лестницу TIMEFRAMES.
-validate_triple_screen_hierarchy(
-    {**SHARE_STRATEGIES, **FUTURE_STRATEGIES},
-    TRIPLE_SCREEN_PARAMS.multiplier,
-    tuple(TIMEFRAMES),
-    app_dir() / "robot.toml",
-)
-
-# Множество таймфреймов, задействованных привязками (ритм планировщика).
-ACTIVE_TIMEFRAMES: frozenset[str] = frozenset(
-    assignment.timeframe
-    for items in (*SHARE_STRATEGIES.values(), *FUTURE_STRATEGIES.values())
-    for assignment in items
-)
 
 # Значения по умолчанию для fallback (тесты, одиночный запуск).
 # При обычном запуске интерактивный выбор заменяет эти константы.
@@ -410,7 +341,6 @@ AUDIT_FILE = _CONFIG.get("audit_file", "trade_decision_trace.log")
 AUDIT_MAX_BYTES = _CONFIG.get("audit_max_bytes", 10_485_760)
 AUDIT_BACKUP_COUNT = _CONFIG.get("audit_backup_count", 5)
 RISK_LIMITS = dict(_CONFIG.get("risk_limits", {}))
-TRADE_MANAGEMENT_PROFILES = dict(_CONFIG.get("trade_management_profiles", {}))
 CONTRACT_EXPIRY_BLOCK_DAYS = _CONFIG["contract_expiry_block_days"]
 CONTRACT_EXPIRY_CLOSE_BEFORE_END_MIN = _CONFIG["contract_expiry_close_before_end_min"]
 TRADING_DIRECTIONS = dict(_CONFIG.get("directions", {}))

@@ -6,25 +6,29 @@
 Входной сигнал даёт стратегия, а сопровождение — только профиль; стратегия больше
 не управляет «виртуальной» позицией.
 
-Профили задаются в `[trade_management.profiles.<имя>]` секции `robot.toml`.
-Полный рабочий пример конфигурации — `default.toml` в корне проекта (он же
-вшивается в сборку, если `robot.toml` рядом с бинарником нет).
+Профили управления, фильтры и привязки живут в справочнике робота в
+`core.sqlite3` и правятся через API и UI (`/api/v1/catalog/profiles`,
+`/api/v1/catalog/bindings`), а не в `robot.toml`. Профиль — именованный: можно
+скопировать `levels_rr` как `levels_rr_wide` с другими целями и переключить на
+него часть привязок. Новая установка получает стартовый набор
+`default-catalog.json` (четыре профиля ниже, три фильтра и 88 привязок); перенос
+между роботами и резервная копия — выгрузка `GET /api/v1/catalog/export` и
+загрузка `POST /api/v1/catalog/import` ([docs/api/README.md](../api/README.md)).
+Старые секции `[trade_management.profiles.*]` и `[strategies.*]` в `robot.toml`
+переносятся один раз при пустом справочнике, дальше игнорируются.
 
-Минимум привязки (`[strategies.share.<ТИКЕР>]`/`[strategies.future.<БАЗА>]`):
+Привязка в справочнике (так же — в файле выгрузки):
 
-```toml
-[strategies.future.NG]
-strategies = [
-    { id = "future-ng-macd", name = "macd_rsi_stoch", management = "levels_rr", filter = "raw", tf = "15m", priority = 10 },
-    { id = "future-ng-ma",   name = "ma_cloud_rsi_macd", management = "ma_cloud", tf = "1h", priority = 10 },
-]
+```json
+{"id": "future-ng-macd", "strategy": "macd_rsi_stoch", "timeframe": "15m", "management": "levels_rr",
+ "filter": "raw", "priority": 10, "clusters": "shadow", "status": "active"}
 ```
 
 - `id` — глобально уникальный непустой идентификатор связки (владелец сделки);
-- `name` — имя стратегии входа;
-- `management` — имя профиля из `[trade_management.profiles.*]`;
-- `filter` — опциональный профиль фильтрации входных сигналов (`raw`/`basic_levels`/`triple_screen`);
-- `tf` — таймфрейм задачи (каскад: `tf` → `timeframe` тикера → глобальный);
+- `strategy` — имя стратегии входа;
+- `management` — имя профиля управления справочника;
+- `filter` — профиль фильтрации входных сигналов (`raw`/`basic_levels`/`triple_screen` или их копии);
+- `timeframe` — таймфрейм привязки (по умолчанию — ТФ инструмента, затем глобальный `[robot] timeframe`);
 - `priority` — целый приоритет, по нему распределяется бюджет портфельного риска
   между кандидатами одного тика (по убыванию).
 
@@ -232,46 +236,21 @@ SHORT зеркален: A=110, B=100, C=106, D=96, E=104, S=107, TP1=100, TP2=96
 
 ## Где лежат параметры
 
-```toml
-[trade_management.profiles.levels_rr]
-type = "levels_rr"
-buffer_ticks = 1
-target_R = [1.0, 2.0]
-shares = [0.5, 0.5]
-max_adds = 0
-min_be_r = 1.5
+Параметры — у профилей справочника (`GET /api/v1/catalog/profiles`). Стартовый
+набор `default-catalog.json` (без общей геометрии стопа, она одна у всех: `min_stop_atr
+1.5`, `min_stop_ticks 10`, `stop_beyond_bar 1.0`, `max_stop_atr 6.0`):
 
-[trade_management.profiles.atr_trend]
-type = "atr_trend"
-atr_period = 14
-initial_k = 2.0
-trail_k = 2.0
-target_R = [1.0, 2.0]
-shares = [0.25, 0.25]
-max_adds = 2
-add_fraction = 0.5
-advance_R = 0.5
+| Профиль (тип) | Параметры |
+|---|---|
+| `levels_rr` | `buffer_ticks 1`, `target_R [1.0, 2.0]`, `shares [0.5, 0.5]`, `max_adds 0`, `min_be_r 1.5` |
+| `atr_trend` | `atr_period 14`, `initial_k 2.0`, `trail_k 2.0`, `target_R [1.0, 2.0]`, `shares [0.25, 0.25]`, `max_adds 2`, `add_fraction 0.5`, `advance_R 0.5` |
+| `ma_cloud` | `ma_fast_period 10`, `ma_slow_period 40`, `buffer_ticks 1`, `max_adds 2`, `add_fraction 0.5` |
+| `pattern_targets` | `buffer_ticks 1`, `fractions_to_D [0.5, 1.0]`, `shares [0.5, 0.5]`, `max_adds 0`, `min_be_r 1.5` |
 
-[trade_management.profiles.ma_cloud]
-type = "ma_cloud"
-ma_fast_period = 10
-ma_slow_period = 40
-buffer_ticks = 1
-max_adds = 2
-add_fraction = 0.5
-
-[trade_management.profiles.pattern_targets]
-type = "pattern_targets"
-buffer_ticks = 1
-fractions_to_D = [0.5, 1.0]
-shares = [0.5, 0.5]
-max_adds = 0
-min_be_r = 1.5
-```
-
-Параметры валидируются до торгового цикла: нечисловые/нефинитные уровни, доли с
-суммой больше 1, отрицательные отступы, дубли ID связок и несовместимые пары
-«стратегия–профиль» отклоняются с указанием файла и ключа.
+Параметры проверяются при каждой правке, загрузке файла и старте
+(`src/catalog/validation.py`): нечисловые/нефинитные уровни, доли с суммой больше 1,
+отрицательные отступы, дубли ID связок и несовместимые пары «стратегия–профиль»
+отклоняются с причиной.
 
 Полные численные выкладки и исходные описания — в спецификации правки
 `openspec/changes/add-trade-management-profiles/examples/profiles.md`; картинки

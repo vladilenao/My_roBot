@@ -8,9 +8,11 @@ from types import SimpleNamespace
 import pytest
 
 import run
-from src.assembly import contour, contracts, core
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
+from src.assembly import contour, core
 from src.assembly.history import HistoricalMarketServices
 from src.assembly.services import ContourDemand
+from src.catalog import BindingCatalog
 from src.instruments import Instrument
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -48,16 +50,17 @@ def test_contour_reaches_data_only_through_services_port():
 
 class TestBuildDemand:
     def test_notify_only_has_no_obligations(self, monkeypatch):
-        monkeypatch.setattr(contracts, "SHARE_STRATEGIES", {"SBER": [SimpleNamespace(timeframe="1h")]})
-        demand = contour.build_demand(contour._Runtime(), [SBER], data_cache=None)
+        catalog = BindingCatalog.from_mappings({"SBER": [SimpleNamespace(timeframe="1h")]})
+        demand = contour.build_demand(contour._Runtime(), [SBER], data_cache=None, catalog=catalog)
         assert demand == ContourDemand((SBER,), pattern_pairs=((SBER, "1h"),))
 
     def test_pattern_pairs_are_assignment_timeframes_of_selected_instruments(self, monkeypatch):
-        monkeypatch.setattr(contracts, "SHARE_STRATEGIES", {"SBER": [SimpleNamespace(timeframe="4h"),
-                                                                   SimpleNamespace(timeframe="1h"),
-                                                                   SimpleNamespace(timeframe="1h")]})
-        monkeypatch.setattr(contracts, "FUTURE_STRATEGIES", {"NG": [SimpleNamespace(timeframe="15m")]})
-        demand = contour.build_demand(contour._Runtime(), [SBER, NG, ("GAZP", "GAZP", "share")], data_cache=None)
+        catalog = BindingCatalog.from_mappings({"SBER": [SimpleNamespace(timeframe="4h"),
+                                                         SimpleNamespace(timeframe="1h"),
+                                                         SimpleNamespace(timeframe="1h")]},
+                                               {"NG": [SimpleNamespace(timeframe="15m")]})
+        demand = contour.build_demand(contour._Runtime(), [SBER, NG, ("GAZP", "GAZP", "share")], data_cache=None,
+                                      catalog=catalog)
         assert [(item.ticker, tf) for item, tf in demand.pattern_pairs] == [("SBER", "1h"), ("SBER", "4h"),
                                                                            ("NGZ6", "15m")]
 
@@ -69,7 +72,7 @@ class TestBuildDemand:
         cache = SimpleNamespace(pair_uid=lambda instrument, timeframe: instrument.uid,
                                 instrument_uid=lambda instrument: instrument.uid)
         runtime = SimpleNamespace(storage=storage, contract_lifecycle=None)
-        demand = contour.build_demand(runtime, [NG, SBER], cache)
+        demand = contour.build_demand(runtime, [NG, SBER], cache, BindingCatalog())
         assert demand.instruments == (NG, SBER)
         assert demand.aliases["NGZ6"] == "uid-ng"
         # Сопровождение держит ТФ плана с глубиной расчёта (не меньше прогрева ATR) и базовую 1m защиты.
@@ -83,7 +86,7 @@ class TestBuildDemand:
         old = Instrument("NG", "NGU6", "future", "NG-9.26", "old")
         runtime = SimpleNamespace(storage=None, contract_lifecycle=SimpleNamespace(
             execution_instruments=lambda: [old], market_instruments=lambda: [NG]))
-        assert contour.build_demand(runtime, [NG], None).instruments == (NG, old)
+        assert contour.build_demand(runtime, [NG], None, BindingCatalog()).instruments == (NG, old)
 
 
 def test_historical_services_start_no_live_parts(monkeypatch, tmp_path):
@@ -91,7 +94,7 @@ def test_historical_services_start_no_live_parts(monkeypatch, tmp_path):
     monkeypatch.setattr(core, "_build_market_data", lambda **kw: (object(), None, None, None, None, built))
     for name in ("_start_early_market_data", "_start_live_ingestion", "_start_control_api"):
         monkeypatch.setattr(core, name, lambda *a, **k: pytest.fail("история запустила живую часть"))
-    services = HistoricalMarketServices(tmp_path, clock=object(), client_provider=object())
+    services = HistoricalMarketServices(tmp_path, clock=object(), client_provider=object(), catalog=BindingCatalog())
     assert services.serve(ContourDemand(())) is None
     assert not hasattr(services, "pattern_sink") and not services.tracks_obligations
     services.update_obligations(object())
@@ -101,6 +104,7 @@ def test_historical_services_start_no_live_parts(monkeypatch, tmp_path):
 def test_live_core_closes_in_previous_order():
     order = []
     live = core.LiveCore.__new__(core.LiveCore)
+    live.catalog = BINDING_CATALOG
     live._pattern_trigger = SimpleNamespace(stop=lambda: order.append("trigger"))
     live.pattern_sink = SimpleNamespace(stop=lambda: order.append("patterns"))
     live._poller = SimpleNamespace(close=lambda: order.append("poller"))
@@ -111,9 +115,23 @@ def test_live_core_closes_in_previous_order():
     assert order == ["trigger", "patterns", "poller", "clusters", "api"]
 
 
+def test_live_core_closes_shared_broker_connection_last():
+    """Общее подключение к брокеру закрывается после поллера и API (fix-broker-channel-reuse)."""
+    order = []
+    live = core.LiveCore.__new__(core.LiveCore)
+    live.catalog = BINDING_CATALOG
+    live.pattern_sink = live._pattern_trigger = live._cluster_consumer = live.early = None
+    live._poller = SimpleNamespace(close=lambda: order.append("poller"))
+    live.export_server = SimpleNamespace(close=lambda: order.append("api"))
+    live.client_provider = SimpleNamespace(close=lambda: order.append("provider"))
+    live.close()
+    assert order == ["poller", "api", "provider"]
+
+
 def test_live_core_without_serve_closes_early_lanes():
     order = []
     live = core.LiveCore.__new__(core.LiveCore)
+    live.catalog = BINDING_CATALOG
     live.pattern_sink = live._pattern_trigger = live._poller = live._cluster_consumer = None
     live.early = SimpleNamespace(poller=SimpleNamespace(close=lambda: order.append("early")))
     live.export_server = SimpleNamespace(close=lambda: order.append("api"))
@@ -128,7 +146,7 @@ class FakeCore:
     failures = 0
     run_error = None
 
-    def __init__(self, state_dir, client_provider):
+    def __init__(self, state_dir, client_provider, *, catalog=None):
         self.state_dir = state_dir
         self.early = SimpleNamespace(request_budget=None)
         self.export_server = None
@@ -158,7 +176,7 @@ class FakeCore:
         return self
 
     def run_contour(self, instruments, *, kind, control=None, source="", command="", core_state=None,
-                    next_launch=None, resolve=None, recovery=None):
+                    next_launch=None, resolve=None, recovery=None, composer=None):
         if FakeCore.run_error is not None:
             raise FakeCore.run_error
         assert kind == "emulation" and [item.ticker for item in instruments] == ["SBER"]
@@ -252,7 +270,7 @@ def test_feed_cursor_is_acknowledged_only_after_committed_tick(monkeypatch, resu
 
     monkeypatch.setattr(contour, "TradingBot", Bot)
     runtime = contour._Runtime(post_tick=lambda ready: result)
-    contour._run_bot([], None, runtime, data_cache=None, timeline=None, after_tick=lambda: acks.append(1))
+    contour._run_bot([], None, runtime, data_cache=None, timeline=None, catalog=BindingCatalog(), after_tick=lambda: acks.append(1))
     assert captured["result"] is result and len(acks) == acknowledged
 
 
@@ -282,7 +300,7 @@ def test_control_hooks_wrap_execution_in_tick(monkeypatch):
 
     monkeypatch.setattr(contour, "TradingBot", Bot)
     runtime = contour._Runtime(post_tick=lambda ready: order.append("execute") or True, trade_manager="tm")
-    contour._run_bot([], None, runtime, data_cache=None, timeline=None, after_tick=lambda: order.append("ack"),
+    contour._run_bot([], None, runtime, data_cache=None, timeline=None, catalog=BindingCatalog(), after_tick=lambda: order.append("ack"),
                      control=Control())
     assert order == ["start:tm", "run", "before", "execute", "after", "ack", "close"]
 
@@ -300,7 +318,7 @@ def test_control_hook_runs_without_financial_part(monkeypatch):
     control = SimpleNamespace(start=lambda manager, roster=None: None, before_tick=lambda: None, after_tick=lambda: None,
                               close=lambda: None)
     monkeypatch.setattr(contour, "TradingBot", Bot)
-    contour._run_bot([], None, contour._Runtime(), data_cache=None, timeline=None, control=control)
+    contour._run_bot([], None, contour._Runtime(), data_cache=None, timeline=None, catalog=BindingCatalog(), control=control)
     assert seen["result"] is True
 
 
@@ -338,3 +356,43 @@ def test_roster_admits_and_retires_instrument_everywhere():
     assert [item.ticker for item in bot._instruments] == ["SBER"] and lifecycle.instruments == [SBER]
     assert runtime.execution_instruments == [SBER] and runtime.execution_aliases == {}
     assert calls[-1] == ("forget", "NGZ6") and forgotten == ["NGZ6"]
+
+
+def test_tick_writes_due_journal_projections_after_execution(monkeypatch):
+    order = []
+
+    class Bot:
+        def __init__(self, **kwargs):
+            self.post_tick = kwargs["post_tick"]
+
+        def run(self):
+            self.post_tick({"1m"})
+
+    class Storage:
+        def export_if_due(self):
+            order.append("export")
+
+    monkeypatch.setattr(contour, "TradingBot", Bot)
+    runtime = contour._Runtime(post_tick=lambda ready: order.append("execute") or True, storage=Storage())
+    contour._run_bot([], None, runtime, data_cache=None, timeline=None, catalog=BindingCatalog(), after_tick=lambda: order.append("ack"))
+    assert order == ["execute", "export", "ack"]
+
+
+def test_failed_projection_refresh_does_not_break_tick(monkeypatch):
+    acks = []
+
+    class Bot:
+        def __init__(self, **kwargs):
+            self.post_tick = kwargs["post_tick"]
+
+        def run(self):
+            self.post_tick({"1m"})
+
+    class Storage:
+        def export_if_due(self):
+            raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(contour, "TradingBot", Bot)
+    runtime = contour._Runtime(post_tick=lambda ready: True, storage=Storage())
+    contour._run_bot([], None, runtime, data_cache=None, timeline=None, catalog=BindingCatalog(), after_tick=lambda: acks.append(1))
+    assert acks == [1]

@@ -14,7 +14,8 @@ from http import HTTPStatus
 from pathlib import Path
 
 from src.assembly.contour_control import STATUS_FILE, read_status
-from src.assembly.core_state import ACCEPTED, CLOSE_ALL, CONFLICT, NO_ENTRIES, STOP_MODES, RevisionChanged
+from src.assembly.core_state import (ACCEPTED, CLOSE_ALL, CONFLICT, NO_ENTRIES, STOP_MODES, CatalogStatusRefused,
+                                     RevisionChanged)
 from src.bot import control_views as views
 from src.bot.launch_control import BadCommand, tail_lines
 from src.broker_contour.bindings import (binding_brief, binding_catalog, binding_member, emulation_traded, resolved,
@@ -70,12 +71,20 @@ def parse_guards_reset(body) -> tuple[str, ...]:
 
 
 class SandboxControl:
-    def __init__(self, *, kind: str, core_state, supervisor, share_strategies: dict, future_strategies: dict,
-                 emulation_members=lambda: (), log_file: str = "bot_debug.log", resolve_binding=None) -> None:
+    TITLE = "Песочница"
+    BASE = views.SANDBOX
+    TRADES_IN = "sandbox"
+
+    def __init__(self, *, kind: str, core_state, supervisor, share_strategies: dict | None = None,
+                 future_strategies: dict | None = None, emulation_members=lambda: (), log_file: str = "bot_debug.log",
+                 resolve_binding=None, catalog=None) -> None:
         self.kind = kind
         self._core_state = core_state
         self._supervisor = supervisor
-        self._catalog = binding_catalog(share_strategies, future_strategies)
+        # Карточки активных привязок: ``catalog`` — текущая ревизия справочника робота (add-binding-catalog-edit,
+        # ``LiveCards``); без него — словари снимка, как раньше.
+        self._catalog = catalog if catalog is not None else binding_catalog(share_strategies or {},
+                                                                            future_strategies or {})
         self._emulation_members = emulation_members
         self._log_file = log_file
         self._lock = threading.Lock()
@@ -124,7 +133,8 @@ class SandboxControl:
         state = status.get("state")
         return {
             "state": state if state in ("running", "stopped", "failed") else None,
-            "applied_revision": status.get("applied_generation"), "account": status.get("account"),
+            "applied_revision": status.get("applied_generation"),
+            "catalog_revision": status.get("catalog_revision"), "account": status.get("account"),
             "capital": status.get("capital"), "positions": status.get("positions") or [],
             "orders": status.get("orders") or 0, "stop_orders": status.get("stop_orders") or 0,
             "frozen": status.get("frozen") or [], "last_reconcile_at": status.get("last_reconcile_at"),
@@ -187,11 +197,17 @@ class SandboxControl:
                 "dir": f"contours/{self.kind}"},
             "bindings": [self._member_view(member, status, process["running"])
                          for member in (desired.members if desired is not None else ())],
-            "_links": views.links(self=views.SANDBOX, target=views.SANDBOX_TARGET, bindings=views.SANDBOX_BINDINGS,
-                                  reconcile=views.SANDBOX_RECONCILE, log=views.SANDBOX_LOG,
-                                  comparison=views.SANDBOX_COMPARISON, **views.trading_links(views.SANDBOX)),
-            "_actions": views.sandbox_action_list(actions),
+            "_links": self._links(),
+            "_actions": self._action_list(actions),
         }
+
+    def _links(self) -> dict:
+        return views.links(self=views.SANDBOX, target=views.SANDBOX_TARGET, bindings=views.SANDBOX_BINDINGS,
+                           reconcile=views.SANDBOX_RECONCILE, log=views.SANDBOX_LOG,
+                           comparison=views.SANDBOX_COMPARISON, **views.trading_links(views.SANDBOX))
+
+    def _action_list(self, names) -> list[dict]:
+        return views.sandbox_action_list(names)
 
     def target(self) -> dict | None:
         return self._target(self._desired())
@@ -208,7 +224,7 @@ class SandboxControl:
         available = []
         for card in self._catalog.values():
             trades = (["emulation"] if emulation_traded(card, emulation) else []) + \
-                     (["sandbox"] if card["id"] in ours else [])
+                     ([self.TRADES_IN] if card["id"] in ours else [])
             available.append({**binding_brief(card), "instrument": card["instrument"], "trades_in": trades})
         return {"revision": None if desired is None else desired.generation,
                 "members": [self._member_view(member, status, process["running"]) for member in members],
@@ -275,7 +291,9 @@ class SandboxControl:
                                        "Состав песочницы изменился, пока определялись инструменты привязок: "
                                        "повторите команду.")
 
-    def put_target(self, mode: str, bindings: tuple[str, ...] | None, expected: int | None) -> tuple[int, dict]:
+    def put_target(self, mode: str, bindings: tuple[str, ...] | None, expected: int | None, *,
+                   drift: dict | None = None, replace_drift: bool = False) -> tuple[int, dict]:
+        """``drift`` и ``replace_drift`` — правила отключения контура вида «счёт» (add-launch-guard), у песочницы нет."""
         if mode != views.MODE_ON:
             with self._lock:
                 if not self._supervisor.ready:
@@ -320,9 +338,12 @@ class SandboxControl:
             try:
                 self._core_state.record_launch(self.kind, self.kind, [], source=SOURCE_API,
                                                command=json.dumps(request, ensure_ascii=False), payload=request,
-                                               members=members, expected=expected)
+                                               members=members, expected=expected, drift=drift,
+                                               replace_drift=replace_drift)
             except RevisionChanged as exc:
                 return self._problem(HTTPStatus.PRECONDITION_FAILED, "REVISION_CHANGED", str(exc))
+            except CatalogStatusRefused as exc:
+                return self._rejected((), exc.refused)
             self._supervisor.launch(self._desired())
             return int(HTTPStatus.ACCEPTED), self.view()
 
@@ -333,9 +354,9 @@ class SandboxControl:
         if process["running"]:
             desired = self._desired()
             if desired is not None and not desired.running:
-                return self._problem(HTTPStatus.CONFLICT, "STOPPING", "Песочница останавливается.")
+                return self._problem(HTTPStatus.CONFLICT, "STOPPING", f"{self.TITLE} останавливается.")
             return self._problem(HTTPStatus.CONFLICT, "ALREADY_RUNNING",
-                                 "Песочница уже работает: состав меняется через /api/v1/sandbox/bindings.")
+                                 f"{self.TITLE} уже работает: состав меняется через {self.BASE}/bindings.")
         busy = self._supervisor.busy_pid()
         if busy is not None:
             return self._problem(HTTPStatus.CONFLICT, "CONTOUR_DIR_BUSY",
@@ -345,7 +366,8 @@ class SandboxControl:
 
     def _stop(self, mode, expected) -> tuple[int, dict]:
         if not self._supervisor.snapshot()["running"]:
-            return self._problem(HTTPStatus.CONFLICT, "NOT_RUNNING", "Процесса песочницы нет — останавливать нечего.")
+            return self._problem(HTTPStatus.CONFLICT, "NOT_RUNNING", f"Процесса контура «{self.TITLE}» нет — "
+                                 "останавливать нечего.")
         outcome = self._core_state.record_stop(self.kind, mode, expected)
         if outcome.outcome == CONFLICT:
             return self._problem(HTTPStatus.CONFLICT, "MODE_CONFLICT", outcome.reason)
@@ -362,7 +384,8 @@ class SandboxControl:
             return self._problem(HTTPStatus.CONFLICT, "NOT_RUNNING", "Песочница ещё не запускалась.")
         return int(HTTPStatus.ACCEPTED), self.view()
 
-    def change_bindings(self, ids: tuple[str, ...], *, remove: bool, mode: str, expected: int | None) -> tuple[int, dict]:
+    def change_bindings(self, ids: tuple[str, ...], *, remove: bool, mode: str, expected: int | None,
+                        drift: dict | None = None, replace_drift: bool = False) -> tuple[int, dict]:
         with self._lock:
             rejected = self._rejected(ids)
             if rejected is not None:
@@ -389,9 +412,13 @@ class SandboxControl:
             try:
                 outcome = self._core_state.record_bindings(
                     self.kind, self.kind, add=() if remove else added,
-                    remove=ids if remove else (), mode=mode, expected=expected)
+                    remove=ids if remove else (), mode=mode, expected=expected, drift=drift,
+                    replace_drift=replace_drift)
             except RevisionChanged as exc:
                 return self._problem(HTTPStatus.PRECONDITION_FAILED, "REVISION_CHANGED", str(exc))
+            except CatalogStatusRefused as exc:
+                # Черновик или архив справочника (add-binding-catalog-edit): проверка — в транзакции состава.
+                return self._rejected((), exc.refused)
             if outcome.outcome == CONFLICT:
                 return self._problem(HTTPStatus.CONFLICT, "MODE_CONFLICT", outcome.reason)
             status = HTTPStatus.ACCEPTED if outcome.outcome == ACCEPTED else HTTPStatus.OK

@@ -73,7 +73,10 @@ flowchart TD
 | Не хватило бюджета риска или ГО | Торговать нельзя по деньгам | Аудит и конкретный `risk-budget`, `margin-budget` либо `margin-committed-by-pending-orders`, без новой заявки |
 
 До допуска сохраняются расчётные трассы, в том числе отказов, без фиктивного
-trade FK. Неизменяемый план/сделка, резерв и outbox фиксируются атомарно после
+trade FK. Первой пишется трасса сигнала стратегии `strategy.<имя>.signal` (условия
+и их свечи, правило), последней — итог допуска `signal.admission` (принят, отказ с
+первым кодом или `in-position`): судьба есть у каждого сигнала BUY/SELL, в том числе
+у отказов без своей трассы; HOLD трасс не пишет (add-decision-trace-api). Неизменяемый план/сделка, резерв и outbox фиксируются атомарно после
 положительного максимального sizing и экономических проверок.
 
 ---
@@ -91,6 +94,7 @@ sequenceDiagram
     participant RD as ExecutionReducer
 
     TB->>TM: actions_for_signal
+    TM->>DB: трасса сигнала strategy.<имя>.signal
     Note over TM: сессионная защита: внутридневной вход<br/>вне окна сессий → недопуск intraday-*
     Note over TM: «Кластеры»: вердикт и трасса filter.cluster<br/>(clusters = shadow/enforce)
     Note over TM: фильтр привязки (filter.<профиль>)<br/>enforce + запрет → недопуск cluster-climax
@@ -103,6 +107,7 @@ sequenceDiagram
     alt бюджета хватает
         TM->>DB: сделка, план, резерв
         DB-->>TM: резерв создан
+        TM->>DB: итог допуска signal.admission (admitted)
         TM-->>TB: сигнал допущен
         TB->>BR: команда из outbox
         alt заявка исполнена
@@ -113,6 +118,7 @@ sequenceDiagram
             RD->>DB: терминальная фаза, снятие резерва
         end
     else бюджет исчерпан
+        TM->>DB: итог допуска signal.admission (код отказа)
         TM-->>TB: конкретный отказ риска, ГО или unknown-state
         TB-->>TB: причина в лог и сообщение
     end

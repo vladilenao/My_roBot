@@ -180,6 +180,11 @@ class ProfileSnapshot:
             raise ValueError("profile version is required")
         object.__setattr__(self, "parameters", _freeze(dict(self.parameters)))
 
+    @property
+    def kind(self) -> str:
+        """Тип профиля (add-binding-catalog-profiles): ``type`` параметров; планы до справочника — имя (= тип)."""
+        return str(self.parameters.get("type") or self.name)
+
 
 @dataclass(frozen=True)
 class TradePlan:
@@ -411,6 +416,7 @@ _REJECTION_MESSAGES = {
     "stop-bounds-conflict": "минимальное расстояние стопа превышает допустимый потолок",
     "margin-committed-by-pending-orders": "маржа занята незаполненными заявками",
     "margin-budget": "не хватает бюджета гарантийного обеспечения",
+    "broker-margin": "брокер не даёт обеспечения на этот объём",
     "cost-exceeds-reward": "расходы по сделке превышают плановую доходность",
     "risk-below-floor": "доступный объём не набирает минимальный риск сделки",
     "insufficient-history": "Недостаточно истории для расчёта",

@@ -10,15 +10,14 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
-from src.broker_contour.account import AccountSnapshot
+from src.broker_contour.contours import CONTOUR_TITLES
+from src.broker_contour.port import AccountSnapshot
 from src.events.bus import EventBus
 from src.events.event import Event
 from src.events.types import TRADING_EVENT_TYPES, EventType
 
 DELIVERY_FILE = "telegram_delivery.sqlite3"
 
-
-CONTOUR_TITLES = {"sandbox": "ПЕСОЧНИЦА", "account": "СЧЁТ"}
 BROKER_TYPES = frozenset({EventType.BROKER_ACCOUNT, EventType.BROKER_ORDER})
 TRADING_TYPES = BROKER_TYPES | TRADING_EVENT_TYPES | {EventType.ORDER_ACCEPTED}
 CONSOLE_TRADING_TYPES = TRADING_TYPES | {EventType.REJECTED, EventType.RISK_LIMIT_HIT, EventType.ERROR}
@@ -52,14 +51,20 @@ class BrokerNotifier:
                                                event_id=str(uuid.uuid4()), **fields))
 
     def started(self, snapshot: AccountSnapshot, *, bindings: int, generation: int | None,
-                orders_enabled: bool | None = None) -> None:
+                orders_enabled: bool | None = None, access_level: str | None = None,
+                warnings: list | None = None) -> None:
+        extra = {} if access_level is None else {"access_level": access_level, "warnings": list(warnings or ())}
         self._publish("started", rub=snapshot.rub, liquid_portfolio=snapshot.liquid_portfolio,
                       holdings=[{"name": name, "lots": lots} for name, lots in snapshot.holdings],
                       orders=len(snapshot.orders), stop_orders=len(snapshot.stop_orders), bindings=bindings,
-                      generation=generation, orders_enabled=orders_enabled)
+                      generation=generation, orders_enabled=orders_enabled, **extra)
 
     def alarm(self, items, frozen, *, reason: str | None = None) -> None:
         self._publish("reconcile_alarm", mismatches=list(items), frozen=list(frozen), reason=reason)
+
+    def refused(self, reason: str) -> None:
+        """Контур не стартует (add-account-contour): тревога отказа допуска, без сверки и заморозок."""
+        self._publish("refused", reason=reason)
 
     def cleared(self, unfrozen) -> None:
         self._publish("reconcile_cleared", unfrozen=list(unfrozen))
@@ -75,8 +80,18 @@ class BrokerNotifier:
         """Сработал предохранитель (add-account-guards): тревога в канал контура."""
         self._publish("guard_tripped", guard=guard, guard_detail=dict(detail), since=since, until=until)
 
+    def drift_triggered(self, binding: str, *, text: str, triggered_at: str | None) -> None:
+        """Сработало правило отключения привязки (add-launch-guard): только предупреждение, выключает оператор."""
+        self._publish("drift", binding=binding, text=text, triggered_at=triggered_at)
+
     def guard_cleared(self, guard: str, why: str) -> None:
         self._publish("guard_cleared", guard=guard, reason=why)
+
+    def catalog_changed(self, binding: str, *, before: int | None, after: int | None, changes: list[str],
+                        catalog_revision: int) -> None:
+        """Привязка состава изменилась в новой ревизии справочника (add-binding-catalog-edit): что и как."""
+        self._publish("catalog_changed", binding=binding, revision_before=before, revision_after=after,
+                      changes=list(changes), catalog_revision=catalog_revision)
 
     def stopped(self, reason: str, *, open_positions: int | None = None, broker_stops: int | None = None) -> None:
         self._publish("stopped", reason=reason, open_positions=open_positions, broker_stops=broker_stops)

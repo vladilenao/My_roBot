@@ -1,4 +1,4 @@
-"""Фейковый API Т-Инвест для ``TInvestBroker``: заявки по ключу, снятие, сделки биржи — без сети."""
+"""Фейковый ``TInvestApi`` для ``LiveBroker`` на адаптере Т-Инвест: заявки по ключу, снятие, сделки биржи — без сети."""
 
 from __future__ import annotations
 
@@ -6,7 +6,13 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from src.broker_contour.api import BrokerTrade, OrderFailure, OrderReport, StopReport
+from src.broker_contour.broker import LiveBroker
+from src.broker_contour.port import OrderFailure
+from src.broker_contour.prices import PriceBook
+from src.broker_contour.tinvest.api import BrokerTrade, OrderReport, StopReport
+from src.broker_contour.tinvest.fees import FILLS_PREFIX
+from src.broker_contour.tinvest.port import TInvestPort
+from src.broker_contour.tinvest.session import MARGIN_EVERY
 from src.portfolio import ContractMeta
 
 NOW = datetime(2026, 10, 30, 10, 0, tzinfo=timezone.utc)
@@ -41,8 +47,11 @@ class FakeApi:
         self.stop_failures: list[OrderFailure | str] = []  # «accepted-lost» — принята, ответ потерян
         self.cancel_stop_failures: list[OrderFailure] = []
         self.stop_price_rub = False                        # GetStopOrders отдаёт стоп-цену в рублях за контракт
+        self.hidden_stops: set[str] = set()                # приняты, но GetStopOrders их пока не показывает
         self.operation_items: list = []                    # OperationReport счёта (add-account-vs-emulation-report)
         self.operations_failure: OrderFailure | None = None
+        self.margin_failures: list[OrderFailure] = []     # GetFuturesMargin: отказы по очереди
+        self.max_lots_answer: int | OrderFailure = 10       # GetMaxLots: лоты по обеспечению счёта
         self._seq = 0
         self._trade = 0
         self._stop = 0
@@ -91,7 +100,9 @@ class FakeApi:
         shown = stop_price / D("0.001") * D("8.08664") if self.stop_price_rub else stop_price
         self.stops[stop_id] = StopReport(stop_id, uid, side, lots, shown, "active", "", self.now_for_stops)
         self.stop_keys[key] = stop_id
-        if failure == "accepted-lost":
+        if failure == "accepted-lost-hidden":               # принята, ответ потерян, в GetStopOrders не видна
+            self.hidden_stops.add(stop_id)
+        if failure in ("accepted-lost", "accepted-lost-hidden"):
             raise OrderFailure("unknown", "DEADLINE_EXCEEDED")
         return stop_id
 
@@ -108,7 +119,7 @@ class FakeApi:
 
     def stop_orders(self, since, until):
         self.calls.append(("stop_orders",))
-        return list(self.stops.values())
+        return [report for stop_id, report in self.stops.items() if stop_id not in self.hidden_stops]
 
     def active_stops(self) -> list[StopReport]:
         return [report for report in self.stops.values() if report.status == "active"]
@@ -141,8 +152,16 @@ class FakeApi:
         self.calls.append(("uid", ticker))
         return ticker
 
+    def max_lots(self, uid, side, price):
+        self.calls.append(("max-lots", uid, side, price))
+        if isinstance(self.max_lots_answer, OrderFailure):
+            raise self.max_lots_answer
+        return self.max_lots_answer
+
     def futures_margin(self, uid):
         self.calls.append(("margin", uid))
+        if self.margin_failures:
+            raise self.margin_failures.pop(0)
         return dict(self.margin)
 
     # --- сценарии брокера ---------------------------------------------------
@@ -167,3 +186,11 @@ class FakeApi:
 
     def posts(self, kind: str | None = None) -> list[tuple]:
         return [call for call in self.calls if call[0] == "post" and (kind is None or call[1] == kind)]
+
+
+def live_broker(api, ledger, *, margin: bool = False, margin_every=MARGIN_EVERY, **kwargs) -> LiveBroker:
+    """``LiveBroker`` на адаптере Т-Инвест поверх фейка (refactor-broker-port); ``margin`` — ``GetMaxLots`` «Счёта»."""
+    book = PriceBook()
+    port = TInvestPort(api, book)
+    return LiveBroker(port, ledger, book=book, fills_prefix=FILLS_PREFIX, margin_every=margin_every,
+                      margin_limits=port if margin else None, **kwargs)

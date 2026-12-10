@@ -470,7 +470,7 @@ class JournalBroker(BrokerPort):
         if trade.plan.algorithm_version == "economics-v2":
             from src.trade_management.profiles.rules import allocate_target_quantities
             allocations = allocate_target_quantities(trade.entry_quantity, targets,
-                retain_remainder_for_trailing=trade.plan.profile.name == "atr_trend")
+                retain_remainder_for_trailing=trade.plan.profile.kind == "atr_trend")
             planned = next((a.quantity for a in allocations.targets if a.target_id == target_id), 0)
             return max(0, planned-trade.target_filled[target_id])
         allocated = 0

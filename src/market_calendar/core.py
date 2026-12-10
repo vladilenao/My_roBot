@@ -241,6 +241,18 @@ def _next_window(
     return min(future, key=lambda item: item[1].start, default=None)
 
 
+def next_order_window(calendar: TradingCalendar, now: datetime) -> datetime | None:
+    """Начало ближайшего окна, когда биржа принимает заявки: аукцион или торги (UTC-naive).
+
+    ``None`` — окно уже идёт или следующего в календаре нет (fix-target-retry-closed-market).
+    """
+    now = _utc_naive(now)
+    windows = [window for _, window in _windows(calendar) if window.kind == "auction" or _window_is_trading(window)]
+    if any(window.start <= now < window.end for window in windows):
+        return None
+    return min((window.start for window in windows if window.start > now), default=None)
+
+
 def _intersects_trading(calendar: TradingCalendar, opened: datetime, closed: datetime) -> tuple[bool, set[date]]:
     used_days: set[date] = set()
     for day, window in _windows(calendar):

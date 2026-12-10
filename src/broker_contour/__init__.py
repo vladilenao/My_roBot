@@ -1,7 +1,8 @@
 """Контур на брокере (add-sandbox-contour): допуск, отпечаток счёта, сверщик, шаг процесса.
 
-Пакет не знает, песочница это или боевой счёт: шлюз и правило счёта передаются
-при сборке. На этапе С2 вид один — ``sandbox`` — и контур только читает счёт.
+Общий код не знает брокера: адаптер (``tinvest/``, на Ф2–Ф3 ``finam/``) передаёт точка сборки
+``run.py`` по описанию контура (``contours.py``, refactor-broker-port). Виды: ``sandbox`` — песочница
+Т-Инвест, ``account`` — брокерский счёт робота (add-account-contour).
 """
 
-SANDBOX = "sandbox"
+from src.broker_contour.contours import ACCOUNT, SANDBOX  # noqa: F401

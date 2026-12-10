@@ -8,7 +8,8 @@ from uuid import uuid4
 
 from src.api.retry import DEFAULT_BASE_DELAY, _is_rate_limited, rate_limit_reset_secs
 from src.bot.run_session import LiveRunSession
-from src.config import ANALYSIS_DEPTH, BAR_TIME_TZ_OFFSET_HOURS, TIMEFRAMES, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS
+from src.catalog.model import BindingCatalog, instrument_assignments
+from src.config import ANALYSIS_DEPTH, BAR_TIME_TZ_OFFSET_HOURS, TIMEFRAMES
 from src.data.ingestion_settings import MarketDataSettings
 from src.instruments import Instrument, normalize_instrument
 from src.instruments.model import instrument_key
@@ -65,14 +66,8 @@ class _EntryCandidate:
 
 
 def assignments_for(instrument: Instrument, share_strategies, future_strategies) -> list[Assignment]:
-    """Привязки инструмента: акция — по тикеру, фьючерс — по семейству."""
-    if instrument.instrument_type == "future":
-        from src.instruments.futures import FAMILIES, assignment_family
-        family = assignment_family(instrument.ticker, instrument.short_name, instrument.family)
-        if family is not None:
-            return future_strategies.get(family, future_strategies.get(FAMILIES[family][0], []))
-        return future_strategies.get(instrument.ticker[:2].upper(), [])
-    return share_strategies.get(instrument.ticker, [])
+    """Привязки инструмента: акция — по тикеру, фьючерс — по семейству (``src.catalog``)."""
+    return instrument_assignments(instrument, share_strategies, future_strategies)
 
 
 class TradingBot:
@@ -109,6 +104,7 @@ class TradingBot:
         live_data_waiter=None,
         poll=None,
         analysis_depth: int | None = None,
+        catalog=None,
     ) -> None:
         self._bus = bus
         # Работа между тиками (add-tinvest-orders): исполнения брокера разбираются не реже опроса.
@@ -139,6 +135,8 @@ class TradingBot:
         # то же в историческом тике и в живом анализе (add-analysis-depth).
         self._analysis_depth = ANALYSIS_DEPTH if analysis_depth is None else analysis_depth
         self._binding_minimums: dict[str, int] = {}
+        # Профили управления и фильтры снимка справочника (add-binding-catalog-profiles); без снимка — конфигурации.
+        self.set_profiles(catalog if catalog is not None else BindingCatalog())
         # Последний переданный менеджеру кадр графика по паре: (бар, длина).
         self._remembered_markets: dict[tuple[str, str], tuple] = {}
         # Незакрытая свеча графика исполнения — из минуток кэша (fix-trade-close-accuracy).
@@ -358,7 +356,7 @@ class TradingBot:
         if assignment.id not in self._binding_minimums:
             strategy = self._strategy_cache.get((assignment.strategy, assignment.timeframe))
             self._binding_minimums[assignment.id] = 0 if strategy is None else binding_requirements(
-                assignment, strategy, TRADE_MANAGEMENT_PROFILES, TRIPLE_SCREEN_PARAMS,
+                assignment, strategy, self.management_profiles, self.triple_screens,
                 tuple(TIMEFRAMES))[assignment.timeframe]
         return self._binding_minimums[assignment.id]
 
@@ -811,6 +809,22 @@ class TradingBot:
         )
 
     # ── диспетчеризация привязок по типу инструмента ──
+    def set_profiles(self, catalog) -> None:
+        """Профили управления и фильтры снимка справочника (add-binding-catalog-profiles): требования прогрева
+        привязок. Кэши изменённых привязок сбрасывает ``forget_bindings``."""
+        self.management_profiles = catalog.management_profiles()
+        self.triple_screens = catalog.triple_screens()
+
+    def forget_bindings(self, ids) -> None:
+        """Новая ревизия справочника (add-binding-catalog-edit): требования привязок пересчитываются заново."""
+        for binding_id in ids:
+            self._binding_minimums.pop(binding_id, None)
+        live = getattr(self, "_live_analysis", None)
+        if live is not None:
+            for binding_id in ids:
+                live.requirements.pop(binding_id, None)
+                live.depths.pop(binding_id, None)
+
     def _strategies_for(self, instrument: Instrument) -> list[Assignment]:
         return assignments_for(instrument, self._share_strategies, self._future_strategies)
 

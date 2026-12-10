@@ -1,0 +1,323 @@
+{
+ "_links": {
+  "self": {
+   "href": "/api/v1/account/comparison?period=day"
+  }
+ },
+ "as_of": "2026-11-09T12:00:00Z",
+ "currency": "RUB",
+ "earlier": false,
+ "items": [
+  {
+   "account": null,
+   "account_vs_emulation": null,
+   "account_vs_sandbox": null,
+   "emulation": null,
+   "missing": {
+    "account": {
+     "code": "risk-budget",
+     "label": "risk-budget"
+    },
+    "emulation": {
+     "code": "not-seen",
+     "label": "сигнала в контуре не было"
+    }
+   },
+   "sandbox": {
+    "entry": {
+     "at": "2026-11-09T09:05:00Z",
+     "lots": 1,
+     "price": "64.38"
+    },
+    "exit": null,
+    "fees": "1.00",
+    "fees_source": "configured",
+    "id": "t_a4949c9a4c228ee4",
+    "net": "-1.00",
+    "net_per_lot": "-1.00",
+    "result_r": "-0.00",
+    "state": "open"
+   },
+   "signal": {
+    "at": "2026-11-09T09:05:00Z",
+    "binding": {
+     "id": "future-br-macd",
+     "strategy": "macd_rsi_stoch",
+     "timeframe": "4h"
+    },
+    "instrument": "BR-12.26",
+    "side": "long",
+    "timeframe": "4h"
+   }
+  },
+  {
+   "account": {
+    "entry": {
+     "at": "2026-11-09T08:02:00Z",
+     "lots": 1,
+     "price": "3.554"
+    },
+    "exit": {
+     "at": "2026-11-09T10:00:00Z",
+     "code": "raw-opposite-signal",
+     "kind": "signal",
+     "label": "встречный сигнал",
+     "price": "3.54"
+    },
+    "fees": "2.00",
+    "fees_source": "configured",
+    "id": "t_b75e3905dadd2ca5",
+    "net": "12.00",
+    "net_per_lot": "12.00",
+    "result_r": "0.03",
+    "state": "closed"
+   },
+   "account_vs_emulation": {
+    "diffs": [
+     {
+      "code": "entry_price",
+      "label": "цена входа",
+      "value": "1"
+     },
+     {
+      "code": "closed_one_side",
+      "label": "закрыта только в одном контуре",
+      "value": "account"
+     }
+    ],
+    "steps_unknown": false
+   },
+   "account_vs_sandbox": null,
+   "emulation": {
+    "entry": {
+     "at": "2026-11-09T08:01:00Z",
+     "lots": 1,
+     "price": "3.555"
+    },
+    "exit": null,
+    "fees": "1.00",
+    "fees_source": "configured",
+    "id": "t_b75e3905dadd2ca5",
+    "net": "-1.00",
+    "net_per_lot": "-1.00",
+    "result_r": "-0.00",
+    "state": "open"
+   },
+   "missing": {
+    "sandbox": {
+     "code": "contour-stopping",
+     "label": "контур останавливается"
+    }
+   },
+   "sandbox": null,
+   "signal": {
+    "at": "2026-11-09T08:01:00Z",
+    "binding": {
+     "id": "future-ng-macd",
+     "strategy": "macd_rsi_stoch",
+     "timeframe": "15m"
+    },
+    "instrument": "NG-11.26",
+    "side": "short",
+    "timeframe": "15m"
+   }
+  },
+  {
+   "account": {
+    "entry": {
+     "at": "2026-11-09T07:15:20Z",
+     "lots": 1,
+     "price": "92413"
+    },
+    "exit": {
+     "at": "2026-11-09T08:59:40Z",
+     "code": "protective",
+     "kind": "stop",
+     "label": "стоп",
+     "price": "92301"
+    },
+    "fees": "2.00",
+    "fees_source": "configured",
+    "id": "t_0708314db9616419",
+    "net": "-114.00",
+    "net_per_lot": "-114.00",
+    "result_r": "-0.01",
+    "state": "closed"
+   },
+   "account_vs_emulation": {
+    "diffs": [
+     {
+      "code": "entry_price",
+      "label": "цена входа",
+      "value": "3"
+     },
+     {
+      "code": "lots",
+      "label": "объём",
+      "value": {
+       "account": 1,
+       "emulation": 2
+      }
+     },
+     {
+      "code": "exit_price",
+      "label": "цена выхода",
+      "value": "-1"
+     }
+    ],
+    "steps_unknown": false
+   },
+   "account_vs_sandbox": {
+    "diffs": [
+     {
+      "code": "entry_price",
+      "label": "цена входа",
+      "value": "2"
+     },
+     {
+      "code": "exit_price",
+      "label": "цена выхода",
+      "value": "1"
+     }
+    ],
+    "steps_unknown": false
+   },
+   "emulation": {
+    "entry": {
+     "at": "2026-11-09T07:15:00Z",
+     "lots": 2,
+     "price": "92410"
+    },
+    "exit": {
+     "at": "2026-11-09T09:00:00Z",
+     "code": "protective",
+     "kind": "stop",
+     "label": "стоп",
+     "price": "92300"
+    },
+    "fees": "2.00",
+    "fees_source": "configured",
+    "id": "t_0708314db9616419",
+    "net": "-222.00",
+    "net_per_lot": "-111.00",
+    "result_r": "-0.01",
+    "state": "closed"
+   },
+   "missing": {},
+   "sandbox": {
+    "entry": {
+     "at": "2026-11-09T07:15:10Z",
+     "lots": 1,
+     "price": "92411"
+    },
+    "exit": {
+     "at": "2026-11-09T08:59:30Z",
+     "code": "protective",
+     "kind": "stop",
+     "label": "стоп",
+     "price": "92302"
+    },
+    "fees": "2.00",
+    "fees_source": "configured",
+    "id": "t_0708314db9616419",
+    "net": "-111.00",
+    "net_per_lot": "-111.00",
+    "result_r": "-0.01",
+    "state": "closed"
+   },
+   "signal": {
+    "at": "2026-11-09T07:15:00Z",
+    "binding": {
+     "id": "future-si-levels",
+     "strategy": "levels",
+     "timeframe": "1h"
+    },
+    "instrument": "Si-12.26",
+    "side": "long",
+    "timeframe": "1h"
+   }
+  }
+ ],
+ "period": {
+  "from": "2026-11-08T16:00:00Z",
+  "name": "day",
+  "to": "2026-11-09T12:00:00Z"
+ },
+ "summary": {
+  "account_vs_emulation": {
+   "diffs": {
+    "closed_one_side": 1,
+    "entry_price": 2,
+    "exit_price": 1,
+    "lots": 1
+   },
+   "entry_steps": {
+    "count": 2,
+    "max_abs": "3",
+    "mean": "2"
+   },
+   "exit_steps": {
+    "count": 1,
+    "max_abs": "1",
+    "mean": "-1"
+   },
+   "pairs": 2
+  },
+  "account_vs_sandbox": {
+   "diffs": {
+    "entry_price": 1,
+    "exit_price": 1
+   },
+   "entry_steps": {
+    "count": 1,
+    "max_abs": "2",
+    "mean": "2"
+   },
+   "exit_steps": {
+    "count": 1,
+    "max_abs": "1",
+    "mean": "1"
+   },
+   "pairs": 1
+  },
+  "closed_result": {
+   "account": {
+    "net_per_lot": "-102.00",
+    "result_r": "0.02"
+   },
+   "emulation": {
+    "net_per_lot": "-111.00",
+    "result_r": "-0.01"
+   },
+   "sandbox": {
+    "net_per_lot": "-111.00",
+    "result_r": "-0.01"
+   }
+  },
+  "missing_reasons": [
+   {
+    "code": "risk-budget",
+    "contour": "account",
+    "count": 1,
+    "label": "risk-budget"
+   },
+   {
+    "code": "not-seen",
+    "contour": "emulation",
+    "count": 1,
+    "label": "сигнала в контуре не было"
+   },
+   {
+    "code": "contour-stopping",
+    "contour": "sandbox",
+    "count": 1,
+    "label": "контур останавливается"
+   }
+  ],
+  "trades": {
+   "account": 2,
+   "emulation": 2,
+   "sandbox": 2
+  }
+ }
+}

@@ -23,20 +23,18 @@ from src.config import (
     MARKET_STRUCTURE_REDIS_PASSWORD,
     MARKET_STRUCTURE_REDIS_PORT,
     MARKET_STRUCTURE_RETENTION_DAYS,
-    FUTURE_STRATEGIES,
-    SHARE_STRATEGIES,
     SLEEP_SECONDS,
     TICK_POLL_SECS,
     TINKOFF_TOKEN,
     DATABASE_FILE,
     CLUSTER_SETTINGS,
-    CLUSTERS_ENABLED,
     CONTOURS_DEMAND_RELEASE_SECS,
     CONTOURS_FEED_POLL_SECS,
     CONTOUR_EMULATION_TELEGRAM_CHANNEL_ENV,
     trading_enabled,
 )
 from src.api.client import default_client_provider
+from src.catalog import BindingCatalog
 from src.data.cache import MarketDataCache
 from src.data.loader import load_candles
 from src.data.market_store import SOURCE_TBANK, MarketDataStore
@@ -59,14 +57,7 @@ from src.assembly.contracts import _load_contracts_metadata, _pattern_pairs, con
 log = get_logger(__name__)
 
 
-def _configured_cluster_mode() -> str:
-    """Режим «Кластеров» по всем привязкам: один общий или mixed."""
-    modes = {assignment.clusters for items in (*SHARE_STRATEGIES.values(), *FUTURE_STRATEGIES.values())
-             for assignment in items}
-    return modes.pop() if len(modes) == 1 else "mixed"
-
-
-def _cluster_report(market_store, state_dir):
+def _cluster_report(market_store, state_dir, catalog: BindingCatalog):
     """Отчёт кластерного фильтра по журналу эмуляции и 1m свечам рыночной базы."""
     from src.clusters.report import ClusterReport
     from src.assembly.process import contour_dir
@@ -75,7 +66,7 @@ def _cluster_report(market_store, state_dir):
     return ClusterReport(
         contour_dir(state_dir, "emulation") / DATABASE_FILE,
         lambda uid: market_store.current_frame(source=SOURCE_TBANK, instrument_uid=uid, interval="1m"),
-        configured_mode=_configured_cluster_mode(),
+        configured_mode=catalog.cluster_mode(),
     )
 
 
@@ -191,9 +182,9 @@ def _cluster_redis():
     )
 
 
-def _live_cluster_gate(*, market_store, data_cache, state_dir):
+def _live_cluster_gate(*, market_store, data_cache, state_dir, catalog: BindingCatalog):
     """Кластерный фильтр эмуляции: фоновый потребитель Redis и вердикт по 1m свечам базы."""
-    if not CLUSTERS_ENABLED:
+    if not catalog.clusters_enabled:
         return None, None
     from src.clusters.consumer import ClusterEventsConsumer
     from src.clusters.gate import ClusterGate, store_candles
@@ -209,12 +200,12 @@ def _live_cluster_gate(*, market_store, data_cache, state_dir):
     return gate, consumer
 
 
-def _build_market_data(*, state_dir, clock, provider, history, market_calendar=None):
+def _build_market_data(*, state_dir, clock, provider, history, timeframes, market_calendar=None):
     """Часы, рыночная база, арбитр, календарь, сверка и владелец входа."""
     settings = MARKET_DATA_SETTINGS
     lanes = not history and settings.independent_lanes
     timeline = MultiTimeframeScheduler(
-        timeframes=_timeframes(),
+        timeframes=timeframes,
         sleep_secs=SLEEP_SECONDS if clock is None else clock.pause_secs,
         catch_up_bars=CATCH_UP_BARS,
         clock=clock,
@@ -278,7 +269,7 @@ class _EarlyMarketData:
         self.__dict__.update(values)
 
 
-def _start_early_market_data(state_dir, provider):
+def _start_early_market_data(state_dir, provider, timeframes):
     """Рыночная база, арбитр, календарь, владелец входа и фоновые полосы до выбора.
 
     Состав — сохранённые пары прошлого запуска и незавершённых сделок; граница
@@ -286,7 +277,7 @@ def _start_early_market_data(state_dir, provider):
     """
     settings = MARKET_DATA_SETTINGS
     timeline, market_store, request_budget, market_calendar, market_reconciler, data_cache = _build_market_data(
-        state_dir=state_dir, clock=None, provider=provider, history=False)
+        state_dir=state_dir, clock=None, provider=provider, history=False, timeframes=timeframes)
     log.info("Live-ingestion: эффективный профиль %s", settings.as_dict())
     for name in settings.deprecated_overrides():
         log.warning("Параметр [market_data] %s не используется при независимых полосах", name)
@@ -299,7 +290,7 @@ def _start_early_market_data(state_dir, provider):
     if settings.changes_retention_days:
         lanes.append(ChangesRetentionLane(market_store, settings.changes_retention_days))
     registered = _register_saved_roster(data_cache, market_store)
-    poller = LiveMarketDataPoller(data_cache, _timeframes(), TICK_POLL_SECS, worker=worker, lanes=lanes,
+    poller = LiveMarketDataPoller(data_cache, timeframes, TICK_POLL_SECS, worker=worker, lanes=lanes,
                                   status_interval=settings.lane_status_log_interval_secs,
                                   stall_timeout=settings.lane_stall_timeout_secs)
     poller.start_background()
@@ -325,7 +316,7 @@ def _register_saved_roster(data_cache, market_store):
     return count
 
 
-def _start_live_ingestion(data_cache, demand, client_provider, early=None):
+def _start_live_ingestion(data_cache, demand, client_provider, early=None, *, timeframes):
     """Сеть live-данных принадлежит фоновым полосам; бот только читает кэш.
 
     Потребности (обязательства, запросы истории, границы исполнения) собирает
@@ -367,10 +358,18 @@ def _start_live_ingestion(data_cache, demand, client_provider, early=None):
         poller = early.poller
         poller.attach_stream(stream)
     else:
-        poller = LiveMarketDataPoller(data_cache, _timeframes(), TICK_POLL_SECS, worker=worker, stream=stream,
+        poller = LiveMarketDataPoller(data_cache, timeframes, TICK_POLL_SECS, worker=worker, stream=stream,
                                       stall_timeout=settings.lane_stall_timeout_secs)
     poller.start()
     return poller, worker
+
+
+def _sync_composition(composer) -> None:
+    """Сверка состава эмуляции в надзоре: сбой не роняет надзор, повтор — на следующем круге по правилам сверщика."""
+    try:
+        composer.sync()
+    except Exception as exc:  # noqa: BLE001 — сверка не должна останавливать надзор процесса
+        log.warning("Сверка состава эмуляции не выполнена: %s", type(exc).__name__)
 
 
 def _normalized(item):
@@ -432,8 +431,10 @@ class LiveCore:
     инструментов, приём и паттерны после сборки торговой части.
     """
 
-    def __init__(self, state_dir, client_provider=None) -> None:
+    def __init__(self, state_dir, client_provider=None, *, catalog: BindingCatalog) -> None:
         self.state_dir = state_dir
+        # Снимок справочника привязок (refactor-binding-catalog): ТФ, кластеры, пары паттернов.
+        self.catalog = catalog
         self.client_provider = client_provider if client_provider is not None else default_client_provider()
         self.early = None
         self.export_server = None
@@ -449,10 +450,12 @@ class LiveCore:
         self.pulse = None
         # Старт ядра с повтором (add-history-contour): ставит run.py; состояние — в GET /api/v1/core.
         self.starter = None
+        # Сводка справочника привязок (add-binding-catalog-store): ставит run.py после импорта; в GET /api/v1/core.
+        self.catalog_info = None
 
     def start_early(self):
         """Ранний сбор данных до выбора инструментов (независимые полосы)."""
-        self.early = _start_early_market_data(self.state_dir, self.client_provider)
+        self.early = _start_early_market_data(self.state_dir, self.client_provider, _timeframes(self.catalog))
         self._adopt(self.early)
         return self.early
 
@@ -469,7 +472,8 @@ class LiveCore:
         else:
             self.ensure_market_data()
         if self.export_server is not None:
-            self.export_server.attach_market(self.market_store, _cluster_report(self.market_store, self.state_dir))
+            self.export_server.attach_market(self.market_store, _cluster_report(self.market_store, self.state_dir,
+                                                                                   self.catalog))
         return self
 
     def reset_market(self) -> None:
@@ -511,6 +515,7 @@ class LiveCore:
                           else value["retry_after"].isoformat().replace("+00:00", "Z")}
                 for service, value in self.request_budget.snapshot().items()},
             "lanes": self._lanes_snapshot(),
+            "catalog": getattr(self, "catalog_info", None),
         }
 
     def _lanes_snapshot(self) -> dict:
@@ -526,7 +531,8 @@ class LiveCore:
         if self.data_cache is None:
             (self.timeline, self.market_store, self.request_budget, self.market_calendar,
              self.market_reconciler, self.data_cache) = _build_market_data(
-                state_dir=self.state_dir, clock=None, provider=self.client_provider, history=False)
+                state_dir=self.state_dir, clock=None, provider=self.client_provider, history=False,
+                timeframes=_timeframes(self.catalog))
         return self
 
     def _adopt(self, early) -> None:
@@ -537,11 +543,12 @@ class LiveCore:
         """Читатель Redis кластеров — у ядра; контур только читает хранилище (D7)."""
         if self._cluster_consumer is None:
             _, self._cluster_consumer = _live_cluster_gate(
-                market_store=self.market_store, data_cache=self.data_cache, state_dir=self.state_dir)
+                market_store=self.market_store, data_cache=self.data_cache, state_dir=self.state_dir,
+                catalog=self.catalog)
 
     def run_contour(self, instruments, *, kind: str, control=None, source: str = "", command: str = "",
                     core_state=None, next_launch=None, resolve=None, process_factory=None,
-                    poll_secs: float = 1.0, recovery=None) -> int:
+                    poll_secs: float = 1.0, recovery=None, composer=None) -> int:
         """Цикл ядра: прогрев один раз, затем запуск процесса контура и надзор (add-contour-process, add-control-api).
 
         После выхода процесса ``next_launch`` ждёт следующую команду запуска и
@@ -553,6 +560,9 @@ class LiveCore:
         ``recovery`` — план старта ядра (add-contour-recovery): первый процесс
         подхватывается живым (``adopt``) или поднимается по желаемому без
         нового поколения (``autostart``).
+
+        ``composer`` — сверка состава эмуляции со справочником (add-binding-catalog-emulation): между командами
+        состава надзор сверяет состав, а команды состава становятся исключениями и возвратом инструментов.
         """
         import time
 
@@ -564,13 +574,21 @@ class LiveCore:
                                      release_seconds=CONTOURS_DEMAND_RELEASE_SECS, on_release=self._release_patterns)
         # Строки обязательств прошлого запуска действуют сразу: целостность до старта контура.
         demand = ContourDemand(tuple(instruments), obligations=poller.obligations() if tracks else None,
-                               pattern_pairs=_pattern_pairs(instruments))
+                               pattern_pairs=_pattern_pairs(instruments, self.catalog))
         waiter = self.serve(demand)
         poller._worker = self._worker
         poller.start()
         self.start_clusters()
         if waiter is not None:
             waiter()
+        if composer is not None:
+            def added(items):
+                # Как у прежней команды add: сопровождение и паттерны нового инструмента — сразу.
+                poller.add_instruments(items)
+                if self._pattern_trigger is not None:
+                    self._pattern_trigger.add_pairs(_pattern_pairs(items, self.catalog))
+
+            composer.on_added = added
         process = None
         try:
             while True:
@@ -586,10 +604,13 @@ class LiveCore:
                         core_state=core_state, process_factory=process_factory,
                         desired=core_state.desired(kind) if recorded and core_state is not None else None)
                 recovery = None
+                if composer is not None:
+                    composer.reset()
                 self._supervise(process, kind=kind, control=control, poll_secs=poll_secs,
                                 membership=lambda command: self._membership_command(
                                     command, kind=kind, control=control, core_state=core_state, poller=poller,
-                                    resolve=resolve))
+                                    resolve=resolve, composer=composer),
+                                idle=None if composer is None else lambda: _sync_composition(composer))
                 launch = None if next_launch is None else next_launch()
                 if launch is None:
                     while True:
@@ -598,7 +619,7 @@ class LiveCore:
                 # Новые инструменты повторного запуска: сопровождение и паттерны ядра.
                 poller.add_instruments(instruments)
                 if self._pattern_trigger is not None:
-                    self._pattern_trigger.add_pairs(_pattern_pairs(instruments))
+                    self._pattern_trigger.add_pairs(_pattern_pairs(instruments, self.catalog))
         except KeyboardInterrupt:
             log.info("Ядро останавливается: контур %s получает stop", kind)
         finally:
@@ -700,14 +721,22 @@ class LiveCore:
             control.mark_process(pid)
         return process
 
-    def _membership_command(self, command, *, kind, control, core_state, poller, resolve) -> None:
-        """Команда состава в главном потоке: разрешение, карточки, желаемое, потребности ядра."""
+    def _membership_command(self, command, *, kind, control, core_state, poller, resolve, composer=None) -> None:
+        """Команда состава в главном потоке: разрешение, карточки, желаемое, потребности ядра.
+
+        Со сверщиком справочника (add-binding-catalog-emulation) ``add`` — возврат исключённых инструментов,
+        ``remove`` — исключение."""
         from src.assembly.core_state import RevisionChanged
 
         if core_state is None:
             control.answer_membership(command, 409, {"code": "NOT_RUNNING", "message": "Нет базы ядра."})
             return
         try:
+            if composer is not None:
+                outcome = (composer.include(command.add, command.expected) if command.add
+                           else composer.exclude(command.remove, command.mode, command.expected))
+                control.answer_membership(command, outcome.status, outcome.payload)
+                return
             self._change_members(command, kind=kind, control=control, core_state=core_state, poller=poller,
                                  resolve=resolve)
         except RevisionChanged as exc:
@@ -749,7 +778,7 @@ class LiveCore:
             # Ядро сразу ведёт сопровождение и паттерны нового инструмента; пары греет спрос контура.
             poller.add_instruments(added)
             if self._pattern_trigger is not None:
-                self._pattern_trigger.add_pairs(_pattern_pairs(added))
+                self._pattern_trigger.add_pairs(_pattern_pairs(added, self.catalog))
         if outcome.outcome in (ACCEPTED, IGNORED):
             log.info("Состав контура %s: %s — поколение %d", kind, payload, outcome.generation)
             control.answer_membership(command, 202 if outcome.outcome == ACCEPTED else 200,
@@ -766,11 +795,11 @@ class LiveCore:
             "code": "INSTRUMENTS_REJECTED", "message": "Состав не изменён.",
             "rejections": [{"token": token, "reason": reason} for token, reason in rejections]})
 
-    def _supervise(self, process, *, kind, control, poll_secs, membership=None) -> None:
+    def _supervise(self, process, *, kind, control, poll_secs, membership=None, idle=None) -> None:
         """Пока процесс жив: первое подтверждение курсора ленты переводит контур в ``running``.
 
         Вместо паузы главный поток ждёт команду состава и разбирает её здесь
-        (add-contour-membership).
+        (add-contour-membership); между командами — ``idle`` (сверка состава со справочником).
         """
         import time
         from datetime import datetime, timezone
@@ -784,6 +813,8 @@ class LiveCore:
                 saved = self.market_store.consumer_checkpoint(consumer)
                 if saved is not None and _after(saved["acknowledged_at"], started):
                     control.mark_contour_running()
+            if idle is not None and process.running:
+                idle()
             command = control.next_membership(poll_secs) if control is not None else None
             if command is None:
                 if control is None:
@@ -797,13 +828,14 @@ class LiveCore:
 
     def cluster_gate(self, state_dir):
         gate, self._cluster_consumer = _live_cluster_gate(
-            market_store=self.market_store, data_cache=self.data_cache, state_dir=state_dir)
+            market_store=self.market_store, data_cache=self.data_cache, state_dir=state_dir,
+            catalog=self.catalog)
         return gate
 
     def serve(self, demand: ContourDemand):
         """Потребности контура → приём, поток, ожидание прогрева, обработчик паттернов и его сторож."""
         self._poller, self._worker = _start_live_ingestion(
-            self.data_cache, demand, self.client_provider, early=self.early)
+            self.data_cache, demand, self.client_provider, early=self.early, timeframes=_timeframes(self.catalog))
         self._tracks = demand.obligations is not None
         waiter = _live_startup_waiter(self._poller, timeout=MARKET_DATA_SETTINGS.startup_wait_timeout_secs)
         if MARKET_STRUCTURE_PATTERNS_ENABLED:
@@ -867,3 +899,7 @@ class LiveCore:
             self._cluster_consumer.stop()
         if self.export_server is not None:
             self.export_server.close()
+        # Общее подключение к брокеру (fix-broker-channel-reuse): после поллера вызовов нет.
+        close_provider = getattr(getattr(self, "client_provider", None), "close", None)
+        if close_provider is not None:
+            close_provider()

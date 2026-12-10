@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from src.assembly import core as _core
 from src.assembly.services import ContourDemand
-from src.config import CLUSTER_SETTINGS, CLUSTERS_ENABLED, runtime_dir
+from src.assembly.services import _timeframes
+from src.catalog import BindingCatalog
+from src.config import CLUSTER_SETTINGS, runtime_dir
 
 
 class HistoricalMarketServices:
@@ -16,17 +18,19 @@ class HistoricalMarketServices:
 
     tracks_obligations = False
 
-    def __init__(self, state_dir, clock, client_provider, market_calendar=None, boundary_checks=()) -> None:
+    def __init__(self, state_dir, clock, client_provider, market_calendar=None, boundary_checks=(), *,
+                 catalog: BindingCatalog) -> None:
         self.state_dir = state_dir
+        self.catalog = catalog
         (self.timeline, self.market_store, self.request_budget, self.market_calendar,
          self.market_reconciler, self.data_cache) = _core._build_market_data(
             state_dir=state_dir, clock=clock, provider=client_provider, history=True,
-            market_calendar=market_calendar)
+            market_calendar=market_calendar, timeframes=_timeframes(catalog))
         self.data_cache.set_boundary_checks(boundary_checks)
 
     def cluster_gate(self, state_dir):
         """Своё хранилище в каталоге прогона: копия боевого (если есть) плюс разовая догрузка потока."""
-        if not CLUSTERS_ENABLED:
+        if not self.catalog.clusters_enabled:
             return None
         from src.clusters.consumer import catch_up
         from src.clusters.gate import ClusterGate, cache_candles

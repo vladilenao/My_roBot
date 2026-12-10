@@ -1,15 +1,15 @@
 """Стоп у брокера (add-broker-protection): журнал стоп-заявок и хранитель стопа.
 
 **Журнал** — таблица ``broker_stop_orders`` в ``broker.sqlite3`` рядом с журналом заявок
-(design.md, решение 1). Строка пишется до ``PostStopOrder``. Своего ключа у стоп-заявки в
-ответах чтения брокера нет, поэтому номер стоп-заявки хранится здесь, а потерянный ответ
-ищется по инструменту, стороне, объёму и цене.
+(design.md, решение 1). Строка пишется до постановки. Номер стоп-заявки хранится здесь;
+стоп-заявку с потерянным ответом ищет адаптер брокера (``StopPort.poll_stops``: у Т-Инвест —
+по инструменту, стороне, объёму и цене).
 
-**Хранитель** (решения 2–6) — примесь к ``TInvestBroker``: у каждой открытой сделки одна
+**Хранитель** (решения 2–6) — примесь к ``LiveBroker``: у каждой открытой сделки одна
 стоп-заявка ``STOP_LOSS`` на остаток минус выходы контура в работе, по подтверждённому
 стопу. Изменилось желаемое — «снять → дождаться → поставить», двух живых стоп-заявок одной
-сделки не бывает. Срабатывание у брокера распознаётся по ``exchange_order_id`` через
-``GetStopOrders``; порождённая рыночная заявка становится строкой журнала заявок вида
+сделки не бывает. Срабатывание у брокера распознаётся по ``exchange_order_id`` в ответе
+опроса; порождённая рыночная заявка становится строкой журнала заявок вида
 ``broker_stop`` и проводится защитным выходом сделки.
 """
 
@@ -21,9 +21,9 @@ from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
-from src.broker_contour.api import OrderFailure, OrderReport, StopReport
 from src.broker_contour.orders import ACCEPTED, LedgerOrder, OrderLedger, order_key
-from src.broker_contour.prices import points_from_rub, to_step
+from src.broker_contour.port import OrderFailure, OrderReport, StopQuery, StopReport
+from src.broker_contour.prices import to_step
 from src.events.event import Event
 from src.logging_setup import get_logger
 
@@ -31,12 +31,17 @@ log = get_logger(__name__)
 
 SENDING, ACTIVE, CANCELLING, UNKNOWN = "sending", "active", "cancelling", "unknown"
 CANCELLED, EXECUTED, EXPIRED, REJECTED = "cancelled", "executed", "expired", "rejected"
+# Ответ на постановку потерян, у брокера не найдена за STOP_LOST: вместо неё поставлена новая новым ключом, а эта ещё
+# STOP_LOST_WINDOW ищется у брокера — найдётся, будет снята как лишняя (fix-stop-key-duplicate). Не «живая» для
+# хранителя и сводки, но опрашивается.
+LOST = "lost"
 LIVE = frozenset({SENDING, ACTIVE, CANCELLING, UNKNOWN})
 IN_FLIGHT = frozenset({SENDING, CANCELLING, UNKNOWN})
 POLL_MIN_SECS = 2            # не больше 30 опросов GetStopOrders в минуту
 POLL_EVERY_SECS = 60         # плановый опрос при живых стоп-заявках (как сверка)
 STRANGER_SECS = 60           # незнакомый отчёт стрима ждёт своей стоп-заявки, потом он чужой
-FOUND_SLACK = timedelta(seconds=5)
+STOP_LOST = timedelta(seconds=15)          # сколько ждать стоп-заявку с потерянным ответом, прежде чем ставить новую
+STOP_LOST_WINDOW = timedelta(minutes=10)   # сколько строка «потеряна» ищет свою стоп-заявку, чтобы снять лишнюю
 CLOSED_RETRY = timedelta(minutes=1)
 
 
@@ -122,11 +127,15 @@ class StopLedger:
             record = self._conn.execute("SELECT * FROM broker_stop_orders WHERE key=?", (key,)).fetchone()
         return None if record is None else self._row(record)
 
-    def rows(self, *, trade_id: str | None = None, live: bool | None = None) -> list[StopRow]:
+    def rows(self, *, trade_id: str | None = None, live: bool | None = None,
+             state: str | None = None) -> list[StopRow]:
         query, params = "SELECT * FROM broker_stop_orders WHERE 1=1", []
         if trade_id is not None:
             query += " AND trade_id=?"
             params.append(trade_id)
+        if state is not None:
+            query += " AND state=?"
+            params.append(state)
         if live is not None:
             query += f" AND state {'' if live else 'NOT '}IN ({','.join('?' * len(LIVE))})"
             params.extend(sorted(LIVE))
@@ -164,7 +173,7 @@ class WantedStop:
 
 
 class StopKeeping:
-    """Хранитель стопа у брокера — примесь к ``TInvestBroker`` (поля и замок — его)."""
+    """Хранитель стопа у брокера — примесь к ``LiveBroker`` (поля и замок — его)."""
 
     _stops: StopLedger | None
 
@@ -395,71 +404,83 @@ class StopKeeping:
 
     def _poll_stops(self, now: datetime, *, force: bool = False) -> None:
         live = self._stops.rows(live=True)
-        if not live:
+        lost = self._stops.rows(state=LOST)
+        if not live and not lost:
             self._strangers.clear()
             return
-        needed = force or bool(self._strangers) or any(row.state in IN_FLIGHT for row in live) \
+        needed = force or bool(self._strangers) or bool(lost) or any(row.state in IN_FLIGHT for row in live) \
             or self._last_stop_poll is None or (now - self._last_stop_poll).total_seconds() >= POLL_EVERY_SECS
         if not needed or (not force and self._last_stop_poll is not None
                           and (now - self._last_stop_poll).total_seconds() < POLL_MIN_SECS):
             return
-        since = min(datetime.fromisoformat(row.created_at) for row in live) - timedelta(minutes=1)
+        since = min(datetime.fromisoformat(row.created_at) for row in live + lost) - timedelta(minutes=1)
+        bound = {row.stop_order_id for row in self._stops.rows() if row.stop_order_id}
+        queries = [_query(row, search=row.state in (SENDING, UNKNOWN)) for row in live] + \
+                  [_query(row, search=True, lost=True) for row in lost]
         try:
-            reports = self._api.stop_orders(since, now + timedelta(minutes=1))
+            matches = self._api.poll_stops(queries, bound, since, now + timedelta(minutes=1))
         except OrderFailure as failure:
             log.warning("Стоп-заявки не прочитаны: %s", failure.kind)
             return
         self._last_stop_poll = now
-        by_id = {report.stop_order_id: report for report in reports}
-        bound = {row.stop_order_id for row in self._stops.rows() if row.stop_order_id}
-        for row in live:
-            report = by_id.get(row.stop_order_id) if row.stop_order_id else None
-            if report is None and row.state in (SENDING, UNKNOWN):
-                report = self._find_lost(row, reports, bound, now)
+        for row, match in zip(live, matches[:len(live)]):
+            report = match.report
+            if match.searched:
+                report = self._found_lost(row, match, now)
                 if report is None:
                     continue
-                bound.add(report.stop_order_id)
                 row = self._stops.update(row.key, stop_order_id=report.stop_order_id)
             if report is not None:
                 self._apply_stop_report(row, report, now)
+        for row, match in zip(lost, matches[len(live):]):
+            self._sweep_lost(row, match, now)
         for order_id, (_, seen) in list(self._strangers.items()):
             if (now - seen).total_seconds() >= STRANGER_SECS:
                 self._strangers.pop(order_id, None)
                 log.warning("Отчёт стрима по чужой заявке …%s: стоп-заявки с таким номером нет", order_id[-4:])
 
-    def _find_lost(self, row: StopRow, reports: list[StopReport], bound: set[str], now: datetime):
-        """Стоп-заявка с потерянным ответом: по инструменту, стороне, объёму, цене и времени (решение 6)."""
-        sent = datetime.fromisoformat(row.sent_at) - FOUND_SLACK
-        card = self._card_by_uid(row.instrument_uid)
-        found = [report for report in reports
-                 if report.status == "active" and report.stop_order_id not in bound
-                 and report.instrument_uid == row.instrument_uid and report.side == row.side
-                 and report.lots == row.lots and self._same_stop_price(card, report.stop_price, row.stop_price)
-                 and (report.created_at is None or report.created_at >= sent)]
-        if len(found) == 1:
+    def _found_lost(self, row: StopRow, match, now: datetime) -> StopReport | None:
+        """Итог поиска стоп-заявки с потерянным ответом (решение 6): найдена одна — она.
+
+        Не найдена — повтора тем же ключом нет (fix-stop-key-duplicate): песочница на него создаёт вторую
+        стоп-заявку. ``STOP_LOST`` строка ждёт, затем становится «потеряна», и хранитель ставит новую новым ключом.
+        """
+        if match.report is not None:
             log.info("Стоп-заявка %s найдена у брокера по объёму и цене", row.trade_id)
-            return found[0]
-        if len(found) > 1:
-            log.warning("Стоп-заявка %s: у брокера %d подходящих — оставлена «неизвестной»", row.trade_id, len(found))
+            return match.report
+        if match.candidates > 1:
+            log.warning("Стоп-заявка %s: у брокера %d подходящих — оставлена «неизвестной»", row.trade_id,
+                        match.candidates)
             return None
-        wanted = self._wanted_stops().get(row.trade_id)
-        if row.state == UNKNOWN and wanted is not None and (wanted.lots, wanted.price) == (row.lots, row.stop_price):
-            try:
-                stop_id = self._api.post_stop(row.instrument_uid, row.side, row.lots, row.stop_price, row.key)
-            except OrderFailure as failure:
-                if failure.kind not in ("unknown", "duplicate"):
-                    self._stop_failed(row, failure, now)
-                return None
-            self._activated(self._stops.update(row.key, state=ACTIVE, stop_order_id=stop_id))
+        if row.state == UNKNOWN:
+            if now - datetime.fromisoformat(row.sent_at) < STOP_LOST:
+                return None                         # брокер мог ещё не показать принятую стоп-заявку
+            log.warning("Стоп-заявка %s: у брокера не найдена за %d с — ставим новую новым ключом, эту ищем %d мин",
+                        row.trade_id, STOP_LOST.seconds, STOP_LOST_WINDOW.seconds // 60)
+            self._stops.update(row.key, state=LOST)
             return None
         self._stops.update(row.key, state=CANCELLED, reason="undelivered")
         return None
 
-    @staticmethod
-    def _same_stop_price(card, reported: Decimal | None, price: Decimal) -> bool:
-        if reported is None:
-            return False
-        return reported == price or (card.future and points_from_rub(card, reported) == price)
+    def _sweep_lost(self, row: StopRow, match, now: datetime) -> None:
+        """Строка «потеряна»: её стоп-заявка показалась у брокера — снять как лишнюю; окно вышло — «не дошла»."""
+        if match.report is None:
+            if now - datetime.fromisoformat(row.sent_at) >= STOP_LOST_WINDOW:
+                self._stops.update(row.key, state=CANCELLED, reason="undelivered")
+            return
+        stop_id = match.report.stop_order_id
+        try:
+            self._api.cancel_stop(stop_id)
+        except OrderFailure as failure:
+            log.warning("Лишняя стоп-заявка %s …%s: снятие %s — уточняем у брокера", row.trade_id, stop_id[-4:],
+                        failure.kind)
+            self._stops.update(row.key, state=CANCELLING, stop_order_id=stop_id, own_cancel=1, reason="duplicate")
+            self._last_stop_poll = None
+            return
+        self._stops.update(row.key, state=CANCELLED, stop_order_id=stop_id, own_cancel=1, reason="duplicate")
+        log.warning("Лишняя стоп-заявка %s …%s снята: ответ на её постановку был потерян", row.trade_id, stop_id[-4:])
+        self._notify_stop("stop_duplicate_cancelled", row.trade_id, row.instrument_uid, row.side, row.lots,
+                          row.stop_price, stop_id)
 
     def _apply_stop_report(self, row: StopRow, report: StopReport, now: datetime) -> None:
         if report.status == "active":
@@ -510,6 +531,7 @@ class StopKeeping:
         if self._stops is None:
             return set()
         uids = {row.instrument_uid for row in self._stops.rows(live=True) if row.state in IN_FLIGHT}
+        uids |= {row.instrument_uid for row in self._stops.rows(state=LOST)}     # лишняя ещё может показаться
         return uids | {report.instrument_uid for report, seen in self._strangers.values()
                        if report.instrument_uid and (now - seen).total_seconds() < STRANGER_SECS}
 
@@ -525,3 +547,8 @@ class StopKeeping:
             kind, contour=self._contour, trade_id=trade_id, event_id=str(uuid.uuid4()),
             instrument=self._display(instrument), bar_time=self._clock(), order="broker_stop", order_type="stop",
             side=side, lots=lots, price=price, broker_order=stop_order_id[-4:] if stop_order_id else None, **fields))
+
+
+def _query(row: StopRow, *, search: bool, lost: bool = False) -> StopQuery:
+    return StopQuery(row.key, row.stop_order_id, row.instrument_uid, row.side, row.lots, row.stop_price,
+                     datetime.fromisoformat(row.sent_at), search=search, lost=lost)

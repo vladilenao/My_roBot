@@ -10,14 +10,17 @@ from decimal import Decimal
 import pytest
 from t_tech.invest import schemas as s
 
+from tests.unit.catalog.support import STARTER as BINDING_CATALOG
 from src.assembly.core_state import CoreStateStore, Member
-from src.broker_contour.account import AccountSnapshot
+from src.broker_contour.port import AccountSnapshot
 from src.broker_contour.admission import AdmissionError, admit_account, check_settings
 from src.broker_contour.process import BrokerContour, BrokerContourSettings
 from src.broker_contour.reconcile import JournalView, Reconciler, compare
 from src.broker_contour.store import BROKER_DATABASE_FILE, BrokerStore, read_last_report
 from src.events.bus import EventBus
 from src.events.types import EventType
+from src.broker_contour.tinvest.account import robot_account as sandbox_rule
+from src.broker_contour.tinvest.session import TInvestSession, adapter
 from src.sandbox.gateway import SandboxGateway
 from tests.unit.sandbox.fakes import ACCOUNT_ID, NG_UID, TOKEN, FakeBroker, FakeClient, robot_account
 
@@ -65,12 +68,17 @@ def _gateway(broker):
                                         sleep=lambda seconds: None)
 
 
+def _sessions(broker):
+    """Сессии Т-Инвест песочницы на фейковом брокере (refactor-broker-port)."""
+    return adapter("sandbox", token=TOKEN, gateway_factory=_gateway(broker))
+
+
 def _settings(tmp_path, **overrides):
-    values = dict(contour_id="sandbox", broker="sandbox", directory=tmp_path / "contours" / "sandbox",
+    values = dict(contour_id="sandbox", kind="sandbox", broker="sandbox", directory=tmp_path / "contours" / "sandbox",
                   core_db=tmp_path / "core.sqlite3", version="9.9.9", token=TOKEN, token_env="TINKOFF_SANDBOX_TOKEN",
                   bot_token="123456:fake-bot-token-abcdef", bot_env="TELEGRAM_ACCOUNT_BOT_TOKEN",
                   channel_id="-100500", channel_env="TELEGRAM_SANDBOX_CHANNEL_ID", reconcile_every_secs=0,
-                  step_secs=0.02)
+                  catalog=BINDING_CATALOG, step_secs=0.02)
     values.update(overrides)
     return BrokerContourSettings(**values)
 
@@ -111,7 +119,7 @@ def test_first_start_opens_account_and_writes_fingerprint(tmp_path):
     broker = FakeBroker(rub=Decimal(0))
     store = BrokerStore(tmp_path / BROKER_DATABASE_FILE)
     with _gateway(broker)(TOKEN) as gateway:
-        admitted = admit_account(gateway, store, broker="sandbox")
+        admitted = admit_account(TInvestSession(gateway, rule=sandbox_rule), store, broker="sandbox")
     assert admitted.fingerprint_created and admitted.account.opened
     fingerprint = store.fingerprint()
     assert fingerprint.account_tail == "…a1b2" and ACCOUNT_ID not in (tmp_path / BROKER_DATABASE_FILE).read_bytes().decode(
@@ -125,7 +133,7 @@ def test_foreign_fingerprint_refused(tmp_path):
     from src.broker_contour.fingerprint import fingerprint_of
     store.save_fingerprint(fingerprint_of("sandbox", "sbx-other-account-09c3"))
     with _gateway(broker)(TOKEN) as gateway, pytest.raises(AdmissionError) as exc:
-        admit_account(gateway, store, broker="sandbox")
+        admit_account(TInvestSession(gateway, rule=sandbox_rule), store, broker="sandbox")
     assert "другому счёту …09c3" in exc.value.reason and exc.value.alarm
     assert store.fingerprint().account_tail == "…09c3"
 
@@ -135,7 +143,7 @@ def test_two_robot_accounts_refused(tmp_path):
         s.Account(id="sbx-first-0001", name="My_roBot", status=s.AccountStatus.ACCOUNT_STATUS_OPEN),
         s.Account(id="sbx-second-0002", name="My_roBot", status=s.AccountStatus.ACCOUNT_STATUS_OPEN)])
     with _gateway(broker)(TOKEN) as gateway, pytest.raises(AdmissionError) as exc:
-        admit_account(gateway, BrokerStore(tmp_path / BROKER_DATABASE_FILE), broker="sandbox")
+        admit_account(TInvestSession(gateway, rule=sandbox_rule), BrokerStore(tmp_path / BROKER_DATABASE_FILE), broker="sandbox")
     assert "…0001" in exc.value.reason and "…0002" in exc.value.reason
 
 
@@ -189,7 +197,7 @@ def test_reconciler_schedule():
 def _contour(tmp_path, broker, **overrides):
     bus, collector, stop = EventBus(), Collector(), Stop()
     bus.subscribe(collector)
-    contour = BrokerContour(_settings(tmp_path, **overrides), gateway_factory=_gateway(broker), bus=bus, stop=stop,
+    contour = BrokerContour(_settings(tmp_path, **overrides), session_factory=_sessions(broker), bus=bus, stop=stop,
                             pid=4242)
     return contour, collector, stop
 
@@ -268,7 +276,7 @@ def test_process_refuses_foreign_fingerprint_with_alarm(tmp_path):
     contour, collector, _ = _contour(tmp_path, broker)
     assert contour.run() == 2
     assert "…09c3" in _status(tmp_path)["reason"]
-    assert collector.kinds() == ["reconcile_alarm"] and "Контур не стартует" in collector.events[0].get("reason")
+    assert collector.kinds() == ["refused"] and "…09c3" in collector.events[0].get("reason")
 
 
 # --- торговля привязками (add-tinvest-orders) -----------------------------------
@@ -349,7 +357,7 @@ def test_process_with_orders_recovers_reconciles_and_stops(tmp_path):
         parts.append(FakeTradingPart(trading, control, strategies, stop))
         return parts[-1]
 
-    contour = BrokerContour(_settings(tmp_path, orders=True), gateway_factory=_gateway(broker), bus=bus, stop=stop,
+    contour = BrokerContour(_settings(tmp_path, orders=True), session_factory=_sessions(broker), bus=bus, stop=stop,
                             pid=4242, trading_factory=factory)
     thread, result = _run_in_thread(contour)
     assert _wait(lambda: (tmp_path / "contours/sandbox/status.json").exists()
@@ -375,6 +383,44 @@ def test_process_with_orders_recovers_reconciles_and_stops(tmp_path):
     assert ACCOUNT_ID not in text and TOKEN not in text
 
 
+def test_commission_rate_of_link_reaches_trading_part(tmp_path):
+    """Ставка комиссии адаптера строится на журнале контура (fix-finam-fee-estimate); у Т-Инвест её нет."""
+    from contextlib import contextmanager
+    from dataclasses import replace
+
+    def run(directory, rate_factory):
+        directory.mkdir()
+        broker = FakeBroker(rub=Decimal(1_000_000))
+        robot_account(broker)
+        store = _launch(directory)
+        stop, parts = Stop(), []
+
+        @contextmanager
+        def sessions():
+            with _sessions(broker)() as session:
+                trading = session.trading
+                if rate_factory is not None:
+                    session.trading = lambda account, book: replace(trading(account, book), commission_rate=rate_factory)
+                yield session
+
+        def factory(trading, control, strategies):
+            parts.append(FakeTradingPart(trading, control, strategies, stop))
+            return parts[-1]
+
+        contour = BrokerContour(_settings(directory, orders=True), session_factory=sessions, bus=EventBus(), stop=stop,
+                                pid=4242, trading_factory=factory)
+        thread, result = _run_in_thread(contour)
+        assert _wait(lambda: (directory / "contours/sandbox/status.json").exists() and _status(directory).get("members"))
+        store.record_stop("sandbox", "no_entries")
+        thread.join(timeout=5)
+        assert result["code"] == 0
+        return parts[0]
+
+    part = run(tmp_path / "rate", lambda connection: lambda instrument, now: (connection(), instrument, now))
+    assert part.trading.commission_rate("SiZ6", "now") == (part.storage.connection, "SiZ6", "now")
+    assert run(tmp_path / "plain", None).trading.commission_rate is None
+
+
 def test_stopped_status_shows_account_after_stop_not_last_reconcile(tmp_path):
     """05.11 (close_all ED): после остановки статус показывал позицию и заявки последней сверки —
     до выхода. Перед STOPPED контур снимает счёт ещё раз (fix-sandbox-restart-safety)."""
@@ -387,7 +433,7 @@ def test_stopped_status_shows_account_after_stop_not_last_reconcile(tmp_path):
     def factory(trading, control, strategies):
         return FakeTradingPart(trading, control, strategies, stop)
 
-    contour = BrokerContour(_settings(tmp_path, orders=True, reconcile_every_secs=3600), gateway_factory=_gateway(broker),
+    contour = BrokerContour(_settings(tmp_path, orders=True, reconcile_every_secs=3600), session_factory=_sessions(broker),
                             bus=bus, stop=stop, pid=4242, trading_factory=factory)
     thread, result = _run_in_thread(contour)
     assert _wait(lambda: (tmp_path / "contours/sandbox/status.json").exists() and _status(tmp_path).get("members"))

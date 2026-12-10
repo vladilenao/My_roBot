@@ -148,17 +148,17 @@ def test_rejects_counter_survives_restart(tmp_path):
 
 def test_broker_counts_only_broker_rejects(tmp_path):
     """Отказ брокера на вход и стоп-заявку — в счётчик; проверки до отправки и «торги закрыты» — нет."""
-    from src.broker_contour.api import OrderFailure
-    from src.broker_contour.broker import ExitPolicy, TInvestBroker
+    from src.broker_contour.port import OrderFailure
+    from src.broker_contour.broker import ExitPolicy
     from src.broker_contour.orders import order_key
     from src.broker_contour.stops import StopLedger
     from src.trade_management.actions import EntryOrderType, OpenTrade
-    from tests.unit.broker_contour.fake_api import NG, NG_META, Clock as ApiClock, FakeApi
+    from tests.unit.broker_contour.fake_api import NG, NG_META, Clock as ApiClock, FakeApi, live_broker
     from tests.unit.broker_contour.test_tinvest_broker import _plan
 
     outcomes = []
     api, ledger = FakeApi(), OrderLedger(tmp_path / "b.sqlite3")
-    broker = TInvestBroker(api, ledger, contour="sandbox", policy=ExitPolicy(5, 15, 2, 60), clock=ApiClock(),
+    broker = live_broker(api, ledger, contour="sandbox", policy=ExitPolicy(5, 15, 2, 60), clock=ApiClock(),
                            stops=StopLedger(ledger), order_outcome=lambda ok, reason: outcomes.append((ok, reason)))
     broker.set_contracts({NG: NG_META})
     broker.register_trade(_plan())
@@ -220,6 +220,14 @@ def test_guard_messages_render():
     assert "до 19:00 МСК" in tripped
     rejects = text("guard_tripped", guard="broker_rejects", guard_detail={"count": 3, "reasons": ["broker:30042"]})
     assert "Отказов брокера подряд: 3" in rejects and "POST /api/v1/sandbox/guards/reset" in rejects
+    account = render_broker_account(Event.broker_account(
+        "guard_tripped", contour="account", account="…7029", event_id="e", guard="broker_rejects",
+        guard_detail={"count": 3, "reasons": ["broker:30042"]}))
+    assert "POST /api/v1/account/guards/reset" in account and "/sandbox/" not in account
+    finam = render_broker_account(Event.broker_account(
+        "guard_tripped", contour="finam", account="…3322", event_id="e", guard="broker_rejects",
+        guard_detail={"count": 3, "reasons": ["broker:145"]}))
+    assert "POST /api/v1/finam/guards/reset" in finam and "/sandbox/" not in finam     # add-finam-orders
     assert "командой сброса" in text("guard_cleared", guard="broker_rejects", reason="command")
     assert "новый торговый день" in text("guard_cleared", guard="daily_loss", reason="new-day")
 

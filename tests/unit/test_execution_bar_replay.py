@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from src.assembly import contour
+from src.catalog import BindingCatalog
 from src.portfolio import ContractMeta
 from src.trade_management.actions import MoveStop, OpenTrade
 from src.trade_management.models import CostSnapshot, PlanEconomics, ProfileSnapshot, TargetPlan, TradePlan
@@ -39,7 +40,7 @@ def runtime_factory(tmp_path, monkeypatch):
     runtimes = []
 
     def build(instruments=(INSTRUMENT,)):
-        runtime = contour._build_runtime(instruments, cache, MagicMock(), tmp_path, clock=lambda: NOW)
+        runtime = contour._build_runtime(instruments, cache, MagicMock(), tmp_path, clock=lambda: NOW, catalog=BindingCatalog())
         runtimes.append(runtime)
         return runtime
 

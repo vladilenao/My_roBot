@@ -27,22 +27,13 @@ WARMING, TRADING, DRAINING, CLOSING, REJECTED = "warming", "trading", "draining"
 RUNNING = "running"
 
 
-def assignment_index(share_strategies: dict, future_strategies: dict) -> dict:
-    """``id`` привязки → (вид, ключ словаря конфигурации, ``Assignment``)."""
-    index = {}
-    for kind, strategies in (("share", share_strategies), ("future", future_strategies)):
-        for key, items in strategies.items():
-            for item in items:
-                index[item.id] = (kind, key, item)
-    return index
-
-
 class BrokerControl:
     def __init__(self, *, core_db, contour_id: str, index: dict, strategies: tuple[dict, dict],
                  request_stop: Callable[[str], None], status: Callable[..., None],
                  poll: Callable[[], None] = lambda: None, broker_busy: Callable[[], bool] = lambda: False,
                  core_lost: Callable[[], bool] = lambda: False, warm_timeout: float = 600.0,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, catalog=None,
+                 on_catalog: Callable[[object, list[str]], None] | None = None):
         self._core_db = core_db
         self._contour_id = contour_id
         self._index = index
@@ -61,6 +52,10 @@ class BrokerControl:
         self._state = RUNNING
         self._stopped = False
         self._members: dict[str, dict] = {}
+        # Ревизия справочника на ходу (add-binding-catalog-edit): ``CatalogFollower`` и уведомление об изменённых
+        # привязках состава (сообщение в канал контура).
+        self._catalog = catalog
+        self._on_catalog = on_catalog
 
     @property
     def generation(self) -> int | None:
@@ -81,10 +76,15 @@ class BrokerControl:
         self.write()
 
     # --- применение желаемого -------------------------------------------------
+    @property
+    def catalog_revision(self) -> int | None:
+        return None if self._catalog is None else self._catalog.revision
+
     def apply(self) -> None:
-        """Граница тика или опрос: связь с ядром, поколение, состав, работа слоя брокера."""
+        """Граница тика или опрос: связь с ядром, справочник, поколение, состав, работа слоя брокера."""
         if self._manager is not None:
             self._manager.hold_entries(self._core_lost())
+        self._apply_catalog()
         try:
             desired = read_desired(self._core_db, self._contour_id)
         except sqlite3.Error as exc:
@@ -104,6 +104,48 @@ class BrokerControl:
             self._apply_members(desired)
         self._progress_warming()
         self._poll()
+
+    def _apply_catalog(self) -> None:
+        """Новая ревизия справочника (design.md решение 8): индекс для состава и привязки состава в словарях бота.
+
+        Новые настройки действуют на новые входы; открытые сделки ведёт профиль из плана. Привязка состава,
+        которой нет в новой ревизии, торгует прежней.
+        """
+        if self._catalog is None:
+            return
+        update = self._catalog.poll()
+        if update is None:
+            return
+        from src.catalog.live import replace_assignments
+
+        self._index = update.catalog.index()
+        # Профили и фильтры ревизии — до привязок (add-binding-catalog-profiles): требования считаются по ним.
+        reprofile = getattr(self._roster, "reprofile", None)
+        if reprofile is not None:
+            reprofile(update.catalog)
+        swapped = replace_assignments((self._share, self._future), update.catalog, everything=False,
+                                      touched=update.profiled)
+        if swapped and self._roster is not None:
+            # Требования изменённых привязок — заново; ТФ основы не меняется, обзор не нужен.
+            forget = getattr(self._roster, "forget", None)
+            if forget is not None:
+                forget(swapped)
+            for key in swapped:
+                entry = self._members.get(key)
+                if entry is not None and entry.get("instrument") is not None and entry["state"] != WARMING:
+                    self._roster.warm(entry["instrument"])
+        members = [key for key, entry in self._members.items() if entry["state"] != REJECTED]
+        for key in members:
+            if key not in self._index:
+                log.warning("Контур %s: привязки %s нет в ревизии %s справочника — торгует прежняя",
+                            self._contour_id, key, update.catalog.revision)
+        changed = [key for key in members if key in update.changed]
+        if changed and self._on_catalog is not None:
+            try:
+                self._on_catalog(update, changed)
+            except Exception as exc:  # noqa: BLE001 — уведомление не должно ронять торговлю
+                log.warning("Контур %s: сообщение о правке справочника не отправлено (%s)", self._contour_id,
+                            type(exc).__name__)
 
     def finish_tick(self) -> None:
         self._retire_drained()
@@ -222,4 +264,4 @@ class BrokerControl:
 
     def write(self) -> None:
         self._status(state=self._state, applied_generation=self._generation, stop_mode=self._mode,
-                     members=self.members())
+                     members=self.members(), catalog_revision=self.catalog_revision)

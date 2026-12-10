@@ -3,6 +3,7 @@ from decimal import Decimal
 from html import escape
 from datetime import datetime, timedelta, timezone
 
+from src.broker_contour.contours import CONTOUR_TITLES  # метки контуров на брокере — из их описаний
 from src.events.types import EventType
 from src.notifier.templates.events import ingestion_summary, next_event_label, schedule_summary
 from src.notifier.templates.holds import data_reason
@@ -184,16 +185,26 @@ def _history(visual, step, unit, offset):
     return lines
 
 
-CONTOUR_TITLES = {"sandbox": "ПЕСОЧНИЦА", "account": "СЧЁТ"}
 WHAT_LABELS = {"position": "позиция", "order": "заявки", "stop_order": "стоп-заявки"}
 # Предохранители контура на брокере (add-account-guards).
 GUARD_TITLES = {"daily_loss": "дневной убыток", "broker_rejects": "отказы брокера подряд"}
+# Права токена «Счёта» в карточке старта (add-account-contour).
+ACCESS_LABELS = {"read_only": "только чтение", "full_access": "полный доступ"}
 
 
 def _money(value) -> str:
     amount = Decimal(str(value))
     text = f"{amount:,.0f}" if amount == amount.to_integral_value() else f"{amount:,.2f}"
     return text.replace(",", " ") + " ₽"
+
+
+def catalog_change_text(event) -> str:
+    """Правка привязки состава в справочнике (add-binding-catalog-edit): ревизия и изменённые поля."""
+    before, after = event.get("revision_before"), event.get("revision_after")
+    revision = f" — ревизия {before} → {after}" if before is not None and after is not None else \
+        f" — ревизия справочника {event.get('catalog_revision')}"
+    changes = "; ".join(str(item) for item in event.get("changes") or ()) or "настройки изменены"
+    return f"Справочник: привязка {event.get('binding')}{revision}: {changes}"
 
 
 def render_broker_account(event) -> str:
@@ -215,6 +226,16 @@ def render_broker_account(event) -> str:
         lines.append(f"Привязок в составе: {event.get('bindings', 0)} · ревизия {event.get('generation', '—')}")
         if event.get("orders_enabled") is not None:
             lines.append("Режим: заявки к брокеру" if event.get("orders_enabled") else "Режим: только чтение счёта")
+        if event.get("access_level"):
+            lines.append("Токен: " + ACCESS_LABELS.get(event.get("access_level"), escape(str(event.get("access_level")))))
+        lines.extend("⚠ " + escape(str(item)) for item in event.get("warnings") or ())
+    elif kind == "refused":
+        # Отказ допуска (add-account-contour): не сверка — ни расхождений, ни совета про заморозку.
+        lines = [f"<b>{title} · ТРЕВОГА · Контур не стартует</b>"]
+        if account and account != "…":
+            lines.append(f"Счёт {account}")
+        lines.append(escape(str(event.get("reason") or "причина не указана")))
+        lines.append("Исправьте причину и запустите контур снова: PUT …/target {\"mode\": \"on\"}.")
     elif kind == "reconcile_alarm":
         lines = [f"<b>{title} · ТРЕВОГА · Сверка счёта</b>", f"Счёт {account}"]
         if event.get("reason"):
@@ -247,12 +268,20 @@ def render_broker_account(event) -> str:
             lines.append(f"Отказов брокера подряд: {detail.get('count', 0)}")
             lines.extend(escape(f"  {reason}") for reason in detail.get("reasons") or ())
             lines.append("Новые входы и доборы запрещены. Выходы и стопы работают.")
-            lines.append("Снять: разобраться с причиной и отправить POST /api/v1/sandbox/guards/reset.")
+            resource = event.get("contour") or "sandbox"     # путь ресурса API = номер контура на брокере
+            lines.append(f"Снять: разобраться с причиной и отправить POST /api/v1/{resource}/guards/reset.")
     elif kind == "guard_cleared":
         guard = event.get("guard")
         why = "новый торговый день" if event.get("reason") == "new-day" else "командой сброса"
         lines = [f"<b>{title} · Предохранитель снят: {GUARD_TITLES.get(guard, escape(str(guard)))}</b>",
                  f"Причина: {why}. Новые входы разрешены."]
+    elif kind == "drift":
+        lines = [f"<b>{title} · ⚠️ Правило отключения: {escape(str(event.get('binding')))}</b>",
+                 escape(str(event.get("text") or "")),
+                 "Робот ничего не выключает. Снять привязку — в составе контура или в паспорте."]
+    elif kind == "catalog_changed":
+        lines = [f"<b>{title} · Правка привязки</b>", escape(catalog_change_text(event)),
+                 "Действует на новые входы; открытые сделки идут по своему плану."]
     elif kind == "reconcile_cleared":
         lines = [f"<b>{title} · Расхождение устранено</b>", f"Счёт {account} совпадает с журналом контура."]
         if event.get("unfrozen"):

@@ -34,6 +34,7 @@ LAUNCH_FILE = "launch.json"
 LAUNCH_SCHEMA_VERSION = 1
 MIGRATION_FILE = "migrated-from.json"
 STOP_TIMEOUT_SECS = 30.0
+TERMINATE_GRACE_SECS = 5.0   # после SIGTERM до SIGKILL зависшему процессу контура
 CONTOURS_DIR = "contours"
 # Журнал эмуляции, который переезжает в папку контура: SQLite — через backup.
 JOURNAL_DATABASES = ("trades.sqlite3", "telegram_delivery.sqlite3")
@@ -132,6 +133,24 @@ def migrate_journal(data_dir: Path, target: Path, *, version: str) -> bool:
     return True
 
 
+# Переменная загрузчика PyInstaller: запущенный процесс — новый экземпляр со своей распаковкой.
+PYINSTALLER_RESET_ENV = "PYINSTALLER_RESET_ENVIRONMENT"
+
+
+def contour_environment() -> dict[str, str] | None:
+    """Окружение процесса контура; ``None`` — наследовать окружение ядра как есть.
+
+    Сборка onefile: без переменной процесс контура берёт временную распаковку
+    ядра ``_MEI…``. Она стареет вместе с ядром (система чистит её файлы через
+    ~3 суток) и удаляется при выходе ядра, даже если контур продолжает
+    работать. Со своей распаковкой контур стартует со свежими файлами
+    (fix-onefile-bundle-resources).
+    """
+    if not getattr(sys, "frozen", False):
+        return None
+    return {**os.environ, PYINSTALLER_RESET_ENV: "1"}
+
+
 def contour_command(kind: str, *args: str) -> list[str]:
     """Команда процесса контура: тот же исполняемый файл с ``--contour <вид> [аргументы]``."""
     if getattr(sys, "frozen", False):
@@ -167,13 +186,15 @@ class ContourProcess:
 
     def start(self) -> int:
         # Вывод контура — в консоль ядра (наследуется) или в свой файл; stdin — канал жизни.
+        environment = contour_environment()
+        extra = {} if environment is None else {"env": environment}
         if self._output is None:
-            self._process = self._popen(self._command, stdin=subprocess.PIPE, text=True, encoding="utf-8")
+            self._process = self._popen(self._command, stdin=subprocess.PIPE, text=True, encoding="utf-8", **extra)
         else:
             self._output.parent.mkdir(parents=True, exist_ok=True)
             with open(self._output, "a", encoding="utf-8") as stream:
                 self._process = self._popen(self._command, stdin=subprocess.PIPE, stdout=stream,
-                                            stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+                                            stderr=subprocess.STDOUT, text=True, encoding="utf-8", **extra)
         self._watcher = threading.Thread(target=self._watch, name=f"contour-{self.kind}-watch", daemon=True)
         self._watcher.start()
         log.info("Процесс контура %s запущен, pid %s", self.kind, self._process.pid)
@@ -217,8 +238,15 @@ class ContourProcess:
             except subprocess.TimeoutExpired:
                 log.error("Контур %s не остановился за %.0f с — завершается принудительно",
                           self.kind, self._stop_timeout)
-                self._process.kill()
-                self._process.wait()
+                # Сначала SIGTERM: в сборке onefile со своей распаковкой (contour_environment) pid —
+                # загрузчик PyInstaller, он передаёт сигнал процессу контура и убирает распаковку.
+                # SIGKILL загрузчику оставил бы процесс контура без надзора.
+                self._process.terminate()
+                try:
+                    self._process.wait(timeout=min(TERMINATE_GRACE_SECS, self._stop_timeout))
+                except subprocess.TimeoutExpired:
+                    self._process.kill()
+                    self._process.wait()
         if self._watcher is not None:
             self._watcher.join(timeout=5)
         return self.exit_code
