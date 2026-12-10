@@ -64,8 +64,9 @@ class TInvestPort:
         return None if report is None else self.order_report(report, uid)
 
     # --- StopPort --------------------------------------------------------------
-    def post_stop(self, uid: str, side: str, lots: int, stop_price: Decimal, key: str) -> str:
-        return self._api.post_stop(uid, side, lots, stop_price, key)
+    def post_stop(self, uid: str, side: str, lots: int, stop_price: Decimal, key: str,
+                  expires_at: datetime | None = None) -> str:
+        return self._api.post_stop(uid, side, lots, stop_price, key, expires_at=expires_at)
 
     def cancel_stop(self, stop_order_id: str) -> None:
         self._api.cancel_stop(stop_order_id)

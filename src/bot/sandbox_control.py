@@ -253,7 +253,7 @@ class SandboxControl:
 
     def _rejected(self, ids, extra=()) -> tuple[int, dict] | None:
         rejections = [{"binding": item, "reason": reason}
-                      for item, reason in [*unknown_bindings(ids, self._catalog), *extra]]
+                      for item, reason in [*unknown_bindings(ids, self._catalog, self.kind), *extra]]
         if not rejections:
             return None
         self._rejections = rejections

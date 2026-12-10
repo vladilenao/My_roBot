@@ -55,23 +55,42 @@ def resolved(member: Member) -> bool:
     return instrument.get("instrument_type") != "future" or bool(member.contract)
 
 
-def unknown_bindings(ids, catalog) -> list[tuple[str, str]]:
+def unknown_bindings(ids, catalog, contour: str | None = None) -> list[tuple[str, str]]:
     """Отказы ``(id, причина)`` для привязок, которых нет среди активных; у карточек текущей ревизии справочника
-    (``LiveCards``) — причина по статусу: черновик, архив, нет в справочнике (add-binding-catalog-edit)."""
+    (``LiveCards``) — причина по статусу: черновик, архив, нет в справочнике (add-binding-catalog-edit).
+
+    Стоп-вход и профиль с лимитом выхода — только на контуре с этими умениями (add-broker-stop-entry-and-exits);
+    ``contour`` — номер контура на брокере, без него умений нет.
+    """
+    from src.broker_contour.contours import LIMIT_EXIT, STOP_ENTRY, live_contour, order_features
+
     why = getattr(catalog, "reason", None)
     refused = [(item, (why(item) if why is not None else None) or "Привязки нет в конфигурации.")
                for item in ids if item not in catalog]
-    refused += [(item, STOP_ENTRY_REFUSAL) for item in ids if item in catalog and _stop_entry(catalog[item])]
-    management_type = getattr(catalog, "management_type", None) or (lambda name: name)
-    return refused + [(item, CLUSTER_EXIT_REFUSAL) for item in ids if item in catalog
-                      and management_type(str(catalog[item].get("management"))) in BROKER_UNSUPPORTED_EXITS]
+    features = order_features(contour)
+    spec = live_contour(contour) if contour else None
+    title = (spec.name or spec.contour_id) if spec is not None else "на брокере"
+    if STOP_ENTRY not in features:
+        refused += [(item, stop_entry_refusal(title)) for item in ids if item in catalog and _stop_entry(catalog[item])]
+    if LIMIT_EXIT not in features:
+        management_type = getattr(catalog, "management_type", None) or (lambda name: name)
+        refused += [(item, limit_exit_refusal(title)) for item in ids if item in catalog
+                    and management_type(str(catalog[item].get("management"))) in LIMIT_EXIT_PROFILES]
+    return refused
 
 
-# Контур на брокере стоп-вход пока не ставит (add-cluster-reversal-strategy): такую привязку в состав не включить.
-STOP_ENTRY_REFUSAL = "Вход стоп-заявкой на брокере пока не поддерживается."
-# Рыночный выход после закрытия бара и лимит RSI на брокере — этап КБ7б (add-cluster-exits-profile).
-CLUSTER_EXIT_REFUSAL = "Кластерный выход на брокере пока не поддерживается."
-BROKER_UNSUPPORTED_EXITS = frozenset({"cluster_exits"})
+def stop_entry_refusal(title: str) -> str:
+    """Отказ состава: у контура нет умения ``stop_entry``."""
+    return f"Вход стоп-заявкой на контуре «{title}» пока не поддерживается."
+
+
+def limit_exit_refusal(title: str) -> str:
+    """Отказ состава: у контура нет умения ``limit_exit``."""
+    return f"Лимит выхода по RSI на контуре «{title}» пока не поддерживается."
+
+
+# Типы профилей выхода, которые ставят лимит выхода по цене команды (CloseTrade способом limit).
+LIMIT_EXIT_PROFILES = frozenset({"cluster_exits"})
 
 
 def _stop_entry(card) -> bool:

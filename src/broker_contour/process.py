@@ -300,6 +300,7 @@ class BrokerContour:
     def _serve_trading(self, session: TradingSession, store: BrokerStore, admitted) -> int:
         from src.assembly.contour import BrokerTrading
         from src.broker_contour.broker import ExitPolicy, LiveBroker
+        from src.broker_contour.contours import order_features
         from src.broker_contour.control import BrokerControl
         from src.broker_contour.guards import Guards, GuardStore
         from src.broker_contour.orders import OrderLedger
@@ -344,7 +345,8 @@ class BrokerContour:
                                 margin_limits=link.margin_limits,
                                 policy=settings.exit_policy or ExitPolicy(), publish=self._bus.publish,
                                 journal_has=journal_has, entry_ttl=_entry_ttl_seconds, clock=self._clock,
-                                stops=stops, order_outcome=guards.order_outcome)
+                                stops=stops, order_outcome=guards.order_outcome,
+                                features=order_features(settings.contour_id))
             holder["broker"] = broker
             # Настоящие комиссии брокера (add-account-vs-emulation-report): источник — у адаптера.
             holder["fees"] = (None if link.fee_source is None
@@ -543,11 +545,12 @@ class BrokerContour:
                 return uid
 
         broker.set_account_positions(self._positions_by_uid(snapshot), at=snapshot_at)
+        # Стоп-заявка входа — стоп-заявка инструмента, лимит выхода — заявка (add-broker-stop-entry-and-exits).
         journal = JournalView(
             holdings=tuple((name(uid), lots) for uid, lots in broker.open_positions().items() if lots),
             orders=tuple(name(row.instrument_uid) for row in broker.live_orders()
-                         if row.broker_order_id and row.state in (ACCEPTED, PARTIAL)),
-            stop_orders=tuple(name(row.instrument_uid) for row in broker.active_stops()))
+                         if row.broker_order_id and row.state in (ACCEPTED, PARTIAL) and row.order_type != "stop"),
+            stop_orders=tuple(name(row.instrument_uid) for row in [*broker.active_stops(), *broker.entry_stops()]))
         in_flight = {name(uid) for uid in broker.in_flight_instruments()}
         report = reconciler.run(now, snapshot, journal, in_flight=in_flight)
         by_name = {short: uid for uid, short in names.items()}

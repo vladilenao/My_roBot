@@ -193,7 +193,13 @@ class OrderPort(Protocol):
 class StopPort(Protocol):
     """Стоп-заявки: постановка, снятие, поиск."""
 
-    def post_stop(self, uid: str, side: str, lots: int, stop_price: Decimal, key: str) -> str: ...
+    def post_stop(self, uid: str, side: str, lots: int, stop_price: Decimal, key: str,
+                  expires_at: datetime | None = None) -> str:
+        """Стоп-заявка на сторону ``side``: покупка срабатывает на росте до ``stop_price``, продажа — на падении.
+
+        ``expires_at`` — срок стоп-заявки на вход (add-broker-stop-entry-and-exits); ``None`` — «до отмены».
+        """
+        ...
 
     def cancel_stop(self, stop_order_id: str) -> None: ...
 

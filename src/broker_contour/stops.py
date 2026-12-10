@@ -21,7 +21,7 @@ from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
-from src.broker_contour.orders import ACCEPTED, LedgerOrder, OrderLedger, order_key
+from src.broker_contour.orders import ACCEPTED, TRIGGERED, LedgerOrder, OrderLedger, order_key
 from src.broker_contour.port import OrderFailure, OrderReport, StopQuery, StopReport
 from src.broker_contour.prices import to_step
 from src.events.event import Event
@@ -43,6 +43,8 @@ STRANGER_SECS = 60           # незнакомый отчёт стрима жд
 STOP_LOST = timedelta(seconds=15)          # сколько ждать стоп-заявку с потерянным ответом, прежде чем ставить новую
 STOP_LOST_WINDOW = timedelta(minutes=10)   # сколько строка «потеряна» ищет свою стоп-заявку, чтобы снять лишнюю
 CLOSED_RETRY = timedelta(minutes=1)
+# Стоп-заявка входа с потерянным ответом ищется у брокера столько, потом вход «не дошёл» (add-broker-stop-entry-and-exits).
+ENTRY_STOP_LOST = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -274,10 +276,10 @@ class StopKeeping:
 
     # --- хранитель -------------------------------------------------------------
     def keep_stops(self, now: datetime) -> None:
-        """Привести стоп-заявки к желаемым; опросить брокера, если есть что выяснить."""
+        """Привести стоп-заявки к желаемым; опросить брокера, если есть что выяснить (и о стоп-входах)."""
+        self._poll_stops(now)
         if self._stops is None:
             return
-        self._poll_stops(now)
         wanted = self._wanted_stops()
         trades = set(wanted) | {row.trade_id for row in self._stops.rows(live=True)}
         for trade_id in sorted(trades):
@@ -399,24 +401,33 @@ class StopKeeping:
     # --- опрос брокера и срабатывание ---------------------------------------------
     def note_stranger(self, report: OrderReport) -> None:
         """Отчёт стрима без строки журнала: возможно, заявка, порождённая нашей стоп-заявкой."""
-        if self._stops is not None and report.broker_order_id and not report.temporary:
+        if (self._stops is not None or self._entry_stop_rows()) and report.broker_order_id and not report.temporary:
             self._strangers[report.broker_order_id] = (report, self._clock())
 
+    def _entry_stop_rows(self, *, live: bool = True) -> list[LedgerOrder]:
+        """Строки стоп-входа в журнале заявок (add-broker-stop-entry-and-exits)."""
+        return [row for row in self._ledger.orders(live=live or None, kinds=("entry",)) if row.order_type == "stop"]
+
     def _poll_stops(self, now: datetime, *, force: bool = False) -> None:
-        live = self._stops.rows(live=True)
-        lost = self._stops.rows(state=LOST)
-        if not live and not lost:
+        live = [] if self._stops is None else self._stops.rows(live=True)
+        lost = [] if self._stops is None else self._stops.rows(state=LOST)
+        entries = self._entry_stop_rows()
+        if not live and not lost and not entries:
             self._strangers.clear()
             return
         needed = force or bool(self._strangers) or bool(lost) or any(row.state in IN_FLIGHT for row in live) \
+            or any(row.state in IN_FLIGHT for row in entries) \
             or self._last_stop_poll is None or (now - self._last_stop_poll).total_seconds() >= POLL_EVERY_SECS
         if not needed or (not force and self._last_stop_poll is not None
                           and (now - self._last_stop_poll).total_seconds() < POLL_MIN_SECS):
             return
-        since = min(datetime.fromisoformat(row.created_at) for row in live + lost) - timedelta(minutes=1)
-        bound = {row.stop_order_id for row in self._stops.rows() if row.stop_order_id}
+        since = min([datetime.fromisoformat(row.created_at) for row in live + lost] +
+                    [datetime.fromisoformat(row.created_at) for row in entries]) - timedelta(minutes=1)
+        bound = {row.stop_order_id for row in (self._stops.rows() if self._stops is not None else ()) if row.stop_order_id}
+        bound |= {row.broker_order_id for row in self._entry_stop_rows(live=False) if row.broker_order_id}
         queries = [_query(row, search=row.state in (SENDING, UNKNOWN)) for row in live] + \
-                  [_query(row, search=True, lost=True) for row in lost]
+                  [_query(row, search=True, lost=True) for row in lost] + \
+                  [_entry_query(row) for row in entries]
         try:
             matches = self._api.poll_stops(queries, bound, since, now + timedelta(minutes=1))
         except OrderFailure as failure:
@@ -432,8 +443,10 @@ class StopKeeping:
                 row = self._stops.update(row.key, stop_order_id=report.stop_order_id)
             if report is not None:
                 self._apply_stop_report(row, report, now)
-        for row, match in zip(lost, matches[len(live):]):
+        for row, match in zip(lost, matches[len(live):len(live) + len(lost)]):
             self._sweep_lost(row, match, now)
+        for row, match in zip(entries, matches[len(live) + len(lost):]):
+            self._apply_entry_stop(row, match, now)
         for order_id, (_, seen) in list(self._strangers.items()):
             if (now - seen).total_seconds() >= STRANGER_SECS:
                 self._strangers.pop(order_id, None)
@@ -517,13 +530,60 @@ class StopKeeping:
         self._notify_stop("stop_triggered", row.trade_id, row.instrument_uid, row.side, row.lots, row.stop_price,
                           row.stop_order_id, exchange_order=row.exchange_order_id[-4:] if row.exchange_order_id else None)
 
+    # --- стоп-вход (add-broker-stop-entry-and-exits, решение 2) ---------------------
+    def _apply_entry_stop(self, row: LedgerOrder, match, now: datetime) -> None:
+        """Ответ опроса по стоп-заявке входа: ждёт, снята, истекла, сработала; потерянная — найдена или «не дошла»."""
+        report = match.report
+        if match.searched:
+            if report is None:
+                if match.candidates > 1:
+                    log.warning("Стоп-вход %s: у брокера %d подходящих — оставлен «неизвестным»", row.trade_id,
+                                match.candidates)
+                elif row.state in (SENDING, UNKNOWN) and now - datetime.fromisoformat(row.sent_at) >= ENTRY_STOP_LOST:
+                    log.warning("Стоп-вход %s у брокера не найден за %d мин — вход не дошёл", row.trade_id,
+                                ENTRY_STOP_LOST.seconds // 60)
+                    self._ledger.update(row.key, state=CANCELLED, reason="entry-undelivered")
+                return
+            log.info("Стоп-вход %s найден у брокера", row.trade_id)
+            row = self._ledger.update(row.key, broker_order_id=report.stop_order_id)
+        if report is None:
+            return
+        if report.status == "active":
+            if row.state in (SENDING, UNKNOWN):
+                row = self._ledger.update(row.key, state=ACCEPTED)
+                self._order_outcome(True, "")
+                self._notify("found", row, state=row.state)
+            if row.cancel_requested or row.state == CANCELLING:
+                self._cancel_entry_stop(row)
+        elif report.status == "cancelled":
+            self._ledger.update(row.key, state=CANCELLED)
+        elif report.status == "expired":
+            row = self._ledger.update(row.key, state=CANCELLED, reason="entry-timeout")
+            self._notify("entry_stop_expired", row)
+        elif report.status == "executed" and report.exchange_order_id:
+            self._entry_stop_triggered(row, report.exchange_order_id, now)
+
+    def _entry_stop_triggered(self, row: LedgerOrder, exchange_order_id: str, now: datetime) -> None:
+        """Стоп-вход сработал: порождённая заявка — строка входа, её сделки — исполнения команды входа."""
+        self._ledger.update(row.key, state=TRIGGERED)
+        key = order_key(f"{row.command_id}:fill")
+        order = self._ledger.get(key) or self._ledger.create(LedgerOrder(
+            key, row.command_id, row.trade_id, row.kind, row.instrument_uid, row.side, "market", row.lots, row.price,
+            state=ACCEPTED, broker_order_id=exchange_order_id, job=row.command_id))
+        log.info("Стоп-вход %s %s сработал у брокера, заявка …%s", row.trade_id, self._display(row.instrument_uid),
+                 exchange_order_id[-4:])
+        seen = self._strangers.pop(exchange_order_id, None)
+        if seen is not None:
+            self._apply_report(order, replace(seen[0], key=key), now)
+        self._sync.add(key)                         # сделки — из GetOrderState по номеру биржи
+        self._notify("entry_stop_triggered", order, exchange_order=exchange_order_id[-4:])
+
     def recover_stops(self, now: datetime) -> None:
         """До первого тика: «отправлена» без ответа — «неизвестно», затем опрос брокера и хранитель."""
-        if self._stops is None:
-            return
-        for row in self._stops.rows(live=True):
-            if row.state == SENDING:
-                self._stops.update(row.key, state=UNKNOWN)
+        if self._stops is not None:
+            for row in self._stops.rows(live=True):
+                if row.state == SENDING:
+                    self._stops.update(row.key, state=UNKNOWN)
         self._poll_stops(now, force=True)
 
     # --- сводка -----------------------------------------------------------------
@@ -547,6 +607,12 @@ class StopKeeping:
             kind, contour=self._contour, trade_id=trade_id, event_id=str(uuid.uuid4()),
             instrument=self._display(instrument), bar_time=self._clock(), order="broker_stop", order_type="stop",
             side=side, lots=lots, price=price, broker_order=stop_order_id[-4:] if stop_order_id else None, **fields))
+
+
+def _entry_query(row: LedgerOrder) -> StopQuery:
+    """Стоп-заявка входа как запрос опроса: без номера — поиск по признакам адаптера."""
+    return StopQuery(row.key, row.broker_order_id or "", row.instrument_uid, row.side, row.lots, row.price,
+                     datetime.fromisoformat(row.sent_at), search=row.state in (SENDING, UNKNOWN))
 
 
 def _query(row: StopRow, *, search: bool, lost: bool = False) -> StopQuery:

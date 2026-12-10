@@ -44,6 +44,7 @@ class FakeApi:
                        "price_step": Decimal("0.001"), "step_rub": Decimal("8.08664")}
         self.stops: dict[str, StopReport] = {}             # номер стоп-заявки → состояние у брокера
         self.stop_keys: dict[str, str] = {}                # ключ → номер стоп-заявки
+        self.stop_expiry: dict[str, datetime | None] = {}  # ключ → срок стоп-заявки (стоп-вход)
         self.stop_failures: list[OrderFailure | str] = []  # «accepted-lost» — принята, ответ потерян
         self.cancel_stop_failures: list[OrderFailure] = []
         self.stop_price_rub = False                        # GetStopOrders отдаёт стоп-цену в рублях за контракт
@@ -88,8 +89,9 @@ class FakeApi:
         return next((report for report in self.orders.values() if report.broker_order_id == order_id), None)
 
     # --- стоп-заявки ----------------------------------------------------------
-    def post_stop(self, uid, side, lots, stop_price, key):
+    def post_stop(self, uid, side, lots, stop_price, key, expires_at=None):
         self.calls.append(("post_stop", key, side, lots, stop_price))
+        self.stop_expiry[key] = expires_at
         failure = self.stop_failures.pop(0) if self.stop_failures else None
         if key in self.stop_keys:
             raise OrderFailure("duplicate", "INVALID_ARGUMENT", "30057")

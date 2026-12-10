@@ -93,7 +93,7 @@ class FinamPort:
 
     # --- OrderPort -------------------------------------------------------------
     def _place(self, uid: str, side: str, lots: int, key: str, kind: int, *, price: Decimal | None = None,
-               stop_price: Decimal | None = None):
+               stop_price: Decimal | None = None, day_only: bool = False):
         card = self._card(uid)
         order = orders_pb2.Order(account_id=self._account, symbol=self._symbol(card),
                                  quantity=_decimal(orders.quantity(card, lots)), side=orders.SIDES[side], type=kind,
@@ -105,7 +105,10 @@ class FinamPort:
         if stop_price is not None:
             order.stop_price.CopyFrom(_decimal(stop_price))
             order.stop_condition = orders.STOP_CONDITIONS[side]
-            order.valid_before = orders_pb2.VALID_BEFORE_GOOD_TILL_CANCEL
+            # Стоп-вход живёт до конца дня: даты срока в ``Order`` нет, срок входа держит контур
+            # (add-broker-stop-entry-and-exits); защитный стоп — «до отмены».
+            order.valid_before = (orders_pb2.VALID_BEFORE_END_OF_DAY if day_only
+                                  else orders_pb2.VALID_BEFORE_GOOD_TILL_CANCEL)
         return card, self._call("orders.PlaceOrder", order)
 
     def post_limit(self, uid: str, side: str, lots: int, price: Decimal, key: str) -> OrderReport:
@@ -193,8 +196,11 @@ class FinamPort:
         return result
 
     # --- StopPort ----------------------------------------------------------------
-    def post_stop(self, uid: str, side: str, lots: int, stop_price: Decimal, key: str) -> str:
-        _, state = self._place(uid, side, lots, key, orders_pb2.ORDER_TYPE_STOP, stop_price=stop_price)
+    def post_stop(self, uid: str, side: str, lots: int, stop_price: Decimal, key: str,
+                  expires_at: datetime | None = None) -> str:
+        """Стоп на сторону ``side`` (покупка — ``LAST_UP``); со сроком — стоп-вход до конца дня."""
+        _, state = self._place(uid, side, lots, key, orders_pb2.ORDER_TYPE_STOP, stop_price=stop_price,
+                               day_only=expires_at is not None)
         return state.order_id
 
     def cancel_stop(self, stop_order_id: str) -> None:

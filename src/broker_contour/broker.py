@@ -11,6 +11,10 @@
 входа; стоп — стоп-лимит: условие по закрытой минуте проверяет контур, лимит
 с запасом перевыставляется от последней цены, после исчерпания попыток —
 аварийный рынок. Сигнальные выходы и закрытие идут тем же циклом.
+
+КБ7б (add-broker-stop-entry-and-exits): вход типа ``stop`` — стоп-заявка брокера (строка входа способом
+``stop``, опрос — вместе с защитными стоп-заявками); ``CloseTrade`` способом ``market`` — рыночная заявка
+сразу; способом ``limit`` — лимит выхода ``exit_limit`` рядом со стоп-заявкой, как цель.
 """
 
 from __future__ import annotations
@@ -20,22 +24,23 @@ import threading
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Callable, Mapping
+from zoneinfo import ZoneInfo
 
 from src.broker.journal_broker import JournalBroker, stop_triggered
 from src.broker.port import BrokerPort, ExecutionEvent, ExecutionStatus, FeeSource
 from src.broker_contour.port import BrokerApi, MarginLimits, OrderFailure, OrderReport
-from src.broker_contour.orders import (ACCEPTED, CANCELLED, CANCELLING, FILLED, PARTIAL, REJECTED, SENDING, UNKNOWN,
-                                       LedgerExecution, LedgerOrder, OrderLedger, order_key)
+from src.broker_contour.contours import LIMIT_EXIT, ORDER_FEATURES, STOP_ENTRY
+from src.broker_contour.orders import (ACCEPTED, CANCELLED, CANCELLING, FILLED, PARTIAL, REJECTED, SENDING, UNKNOWN, LedgerExecution, LedgerOrder, OrderLedger, order_key)
 from src.broker_contour.stops import StopKeeping, StopLedger
 from src.broker_contour.prices import (PriceBook, PriceCard, card_from_meta, entry_limit, executed_lots, exit_limit,
                                        in_band, target_limit, to_step, trade_lots, with_margin)
 from src.events.event import Event
 from src.events.types import EventType
 from src.logging_setup import get_logger
-from src.trade_management.actions import (AddToTrade, CancelEntry, CloseTrade, EntryOrderType, MoveStop, OpenTrade,
-                                          ReduceTrade, TradeAction)
+from src.trade_management.actions import (AddToTrade, CancelEntry, CloseTrade, EntryOrderType, ExitOrderType, MoveStop,
+                                          OpenTrade, ReduceTrade, TradeAction)
 from src.trade_management.models import TradePlan, rebase_on_average
 
 log = get_logger(__name__)
@@ -43,6 +48,7 @@ log = get_logger(__name__)
 _STATE = {"new": ACCEPTED, "partial": PARTIAL, "fill": FILLED, "cancelled": CANCELLED, "rejected": REJECTED}
 ENTRY_KINDS = ("entry", "add")
 EXIT_KINDS = ("exit", "stop", "emergency", "broker_stop")
+BESIDE_STOP = ("target", "exit_limit")     # лимиты рядом со стоп-заявкой на весь остаток: цели и лимит выхода
 CANCEL_CONFIRM_SECS = 10
 ORDER_LOST = timedelta(seconds=15)   # сколько ждать заявку с потерянным ответом, прежде чем верить, что её нет
 SYNC_EVERY_SECS = 60
@@ -55,6 +61,7 @@ CLOSED_TARGET_GRACE = timedelta(seconds=10)
 CLOSED_TARGET_LONGEST = timedelta(hours=6)
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _CENT = Decimal("0.01")
+_MSK = ZoneInfo("Europe/Moscow")
 
 
 def fee_share(total: Decimal | None, lots: int, of: int) -> Decimal | None:
@@ -87,6 +94,9 @@ class TradeView:
     cancel_command: str | None = None
     cancel_reason: str = ""
     entry_commands: dict[str, int] = field(default_factory=dict)   # команда входа → её лоты
+    exit_limit: "ExitLimit | None" = None                          # текущий лимит выхода (CloseTrade limit)
+    retired_limits: dict[str, str] = field(default_factory=dict)   # прежние команды лимита → причина CANCEL
+    limit_reasons: dict[str, str] = field(default_factory=dict)    # команда лимита → причина выхода
     restored: bool = False              # позиция взята из журнала при подъёме, а не из исполнения этого процесса
     opened_at: datetime | None = None   # первое исполнение входа: стоп не проверяется по минутам раньше него
 
@@ -98,6 +108,15 @@ class TradeView:
     @property
     def exit_side(self) -> str:
         return "SELL" if self.plan.side == "BUY" else "BUY"
+
+
+@dataclass(frozen=True)
+class ExitLimit:
+    """Лимит выхода по цене команды (add-broker-stop-entry-and-exits): заявка ``exit_limit`` рядом со стоп-заявкой."""
+
+    command_id: str
+    price: Decimal
+    reason: str
 
 
 @dataclass
@@ -117,6 +136,7 @@ class ExitJob:
     retry_after: datetime | None = None
     alarmed: bool = False
     rejected_reported: bool = False
+    market: bool = False              # CloseTrade способом market: рыночная заявка сразу, без перевыставлений
 
 
 class LiveBroker(StopKeeping, BrokerPort):
@@ -134,7 +154,8 @@ class LiveBroker(StopKeeping, BrokerPort):
                  entry_ttl: Callable[[str], int] = lambda timeframe: 3600,
                  clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
                  stops: StopLedger | None = None,
-                 order_outcome: Callable[[bool, str], None] = lambda accepted, reason: None):
+                 order_outcome: Callable[[bool, str], None] = lambda accepted, reason: None,
+                 features: frozenset = ORDER_FEATURES):
         self._api = api
         self._margin_limits = margin_limits   # «Счёт»: объём входа не больше GetMaxLots (fix 30042)
         self._fill = f"{fills_prefix}:"              # исполнение по сделке биржи: <префикс>:<номер сделки>
@@ -176,6 +197,7 @@ class LiveBroker(StopKeeping, BrokerPort):
         self.fills_since_capital = False
         self.stream_link = "ok"
         self._order_outcome = order_outcome   # итог заявки входа и стоп-заявки — счётчик отказов (add-account-guards)
+        self._features = frozenset(features)  # умения заявок контура (add-broker-stop-entry-and-exits)
         self._init_stops(stops)     # стоп у брокера (add-broker-protection); None — стоп держит контур, как на С3
 
     # --- карточки ---------------------------------------------------------
@@ -319,8 +341,14 @@ class LiveBroker(StopKeeping, BrokerPort):
             fills = [e.at for row in self._ledger.orders(trade_id=plan.trade_id, kinds=ENTRY_KINDS)
                      for e in self._ledger.executions(row.key)]
             view.opened_at = min(fills, default=None)
+            limits = []
             for pending in getattr(recovered, "pending_exits", ()):
-                self._start_exit(view, pending.action, pending.submitted_at, send=False)
+                if isinstance(pending.action, CloseTrade) and pending.action.is_limit:
+                    limits.append(pending)          # лимит выхода — без задания выхода (решение 4)
+                else:
+                    self._start_exit(view, pending.action, pending.submitted_at, send=False)
+            for pending in sorted(limits, key=lambda item: item.submitted_at):
+                self._set_exit_limit(view, pending.action)
             rows = self._ledger.orders(trade_id=plan.trade_id, kinds=EXIT_KINDS)
             for row in rows:
                 if not row.live or plan.trade_id in self._jobs:
@@ -360,8 +388,7 @@ class LiveBroker(StopKeeping, BrokerPort):
                 if isinstance(action, ReduceTrade) and action.target_id is not None:
                     return self._outcome(action, now, ExecutionStatus.REJECT, "targets-at-broker")
                 if isinstance(action, CloseTrade) and action.is_limit:
-                    # Лимитное закрытие на брокере — этап КБ7б (add-cluster-exits-profile): сделка остаётся на стопе.
-                    return self._outcome(action, now, ExecutionStatus.REJECT, "limit-exit-unsupported")
+                    return self._submit_exit_limit(view, action, now)
                 if view.position <= 0:
                     return self._outcome(action, now, ExecutionStatus.REJECT, "trade-not-open")
                 self._start_exit(view, action, now)
@@ -369,6 +396,8 @@ class LiveBroker(StopKeeping, BrokerPort):
             return self._outcome(action, now, ExecutionStatus.REJECT, "unsupported-command")
 
     def _submit_entry(self, view: TradeView, action, now: datetime) -> ExecutionEvent:
+        if isinstance(action, OpenTrade) and action.order_type is EntryOrderType.STOP:
+            return self._submit_stop_entry(view, action, now)
         if action.order_type is not EntryOrderType.LIMIT:
             return self._outcome(action, now, ExecutionStatus.REJECT, "limit-entry-required")
         key = order_key(action.command_id)
@@ -392,6 +421,85 @@ class LiveBroker(StopKeeping, BrokerPort):
                           card.uid, view.plan.side, "limit", action.quantity, price, job=action.command_id)
         row = self._send(row, now)
         return self._entry_answer(action, row, now)
+
+    def _submit_stop_entry(self, view: TradeView, action: OpenTrade, now: datetime) -> ExecutionEvent:
+        """Вход стоп-заявкой брокера; уровень уже пройден — рыночная заявка (add-broker-stop-entry-and-exits)."""
+        key = order_key(action.command_id)
+        existing = self._ledger.get(key)
+        if existing is not None:
+            return self._entry_answer(action, existing, now)
+        if STOP_ENTRY not in self._features:
+            return self._outcome(action, now, ExecutionStatus.REJECT, "stop-entry-unsupported")
+        card = self._card_for(view.plan.instrument_id)
+        if card is None:
+            return self._outcome(action, now, ExecutionStatus.REJECT, "no-contract-card")
+        side = view.plan.side
+        trigger = to_step(action.trigger_price, card.price_step, ROUND_CEILING if side == "BUY" else ROUND_FLOOR)
+        try:
+            band = self._api.price_band(card.uid)
+        except OrderFailure:
+            band = None
+        if not in_band(trigger, band):
+            return self._outcome(action, now, ExecutionStatus.REJECT, "price-out-of-band")
+        view.entry_commands[action.command_id] = action.quantity
+        last = self._last_price(card.uid)
+        if last is not None and (last >= trigger if side == "BUY" else last <= trigger):
+            # Уровень пройден к постановке: рынок сразу, как исполнение по open в симуляторе (решение 2, вопрос 2).
+            row = LedgerOrder(key, action.command_id, view.plan.trade_id, "entry", card.uid, side, "market",
+                              action.quantity, trigger, job=action.command_id)
+            self._notify("entry_level_passed", row, last=last)
+            return self._entry_answer(action, self._send(row, now), now)
+        row = self._ledger.create(LedgerOrder(key, action.command_id, view.plan.trade_id, "entry", card.uid, side,
+                                              "stop", action.quantity, trigger, job=action.command_id))
+        expires = view.plan.entry_expires_at
+        self._notify("sent", row, until=None if expires is None else
+                     _utc(expires).astimezone(_MSK).strftime("%H:%M МСК"))
+        try:
+            stop_id = self._api.post_stop(card.uid, side, action.quantity, trigger, key,
+                                          expires_at=view.plan.entry_expires_at)
+        except OrderFailure as failure:
+            if failure.kind in ("unknown", "duplicate"):
+                # Повтора тем же ключом нет: стоп-заявку ищет опрос (решение 2, «потерянный ответ»).
+                log.warning("Стоп-вход %s: ответ брокера потерян (%s) — ищем у брокера",
+                            self._display(card.uid), failure.code)
+                row = self._ledger.update(key, state=UNKNOWN, reason=failure.code)
+                self._notify("unknown", row)
+                self._last_stop_poll = None
+            else:
+                log.warning("Стоп-вход %s отклонён: %s", self._display(card.uid), failure)
+                row = self._ledger.update(key, state=REJECTED, reason=failure.reason)
+            return self._entry_answer(action, row, now)
+        row = self._ledger.update(key, state=ACCEPTED, broker_order_id=stop_id)
+        self._order_outcome(True, "")
+        self._publish(Event.broker_event(EventType.ORDER_ACCEPTED, trade_id=row.trade_id,
+                                         instrument=self._display(row.instrument_uid), bar_time=now,
+                                         order_id=stop_id, status="ack", reason="accepted"))
+        return self._entry_answer(action, row, now)
+
+    def _submit_exit_limit(self, view: TradeView, action: CloseTrade, now: datetime) -> ExecutionEvent:
+        """Лимит выхода по цене команды рядом со стоп-заявкой (решение 4): ``ACK limit-waiting``."""
+        if LIMIT_EXIT not in self._features:
+            return self._outcome(action, now, ExecutionStatus.REJECT, "limit-exit-unsupported")
+        known = (view.exit_limit is not None and view.exit_limit.command_id == action.command_id) or \
+            action.command_id in view.retired_limits
+        if known:
+            return self._outcome(action, now, ExecutionStatus.ACK, "limit-waiting")
+        if view.position <= 0:
+            return self._outcome(action, now, ExecutionStatus.REJECT, "trade-not-open")
+        if self._card_for(view.plan.instrument_id) is None:
+            return self._outcome(action, now, ExecutionStatus.REJECT, "no-contract-card")
+        self._set_exit_limit(view, action)
+        self._ensure_exit_limit(view, now)
+        return self._outcome(action, now, ExecutionStatus.ACK, "limit-waiting")
+
+    @staticmethod
+    def _set_exit_limit(view: TradeView, action: CloseTrade) -> None:
+        """Новая команда лимита — текущая; прежняя снимается с причиной ``exit-limit-replaced``."""
+        current = view.exit_limit
+        if current is not None and current.command_id != action.command_id:
+            view.retired_limits[current.command_id] = "exit-limit-replaced"
+        view.limit_reasons[action.command_id] = action.reason
+        view.exit_limit = ExitLimit(action.command_id, action.limit_price, action.reason)
 
     def _entry_answer(self, action, row: LedgerOrder, now: datetime) -> ExecutionEvent:
         if row.state == REJECTED:
@@ -451,7 +559,8 @@ class LiveBroker(StopKeeping, BrokerPort):
             self._notify("unknown", row)
             return row
         reason = "rate-limited" if failure.kind == "rate_limited" else failure.reason
-        if failure.kind == "market_closed" and row.kind == "target":
+        if failure.kind == "market_closed" and (row.kind in BESIDE_STOP or (row.kind == "exit"
+                                                                          and row.order_type == "market")):
             self._closed_rejects.add(row.key)       # штатно: цель встанет после открытия, без тревоги
             return self._ledger.update(row.key, state=REJECTED, reason=reason)
         log.warning("Заявка %s %s отклонена: %s", row.kind, self._display(row.instrument_uid), failure)
@@ -459,6 +568,9 @@ class LiveBroker(StopKeeping, BrokerPort):
 
     def _request_cancel(self, row: LedgerOrder, now: datetime, *, notify: bool = False) -> None:
         if row.terminal:
+            return
+        if row.order_type == "stop":
+            self._cancel_entry_stop(row, notify=notify)
             return
         if row.state in (UNKNOWN, SENDING) or not row.broker_order_id:
             self._ledger.update(row.key, cancel_requested=1)  # снимется после поиска по ключу
@@ -476,6 +588,23 @@ class LiveBroker(StopKeeping, BrokerPort):
         row = self._ledger.update(row.key, state=CANCELLING, cancel_requested=1)
         if notify:
             self._notify("cancelling", row)
+
+    def _cancel_entry_stop(self, row: LedgerOrder, *, notify: bool = False) -> None:
+        """Снять стоп-заявку входа: успех — «снята»; сбой — «снимается», итог скажет опрос стоп-заявок."""
+        if row.state in (UNKNOWN, SENDING) or not row.broker_order_id:
+            self._ledger.update(row.key, cancel_requested=1)       # снимется, когда опрос её найдёт
+            return
+        try:
+            self._api.cancel_stop(row.broker_order_id)
+        except OrderFailure as failure:
+            log.warning("Снятие стоп-входа %s: %s — уточняем у брокера", self._display(row.instrument_uid),
+                        failure.kind)
+            self._ledger.update(row.key, state=CANCELLING, cancel_requested=1)
+            self._last_stop_poll = None
+            return
+        row = self._ledger.update(row.key, state=CANCELLED, cancel_requested=1)
+        if notify:
+            self._notify("cancelled", row)
 
     # --- отчёты брокера -----------------------------------------------------
     def ingest(self, report: OrderReport) -> bool:
@@ -592,7 +721,12 @@ class LiveBroker(StopKeeping, BrokerPort):
             return False
         if row.kind in ENTRY_KINDS:
             created = datetime.fromisoformat(row.created_at)
-            return view.cancel_command is None and now - created < timedelta(seconds=self._entry_ttl(view.plan.timeframe))
+            expires = view.plan.entry_expires_at
+            alive = _utc(now) < _utc(expires) if expires is not None else \
+                now - created < timedelta(seconds=self._entry_ttl(view.plan.timeframe))
+            return view.cancel_command is None and alive
+        if row.kind == "exit_limit":
+            return view.position > 0 and view.exit_limit is not None and view.exit_limit.command_id == row.command_id
         job = self._jobs.get(row.trade_id)
         return view.position > 0 and (row.kind == "target" or (job is not None and job.job_id == row.job))
 
@@ -610,6 +744,8 @@ class LiveBroker(StopKeeping, BrokerPort):
     def _synchronize(self, now: datetime, *, force: bool = False) -> None:
         due = force or self._last_sync is None or (now - self._last_sync).total_seconds() >= SYNC_EVERY_SECS
         for row in self._ledger.orders(live=True):
+            if row.order_type == "stop":
+                continue          # стоп-заявку входа читает опрос стоп-заявок (решение 2)
             stale_cancel = row.state == CANCELLING and (
                 now - datetime.fromisoformat(row.updated_at)).total_seconds() >= CANCEL_CONFIRM_SECS
             if row.state == UNKNOWN or row.key in self._sync or stale_cancel or due:
@@ -621,7 +757,7 @@ class LiveBroker(StopKeeping, BrokerPort):
         for key in list(self._sync):     # завершённые заявки с недостающими сделками
             self._sync.discard(key)
             row = self._ledger.get(key)
-            if row is not None:
+            if row is not None and row.order_type != "stop":
                 self._refresh(row, now)
         if due:
             self._last_sync = now
@@ -634,9 +770,10 @@ class LiveBroker(StopKeeping, BrokerPort):
     def _refresh(self, row: LedgerOrder, now: datetime) -> None:
         try:
             # Заявку, порождённую стоп-заявкой, брокер знает только по номеру: нашего ключа у неё нет.
-            report = self._api.order_state(row.instrument_uid, None if row.kind == "broker_stop" else row.key,
+            foreign = _generated(row)
+            report = self._api.order_state(row.instrument_uid, None if foreign else row.key,
                                            row.broker_order_id or None)
-            if report is not None and row.kind == "broker_stop":
+            if report is not None and foreign:
                 report = replace(report, key=row.key)
         except OrderFailure as failure:
             log.warning("Состояние заявки не прочитано: %s", failure.kind)
@@ -681,6 +818,7 @@ class LiveBroker(StopKeeping, BrokerPort):
                 self._pump(trade_id, now)
             for view in list(self._views.values()):
                 self._ensure_targets(view, now)
+                self._ensure_exit_limit(view, now)
 
     def track_bar(self, now: datetime, ohlc: Mapping[str, tuple], contracts=None, *, bar_times=None) -> None:
         """Закрытая минута ядра: последняя цена инструмента и условие стопа открытых сделок."""
@@ -724,20 +862,23 @@ class LiveBroker(StopKeeping, BrokerPort):
             for row in self._ledger.orders(trade_id=trade_id, live=True, kinds=EXIT_KINDS):
                 self._request_cancel(row, moment)
         self._jobs[trade_id] = job
-        for row in self._ledger.orders(trade_id=trade_id, live=True, kinds=("target",)):
+        for row in self._ledger.orders(trade_id=trade_id, live=True, kinds=BESIDE_STOP):
             self._request_cancel(row, moment)
 
     def _start_exit(self, view: TradeView, action, now: datetime, *, send: bool = True) -> None:
         trade_id = view.plan.trade_id
         quantity = None if isinstance(action, CloseTrade) else action.quantity
         job = ExitJob(action.command_id, trade_id, "exit", quantity, action.command_id,
-                      reference=getattr(action, "reference_price", None), reason=action.reason)
+                      reference=getattr(action, "reference_price", None), reason=action.reason,
+                      market=isinstance(action, CloseTrade) and action.order_type is ExitOrderType.MARKET)
         if any(j.job_id == job.job_id for j in (self._jobs.get(trade_id), *self._queued.get(trade_id, ())) if j):
             return
         if trade_id in self._jobs:
             self._queued.setdefault(trade_id, []).append(job)
             return
         self._jobs[trade_id] = job
+        for row in self._ledger.orders(trade_id=trade_id, live=True, kinds=("exit_limit",)):
+            self._request_cancel(row, now)       # лимит выхода снимается перед любым выходом (решение 4)
         if quantity is None:
             for row in self._ledger.orders(trade_id=trade_id, live=True, kinds=("target",)):
                 self._request_cancel(row, now)
@@ -778,7 +919,7 @@ class LiveBroker(StopKeeping, BrokerPort):
             return
         if job.retry_after is not None and now < job.retry_after:
             return
-        busy = sum(row.remaining for row in self._ledger.orders(trade_id=trade_id, live=True, kinds=("target",)))
+        busy = sum(row.remaining for row in self._ledger.orders(trade_id=trade_id, live=True, kinds=BESIDE_STOP))
         # Стоп у брокера и заявка выхода вместе не больше остатка (add-broker-protection, решение 3).
         lots = min(wanted, view.position - busy, view.position - self.stop_lots_live(trade_id))
         if lots <= 0:
@@ -787,7 +928,11 @@ class LiveBroker(StopKeeping, BrokerPort):
         if card is None:
             return
         attempt = job.attempt
-        if attempt > self._policy.attempts:
+        if job.market:
+            # Рыночный выход сразу (решение 3): без лимитов, перевыставлений и аварийной тревоги.
+            row = LedgerOrder(order_key(f"{job.job_id}:{attempt}"), job.job_id, trade_id, "exit", card.uid,
+                              view.exit_side, "market", lots, job=job.job_id)
+        elif attempt > self._policy.attempts:
             row = LedgerOrder(order_key(f"{job.job_id}:{attempt}"), job.job_id, trade_id, "emergency",
                               card.uid, view.exit_side, "market", lots, job=job.job_id)
             if not job.alarmed:
@@ -804,6 +949,11 @@ class LiveBroker(StopKeeping, BrokerPort):
                 self._notify("requoted", row, attempt=attempt)
         existing = self._ledger.get(row.key)
         row = existing if existing is not None else self._send(row, now)
+        if row.state == REJECTED and row.key in self._closed_rejects:
+            self._closed_rejects.discard(row.key)
+            job.retry_after = self._closed_retry(view.plan.instrument_id, row, now)
+            job.attempt += 1          # торги закрыты: повтор в начале окна торгов, без тревоги
+            return
         if row.state == REJECTED:
             job.retry_after = now + timedelta(seconds=self._policy.retry_secs)
             job.attempt += 1          # повтор — новым ключом
@@ -879,9 +1029,80 @@ class LiveBroker(StopKeeping, BrokerPort):
         wait = CLOSED_TARGET_RETRY if opens is None else \
             max(MINUTE, min(_utc_naive(opens) - _utc_naive(now) + CLOSED_TARGET_GRACE, CLOSED_TARGET_LONGEST))
         at = now + wait
-        log.info("Цель %s %s: торги закрыты, следующая попытка %s UTC", row.target_id,
+        what = {"target": f"Цель {row.target_id}", "exit_limit": "Лимит выхода"}.get(row.kind, "Выход по рынку")
+        log.info("%s %s: торги закрыты, следующая попытка %s UTC", what,
                  self._display(row.instrument_uid), f"{_utc_naive(at):%d.%m %H:%M:%S}")
         return at
+
+    def _ensure_exit_limit(self, view: TradeView, now: datetime) -> None:
+        """Лимит выхода сделки (решение 4): одна заявка ``exit_limit`` текущей команды на остаток минус цели.
+
+        Заявки прежних команд снимаются первыми; команда без живых заявок получает ``CANCEL`` с причиной замены
+        или закрытия сделки. Пока у сделки задание выхода или непроведённые исполнения, лимит не ставится.
+        """
+        trade_id = view.plan.trade_id
+        current = view.exit_limit
+        if current is None and not view.retired_limits:
+            return
+        if current is not None and view.position <= 0 and view.entry_quantity > 0 and not self._unsettled(trade_id):
+            view.retired_limits[current.command_id] = "trade-closed"
+            view.exit_limit = current = None
+        live = self._ledger.orders(trade_id=trade_id, live=True, kinds=("exit_limit",))
+        for row in live:
+            if (current is None or row.command_id != current.command_id) and row.state != CANCELLING:
+                self._request_cancel(row, now)
+        self._report_retired(view, now)
+        if current is None or view.position <= 0 or trade_id in self._jobs or view.average is None \
+                or self._unsettled(trade_id):
+            return
+        if any(row.command_id != current.command_id for row in live):
+            return            # ждём снятия заявки прежней команды: двух лимитов выхода у брокера не бывает
+        card = self._card_for(view.plan.instrument_id)
+        if card is None:
+            return
+        targets = sum(row.remaining for row in self._ledger.orders(trade_id=trade_id, live=True, kinds=("target",)))
+        wanted = view.position - targets
+        price = target_limit(card, current.price, view.exit_side)
+        mine = [row for row in live if row.command_id == current.command_id]
+        if mine:
+            row = mine[-1]
+            if row.state != CANCELLING and (row.remaining != wanted or row.price != price):
+                self._request_cancel(row, now)
+            return
+        if wanted <= 0:
+            return
+        mark = f"{trade_id}:exit-limit"
+        retry = self._target_retry.get(mark)
+        if retry is not None and now < retry:
+            return
+        number = sum(1 for row in self._ledger.orders(trade_id=trade_id, kinds=("exit_limit",))
+                     if row.command_id == current.command_id)
+        row = self._send(LedgerOrder(order_key(f"{current.command_id}:xl:{number}"), current.command_id, trade_id,
+                                     "exit_limit", card.uid, view.exit_side, "limit", wanted, price,
+                                     job=current.command_id), now)
+        if row.key in self._closed_rejects:
+            self._closed_rejects.discard(row.key)
+            self._target_retry[mark] = self._closed_retry(view.plan.instrument_id, row, now)
+        elif row.state == REJECTED:
+            self._target_retry[mark] = now + timedelta(seconds=self._policy.retry_secs)
+            if mark not in self._target_alarmed:
+                self._target_alarmed.add(mark)
+                self._notify("exit_rejected", row, reason=row.reason)
+        else:
+            self._target_retry.pop(mark, None)
+            self._target_alarmed.discard(mark)
+
+    def _report_retired(self, view: TradeView, now: datetime) -> None:
+        """``CANCEL`` прежним командам лимита, у которых не осталось живых заявок."""
+        for command_id, reason in list(view.retired_limits.items()):
+            if any(row.live and row.command_id == command_id
+                   for row in self._ledger.orders(trade_id=view.plan.trade_id, kinds=("exit_limit",))):
+                continue
+            view.retired_limits.pop(command_id)
+            event = self._outcome_ids(command_id, view.plan.trade_id, now, ExecutionStatus.CANCEL, reason)
+            if not self._journal_has(event.execution_id) and event.execution_id not in self._emitted:
+                self._emitted.add(event.execution_id)
+                self._events.append(event)
 
     def _unsettled(self, trade_id: str, job_id: str | None = None) -> bool:
         """Исполнения сделки ещё не учтены её представлением — объём выхода и целей по нему считать нельзя.
@@ -950,7 +1171,7 @@ class LiveBroker(StopKeeping, BrokerPort):
                 self._order_outcome(False, row.reason)          # поздний отказ брокера (стрим, поиск по ключу)
         else:
             status = ExecutionStatus.CANCEL
-            reason = row.reason if row.reason == "entry-undelivered" else (
+            reason = row.reason if row.reason in ("entry-undelivered", "entry-timeout") else (
                 view.cancel_reason if view is not None and view.cancel_reason else "broker-cancelled")
         return self._outcome_ids(row.command_id, row.trade_id, now, status, reason)
 
@@ -986,7 +1207,9 @@ class LiveBroker(StopKeeping, BrokerPort):
             self._applied[execution.execution_id] = (row.trade_id, {"position": execution.lots,
                                                                     "entry": execution.lots})
             status = ExecutionStatus.FILL if done >= row.lots else ExecutionStatus.PARTIAL
-            return ExecutionEvent(command_id=row.command_id, order_id=row.command_id, status=status, reason="limit-fill",
+            # Вход стоп-заявкой (порождённая заявка или рынок при пройденном уровне): ориентир — цена срабатывания.
+            reason = "stop-fill" if row.order_type == "market" else "limit-fill"
+            return ExecutionEvent(command_id=row.command_id, order_id=row.command_id, status=status, reason=reason,
                                   reference_price=row.price, reference_kind="signal", order_side=plan.side,
                                   slippage_source="broker", **common)
         removed = min(view.position, execution.lots)
@@ -1001,6 +1224,14 @@ class LiveBroker(StopKeeping, BrokerPort):
             return ExecutionEvent(command_id=command, order_id=command, status=ExecutionStatus.FILL,
                                   reason=f"tp:{row.target_id}",
                                   reference_price=None if target is None else target.price, reference_kind="target",
+                                  order_side=view.exit_side, slippage_source="broker", **common)
+        if row.kind == "exit_limit":
+            status = ExecutionStatus.FILL if view.position <= 0 else ExecutionStatus.PARTIAL
+            if view.position <= 0 and view.exit_limit is not None and view.exit_limit.command_id == row.command_id:
+                view.exit_limit = None        # лимит закрыл сделку сам: снимать его некому
+            return ExecutionEvent(command_id=row.command_id, order_id=row.command_id, status=status,
+                                  reason=view.limit_reasons.get(row.command_id, "limit-exit"),
+                                  reference_price=row.price, reference_kind="limit-exit",
                                   order_side=view.exit_side, slippage_source="broker", **common)
         job = self._jobs.get(row.trade_id)
         if job is not None and job.job_id == row.job:
@@ -1080,7 +1311,8 @@ class LiveBroker(StopKeeping, BrokerPort):
             pending = {self._ledger.get(e.key).instrument_uid for e in self._ledger.pending_executions()
                        if not self._journal_has(e.execution_id)}
             return pending | {row.instrument_uid for row in self._ledger.orders(live=True)
-                              if row.state in (SENDING, UNKNOWN, CANCELLING)} | self.stop_in_flight_uids(self._clock())
+                              if row.state in (SENDING, UNKNOWN, CANCELLING) or _generated(row)} \
+                | self.stop_in_flight_uids(self._clock())
 
     def last_closes(self) -> dict[str, Decimal]:
         """Закрытие последней минуты ядра по ключу инструмента контура (предохранитель дневного убытка)."""
@@ -1089,6 +1321,11 @@ class LiveBroker(StopKeeping, BrokerPort):
 
     def live_orders(self) -> list[LedgerOrder]:
         return self._ledger.orders(live=True)
+
+    def entry_stops(self) -> list[LedgerOrder]:
+        """Принятые стоп-заявки входа: в сверке они — стоп-заявки инструмента (решение 6)."""
+        return [row for row in self._ledger.orders(live=True, kinds=("entry",))
+                if row.order_type == "stop" and row.state in (ACCEPTED, CANCELLING)]
 
     def open_positions(self) -> dict[str, int]:
         """Знаковые лоты открытых сделок по UID брокера (сверщик)."""
@@ -1129,6 +1366,12 @@ class LiveBroker(StopKeeping, BrokerPort):
         return ExecutionEvent(execution_id=execution_id, order_id=command_id, command_id=command_id,
                               trade_id=trade_id, status=status, filled_quantity=0, price=None, fee=Decimal("0"),
                               timestamp=now, reason=reason, fee_source=FeeSource.UNKNOWN)
+
+
+def _generated(row: LedgerOrder) -> bool:
+    """Заявку породила стоп-заявка брокера: нашего ключа у брокера нет, её знают только по номеру."""
+    return row.kind == "broker_stop" or (row.kind in ENTRY_KINDS and row.order_type == "market"
+                                         and row.key != order_key(row.command_id))
 
 
 def _utc_naive(moment: datetime) -> datetime:

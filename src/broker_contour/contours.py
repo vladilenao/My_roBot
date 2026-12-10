@@ -18,6 +18,10 @@ SANDBOX = "sandbox"
 ACCOUNT = "account"        # вид «счёт»: брокерский счёт робота (add-account-contour)
 FINAM = "finam"            # «Счёт Финам» (add-finam-contour)
 TINVEST = "tinvest"        # брокер адаптера Т-Инвест
+# Умения заявок контура на брокере (add-broker-stop-entry-and-exits): вход стоп-заявкой и лимит выхода по цене команды.
+STOP_ENTRY = "stop_entry"
+LIMIT_EXIT = "limit_exit"
+ORDER_FEATURES = frozenset({STOP_ENTRY, LIMIT_EXIT})
 
 
 @dataclass(frozen=True)
@@ -36,6 +40,8 @@ class LiveContour:
     # Значения [contours.<номер>] по умолчанию, свои у контура: имена переменных бота и канала, orders.
     defaults: Mapping = field(default_factory=dict)
     name: str = ""              # название для человека в API и UI: «Счёт», «Счёт Финам», «Песочница»
+    # Умения заявок (add-broker-stop-entry-and-exits); рыночный выход сразу умеют все контуры.
+    order_features: frozenset = ORDER_FEATURES
 
 
 ACCOUNT_CONTOUR = LiveContour(
@@ -48,7 +54,10 @@ FINAM_CONTOUR = LiveContour(
     FINAM, ACCOUNT, FINAM, "finam-account", "СЧЁТ ФИНАМ", "FINAM_SECRET_TOKEN", "FINAM_ACCOUNT_ID",
     provider=FINAM, comparison=True, account_fees=True,
     defaults={"telegram_bot_env": "TELEGRAM_FINAM_BOT_TOKEN", "telegram_channel_env": "TELEGRAM_FINAM_CHANNEL_ID",
-              "orders": False}, name="Счёт Финам")
+              "orders": False}, name="Счёт Финам",
+    # Стоп-вход и лимит выхода у Финама есть в адаптере, но не проверены на счёте (песочницы нет): до проверки
+    # владелицей — отказ состава (add-broker-stop-entry-and-exits, вопрос 4).
+    order_features=frozenset())
 SANDBOX_CONTOUR = LiveContour(
     SANDBOX, SANDBOX, SANDBOX, "tinvest-sandbox", "ПЕСОЧНИЦА", "TINKOFF_SANDBOX_TOKEN",
     defaults={"telegram_bot_env": "TELEGRAM_ACCOUNT_BOT_TOKEN", "telegram_channel_env": "TELEGRAM_SANDBOX_CHANNEL_ID",
@@ -57,6 +66,12 @@ SANDBOX_CONTOUR = LiveContour(
 # Порядок — порядок подъёма при старте ядра: «Счёт», «Счёт Финам», затем песочница.
 LIVE_CONTOURS: tuple[LiveContour, ...] = (ACCOUNT_CONTOUR, FINAM_CONTOUR, SANDBOX_CONTOUR)
 CONTOUR_TITLES = {contour.contour_id: contour.title for contour in LIVE_CONTOURS}
+
+
+def order_features(contour_id: str | None) -> frozenset:
+    """Умения заявок контура на брокере; неизвестный контур — никаких."""
+    contour = live_contour(contour_id) if contour_id else None
+    return frozenset() if contour is None else contour.order_features
 
 
 def live_contour(contour_id: str) -> LiveContour | None:

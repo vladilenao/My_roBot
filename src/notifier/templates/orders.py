@@ -10,7 +10,7 @@ from decimal import Decimal
 from src.events.types import EventType
 
 ORDER_KINDS = {"entry": "вход", "add": "добор", "target": "цель", "stop": "стоп", "exit": "выход",
-               "emergency": "аварийный выход", "broker_stop": "стоп у брокера"}
+               "emergency": "аварийный выход", "broker_stop": "стоп у брокера", "exit_limit": "лимит выхода"}
 # Почему стоп-заявка пересоздана (add-broker-protection).
 STOP_REASONS = {"entry": "вход", "add": "добор", "target": "цель", "reduce": "сокращение", "move": "перенос",
                 "restart": "рестарт", "replace": "пересоздание"}
@@ -43,8 +43,21 @@ def order_line(event) -> str:
     at = f" {_price(event.get('price'))}" if event.get("price") is not None else ""
     reason = f": {event.get('reason')}" if event.get("reason") else ""
     if kind == "sent":
+        if event.get("order_type") == "stop":
+            until = f" до {event.get('until')}" if event.get("until") else ""
+            return f"вход стоп-заявкой{at}{lots}{until}"
         how = "по рынку" if event.get("order_type") == "market" else f"лимит{at}"
         return f"отправлено в Т-Инвест: {what}, {how}{lots}"
+    if kind == "entry_level_passed":
+        last = f" (цена {_price(event.get('last'))})" if event.get("last") is not None else ""
+        return f"уровень входа{at} уже пройден{last} — вход по рынку{lots}"
+    if kind == "entry_stop_triggered":
+        exchange = event.get("exchange_order")
+        return "вход стоп-заявкой сработал" + (f", заявка …{str(exchange)[-4:]}" if exchange else "")
+    if kind == "entry_stop_expired":
+        return f"стоп-заявка входа{at} истекла у брокера"
+    if kind == "cancelled":
+        return f"снято: {what}{number}"
     if kind == "unknown":
         return f"ответ брокера потерян ({what}), ищем заявку по ключу"
     if kind == "found":

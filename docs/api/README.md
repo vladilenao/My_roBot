@@ -576,12 +576,15 @@ false`.
 - Справочник частей: у каждого выхода `needs` и `parameters` (у прежних типов
   — пустые списки); в схемах параметров новые типы `boolean` и `labels`
   (список меток кластерного бара из `choices`).
-- Состав контура на брокере не принимает привязку с профилем `cluster_exits`
-  (`422 BINDINGS_REJECTED`, «Кластерный выход на брокере пока не
-  поддерживается»).
+- Состав контура на брокере принимает привязки `cluster_reversal` и `cluster_exits`
+  по умениям контура (КБ7б, add-broker-stop-entry-and-exits): песочница и «Счёт» —
+  да; «Счёт Финам» — `422 BINDINGS_REJECTED` с причинами «Вход стоп-заявкой на
+  контуре «Счёт Финам» пока не поддерживается.» и «Лимит выхода по RSI на контуре
+  «Счёт Финам» пока не поддерживается.».
 - Новые коды причин в сделках и исполнениях: `cluster-label-exit`,
   `rsi-overbought-exit`, `rsi-oversold-exit` (вид выхода `signal`),
-  `exit-limit-replaced`, `limit-exit-unsupported`.
+  `exit-limit-replaced`, `limit-exit-unsupported`, `stop-entry-unsupported`,
+  `stop-fill` (исполнение входа стоп-заявкой).
 
 ## Форматы
 

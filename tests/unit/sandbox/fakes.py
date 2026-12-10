@@ -45,6 +45,7 @@ class FakeBroker:
     repeat_stop_key: str = "error"  # same | new | error — повтор ключа стоп-заявки
     stop_price_rub: bool = False  # GetStopOrders отдаёт стоп-цену в рублях за контракт (шаг 0.001 = 7.9 ₽)
     cancel_executed_stop: str = "error"  # error | ok — снятие исполненной стоп-заявки
+    clock: object = None  # Callable[[], datetime] — срок стоп-заявок GOOD_TILL_DATE (разведка стоп-входа)
     margin_works: bool = True
     fail_operations: bool = False
     fee_operation: str = "linked"  # linked | unlinked | none — «комиссия брокера» к операции сделки
@@ -251,7 +252,8 @@ class _Api:
 
     # stop orders
     def stop_orders__post_stop_order(self, *, instrument_id="", quantity=0, stop_price=None, direction=None,
-                                     account_id="", expiration_type=None, stop_order_type=None, order_id=""):
+                                     account_id="", expiration_type=None, stop_order_type=None, order_id="",
+                                     expire_date=None):
         if order_id and order_id in self.b.stop_keys:
             if self.b.repeat_stop_key == "error":
                 raise RequestError(StatusCode.INVALID_ARGUMENT, "30057", SimpleNamespace(message="Дубль ключа"))
@@ -264,12 +266,20 @@ class _Api:
                            stop_price=money(shown), status=s.StopOrderStatusOption.STOP_ORDER_STATUS_ACTIVE,
                            exchange_order_id="")
         stop.level = level  # для срабатывания фейка: цена в пунктах
+        if expire_date is not None:
+            stop.expiration_time = expire_date
         self.b.stops[stop.stop_order_id] = stop
         if order_id:
             self.b.stop_keys[order_id] = stop.stop_order_id
         return s.PostStopOrderResponse(stop_order_id=stop.stop_order_id, order_request_id=order_id)
 
     def stop_orders__get_stop_orders(self, account_id="", status=None, from_=None, to=None):
+        now = self.b.clock() if self.b.clock is not None else None
+        for stop in self.b.stops.values():      # срок GOOD_TILL_DATE (add-broker-stop-entry-and-exits)
+            expires = getattr(stop, "expiration_time", None)
+            if now is not None and isinstance(expires, datetime) and now >= expires \
+                    and stop.status == s.StopOrderStatusOption.STOP_ORDER_STATUS_ACTIVE:
+                stop.status = s.StopOrderStatusOption.STOP_ORDER_STATUS_EXPIRED
         items = list(self.b.stops.values())
         if status == s.StopOrderStatusOption.STOP_ORDER_STATUS_ACTIVE:
             items = [i for i in items if i.status == s.StopOrderStatusOption.STOP_ORDER_STATUS_ACTIVE]
@@ -292,11 +302,14 @@ class _Api:
         price = self.b.last_price()
         if self.b.executes_stops:
             for stop in self.b.stops.values():
+                level = getattr(stop, "level", money_to_decimal(stop.stop_price))
+                buy = stop.direction == s.StopOrderDirection.STOP_ORDER_DIRECTION_BUY
                 if stop.status == s.StopOrderStatusOption.STOP_ORDER_STATUS_ACTIVE \
-                        and price <= getattr(stop, "level", money_to_decimal(stop.stop_price)):
+                        and (price >= level if buy else price <= level):
                     stop.status = s.StopOrderStatusOption.STOP_ORDER_STATUS_EXECUTED
                     order = self.b.fill(stop.instrument_uid, stop.lots_requested,
-                                        s.OrderDirection.ORDER_DIRECTION_SELL, "")
+                                        s.OrderDirection.ORDER_DIRECTION_BUY if buy
+                                        else s.OrderDirection.ORDER_DIRECTION_SELL, "")
                     stop.exchange_order_id = order.order_id
         return s.GetLastPricesResponse(last_prices=[s.LastPrice(price=quote(price), instrument_uid=instrument_id[0])])
 

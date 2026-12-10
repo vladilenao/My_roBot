@@ -175,17 +175,22 @@ def test_manager_submits_stop_entry_with_trigger(tmp_path):
         assert storage.load_trade("trade").state.quantity == 2
 
 
-def test_broker_contour_refuses_stop_entry_composition():
-    from src.broker_contour.bindings import STOP_ENTRY_REFUSAL, unknown_bindings
+def test_stop_entry_composition_follows_contour_features():
+    """КБ7б: стоп-вход принимают контуры с умением ``stop_entry`` (Т-Инвест), «Счёт Финам» — отказ с названием."""
+    from src.broker_contour.bindings import stop_entry_refusal, unknown_bindings
 
     catalog = {"si-cluster": {"id": "si-cluster", "strategy": "cluster_reversal"},
                "si-ma": {"id": "si-ma", "strategy": "ma_cloud_rsi_macd"}}
-    assert unknown_bindings(["si-cluster", "si-ma"], catalog) == [("si-cluster", STOP_ENTRY_REFUSAL)]
+    assert unknown_bindings(["si-cluster", "si-ma"], catalog, "sandbox") == []
+    assert unknown_bindings(["si-cluster", "si-ma"], catalog, "account") == []
+    assert unknown_bindings(["si-cluster", "si-ma"], catalog, "finam") == [
+        ("si-cluster", stop_entry_refusal("Счёт Финам"))]
+    assert stop_entry_refusal("Счёт Финам") == "Вход стоп-заявкой на контуре «Счёт Финам» пока не поддерживается."
 
 
-def test_broker_contour_refuses_cluster_exits_composition():
-    """Кластерный выход на брокере — этап КБ7б (add-cluster-exits-profile)."""
-    from src.broker_contour.bindings import CLUSTER_EXIT_REFUSAL, unknown_bindings
+def test_cluster_exits_composition_follows_contour_features():
+    """КБ7б: профиль ``cluster_exits`` (лимит выхода) — только на контуре с умением ``limit_exit``."""
+    from src.broker_contour.bindings import limit_exit_refusal, unknown_bindings
 
     class Cards(dict):
         def management_type(self, name):
@@ -193,6 +198,8 @@ def test_broker_contour_refuses_cluster_exits_composition():
 
     catalog = Cards({"si-ma": {"id": "si-ma", "strategy": "ma_cloud_rsi_macd", "management": "cluster_soft"},
                      "si-levels": {"id": "si-levels", "strategy": "ma_cloud_rsi_macd", "management": "levels_rr"}})
-    assert unknown_bindings(["si-ma", "si-levels"], catalog) == [("si-ma", CLUSTER_EXIT_REFUSAL)]
+    assert unknown_bindings(["si-ma", "si-levels"], catalog, "sandbox") == []
+    assert unknown_bindings(["si-ma", "si-levels"], catalog, "finam") == [("si-ma", limit_exit_refusal("Счёт Финам"))]
     plain = {"si-x": {"id": "si-x", "strategy": "ma_cloud_rsi_macd", "management": "cluster_exits"}}
-    assert unknown_bindings(["si-x"], plain) == [("si-x", CLUSTER_EXIT_REFUSAL)]
+    assert unknown_bindings(["si-x"], plain, "finam") == [("si-x", limit_exit_refusal("Счёт Финам"))]
+    assert unknown_bindings(["si-x"], plain, "account") == []

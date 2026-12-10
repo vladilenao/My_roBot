@@ -383,3 +383,40 @@ def test_secrets_not_in_logs_and_failures(h, caplog):
     for secret in (SECRET, ACCOUNT_ID, *h.fake.issued):
         assert secret not in text
     assert answer.reason == "broker:145"
+
+
+# --- стоп-вход у Финама (add-broker-stop-entry-and-exits) ---------------------------------
+
+def test_stop_entry_at_finam_is_day_stop_and_triggers_entry(h):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from src.broker_contour.orders import TRIGGERED
+    from tests.unit.broker_contour.fake_api import NOW
+
+    plan = replace(_plan(TRADE), targets=(), entry_order_type=EntryOrderType.STOP,
+                   entry_expires_at=NOW + timedelta(minutes=20))
+    h.broker.register_trade(plan)
+    action = OpenTrade(f"{TRADE}:entry", TRADE, 0, "signal", 2, EntryOrderType.STOP, trigger_price=D("2.860"))
+    answer = h.broker.submit(action, h.clock())
+    assert answer.status is ExecutionStatus.ACK
+    [stop] = h.exchange.placed(T.ORDER_TYPE_STOP)
+    assert (stop.stop_condition, stop.valid_before, stop.side) == (
+        orders_pb2.STOP_CONDITION_LAST_UP, orders_pb2.VALID_BEFORE_END_OF_DAY, orders.SIDES["BUY"])
+    assert (D(stop.quantity.value), D(stop.stop_price.value)) == (2, D("2.860"))
+    assert stop.client_order_id == orders.client_key(order_key(action.command_id))
+    number = h.exchange.number_of(order_key(action.command_id))
+    h.clock.advance(3)
+    h.broker.ingest(h.report(h.exchange.trigger(number, "2.861")))   # порождённая — чужая до опроса
+    h.service()
+    h.service(3)
+    assert h.ledger.get(order_key(action.command_id)).state == TRIGGERED
+    events = h.drain()
+    assert [(e.status, e.filled_quantity, e.price, e.reason) for e in events] == [
+        (ExecutionStatus.FILL, 2, D("2.861"), "stop-fill")]
+
+
+def test_protective_stop_at_finam_stays_good_till_cancel(h):
+    h.filled()
+    [stop] = h.exchange.placed(T.ORDER_TYPE_STOP)
+    assert stop.valid_before == orders_pb2.VALID_BEFORE_GOOD_TILL_CANCEL

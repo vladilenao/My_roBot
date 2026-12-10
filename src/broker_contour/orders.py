@@ -24,9 +24,12 @@ KEY_NAMESPACE = uuid.UUID("6f1d3c0e-5a8b-4c2e-9d7f-3b1a2c4d5e6f")
 
 SENDING, ACCEPTED, PARTIAL, FILLED = "sending", "accepted", "partial", "filled"
 REJECTED, CANCELLING, CANCELLED, UNKNOWN = "rejected", "cancelling", "cancelled", "unknown"
-TERMINAL = frozenset({FILLED, REJECTED, CANCELLED})
+# Стоп-заявка входа сработала (add-broker-stop-entry-and-exits): её жизнь кончилась, исполнения — у порождённой заявки.
+TRIGGERED = "triggered"
+TERMINAL = frozenset({FILLED, REJECTED, CANCELLED, TRIGGERED})
 IN_FLIGHT = frozenset({SENDING, UNKNOWN, CANCELLING})
-KINDS = ("entry", "add", "target", "stop", "exit", "emergency", "broker_stop")
+# ``exit_limit`` — лимит выхода по цене команды (CloseTrade способом limit, add-broker-stop-entry-and-exits).
+KINDS = ("entry", "add", "target", "stop", "exit", "emergency", "broker_stop", "exit_limit")
 SUPERSEDED = 2                  # ``consumed`` перекрытого исполнения
 REFUSED = 3                     # ``consumed`` исполнения, которое журнал сделок не принял
 
@@ -48,7 +51,7 @@ class LedgerOrder:
     kind: str
     instrument_uid: str
     side: str
-    order_type: str                 # limit · market
+    order_type: str                 # limit · market · stop (стоп-заявка входа, номер брокера — номер стоп-заявки)
     lots: int
     price: Decimal | None = None    # пункты
     state: str = SENDING

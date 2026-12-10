@@ -826,17 +826,33 @@ def test_api_max_lots_takes_larger_of_cash_and_margin_for_side():
     assert request.price.units == 92 and request.price.nano == 850000000
 
 
-def test_limit_close_is_refused_and_market_close_is_an_exit_job(tmp_path):
-    """Лимитное закрытие на брокере — этап КБ7б (add-cluster-exits-profile): отказ без заявки, стоп остаётся."""
-    from src.trade_management.actions import ExitOrderType
 
-    h = Harness(tmp_path)
-    h.filled()
-    posted = len(h.api.posts("limit"))
-    limit = CloseTrade("rsi", "trade-ng-1", 1, "rsi-overbought-exit", order_type=ExitOrderType.LIMIT,
-                       limit_price=D("2.9"))
-    answer = h.broker.submit(limit, h.clock())
-    assert (answer.status, answer.reason) == (ExecutionStatus.REJECT, "limit-exit-unsupported")
-    assert len(h.api.posts("limit")) == posted and h.broker.trade_state("trade-ng-1").position == 2
-    market = CloseTrade("cluster", "trade-ng-1", 1, "cluster-label-exit", order_type=ExitOrderType.MARKET)
-    assert h.broker.submit(market, h.clock()).reason == "exit-accepted"
+def test_api_post_stop_with_expiry_is_good_till_date():
+    """Стоп-вход (add-broker-stop-entry-and-exits): ``GOOD_TILL_DATE`` со сроком; без срока — «до отмены»."""
+    from t_tech.invest import schemas as s
+
+    from src.broker_contour.tinvest.api import TInvestApi
+
+    class Gateway:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, method, **kwargs):
+            self.calls.append((method, kwargs))
+            return SimpleNamespace(stop_order_id="stop-1")
+
+    from types import SimpleNamespace
+
+    gateway = Gateway()
+    api = TInvestApi(gateway, "acc-0000")
+    expires = NOW + timedelta(minutes=20)
+    assert api.post_stop("uid-si", "BUY", 2, D("102.0"), "key-1", expires_at=expires) == "stop-1"
+    method, kwargs = gateway.calls[0]
+    assert method == "stop_orders.post_stop_order"
+    assert kwargs["expiration_type"] is s.StopOrderExpirationType.STOP_ORDER_EXPIRATION_TYPE_GOOD_TILL_DATE
+    assert kwargs["expire_date"] == expires and kwargs["direction"] is s.StopOrderDirection.STOP_ORDER_DIRECTION_BUY
+    assert kwargs["stop_order_type"] is s.StopOrderType.STOP_ORDER_TYPE_STOP_LOSS
+    api.post_stop("uid-si", "SELL", 2, D("99.0"), "key-2")
+    _, kwargs = gateway.calls[1]
+    assert kwargs["expiration_type"] is s.StopOrderExpirationType.STOP_ORDER_EXPIRATION_TYPE_GOOD_TILL_CANCEL
+    assert "expire_date" not in kwargs

@@ -309,15 +309,23 @@ class TInvestApi:
         return report_from_state(state)
 
     # --- стоп-заявки (add-broker-protection) ---------------------------------
-    def post_stop(self, uid: str, side: str, lots: int, stop_price: Decimal, key: str) -> str:
-        """``STOP_LOSS`` «до отмены» на сторону выхода; стоп-цена в пунктах. Ответ — номер стоп-заявки."""
+    def post_stop(self, uid: str, side: str, lots: int, stop_price: Decimal, key: str,
+                  expires_at: datetime | None = None) -> str:
+        """``STOP_LOSS`` на сторону ``side``; стоп-цена в пунктах. Ответ — номер стоп-заявки.
+
+        Без срока — «до отмены» (защитный стоп); со сроком — ``GOOD_TILL_DATE`` (стоп-вход,
+        add-broker-stop-entry-and-exits): покупка срабатывает на росте до стоп-цены, продажа — на падении.
+        """
         from t_tech.invest.utils import decimal_to_quotation
 
+        expiry = {"expiration_type": s.StopOrderExpirationType.STOP_ORDER_EXPIRATION_TYPE_GOOD_TILL_CANCEL}
+        if expires_at is not None:
+            expiry = {"expiration_type": s.StopOrderExpirationType.STOP_ORDER_EXPIRATION_TYPE_GOOD_TILL_DATE,
+                      "expire_date": expires_at}
         response = self._call(
             "stop_orders.post_stop_order", instrument_id=uid, quantity=lots,
             stop_price=decimal_to_quotation(stop_price), direction=_STOP_DIRECTION[side], account_id=self._account,
-            expiration_type=s.StopOrderExpirationType.STOP_ORDER_EXPIRATION_TYPE_GOOD_TILL_CANCEL,
-            stop_order_type=s.StopOrderType.STOP_ORDER_TYPE_STOP_LOSS, order_id=key)
+            stop_order_type=s.StopOrderType.STOP_ORDER_TYPE_STOP_LOSS, order_id=key, **expiry)
         return response.stop_order_id
 
     def cancel_stop(self, stop_order_id: str) -> None:
