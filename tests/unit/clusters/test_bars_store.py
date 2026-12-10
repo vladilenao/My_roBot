@@ -151,3 +151,31 @@ def test_consumer_maintenance_runs_hourly(tmp_path):
     assert consumer.maintain() is True
     assert consumer.maintain() is False
     assert calls == [1]
+
+
+# ── SPEC-0019: бары фьючерсов по конкретным контрактам (ClusterSource 1.2.0) ──
+def _contract(secid, uid, *, instrument=None, revision="preliminary", label="DU1", open_time=T0):
+    return record(bar_dict(open_time=open_time, secid=secid, uid=uid, revision=revision, label=label,
+                           instrument=instrument or secid))
+
+
+def test_one_row_per_uid_whatever_the_storage_ticker(tmp_path):
+    """Бар контракта из непрерывного ряда (до SPEC-0019) и из хранилища контракта — один бар робота."""
+    store = _store(tmp_path)
+    old = _contract("SiH7", "uid-sih7", instrument="Si_CONTINUOUS")
+    new = _contract("SiH7", "uid-sih7")
+    assert old["event_id"] != new["event_id"]
+    assert store.write([("1-0", old), ("2-0", new)]) == 1
+    assert store.write([("3-0", _contract("SiH7", "uid-sih7", revision="final"))]) == 1
+    assert store.count() == 2
+
+
+def test_contract_bars_by_uid_not_by_ticker(tmp_path):
+    """Робот на SiH7 и прогрев SiM7 в окне ролла: у каждого контракта свои бары по своему uid."""
+    store = _store(tmp_path)
+    store.write([("1-0", _contract("SiH7", "uid-sih7", label="DU1")),
+                 ("2-0", _contract("SiM7", "uid-sim7", label="SD2"))])
+    near = _select(store, uid="uid-sih7", secid="SiH7")
+    following = _select(store, uid="uid-sim7", secid="SiM7")
+    assert (near[T0][0].label, near[T0][1]) == ("DU1", "uid")
+    assert (following[T0][0].label, following[T0][0].source_ticker) == ("SD2", "SiM7")

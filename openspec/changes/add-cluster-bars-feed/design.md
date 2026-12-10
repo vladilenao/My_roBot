@@ -1,6 +1,7 @@
 ## Context
 
 - **Источник в реальном времени** — SPEC-0018 ClusterSource (согласована 10.12, код в `claude/spec-0018-cluster-bars-stream-8c56db`, поток выключен флагом `bars.stream.enabled`). Redis Stream `cluster.bars`, конверт `cluster.events` (`category = event_type = cluster_bar`), плоские поля `ticker`, `secid`, `uid` (нет поля — `uid` неизвестен), `timeframe`, `open_time`, `revision`, `classifier_version`, `timestamp` (закрытие бара), `published_at` и поле `bar` — JSON объекта `ClusterBar` (OpenAPI `cluster-source-read` 1.1.0, вместе с `_links`). `event_id` детерминирован: sha256 от ключа бара, ревизии и версии классификатора. На бар — не больше одной записи каждой ревизии; `preliminary` — через 3–15 с после закрытия (цель p95 ≤ 10 с), `final` — через ~17–18 мин; бар, уже `final` к первой сборке (догон после простоя), получает только `final`; `preliminary` может прийти после `final` при догоне. Таймфреймы — `bars.timeframes` (`5m`, `15m`, `1h`; `1m` допустим контрактом). Бар без сделок не публикуется (как у свечей брокера); бар без `secid` не публикуется. Поток хранится 7 суток. Объём — ≈ 32 тыс. записей в сутки (56 инструментов × 3 ТФ × 2 ревизии).
+- **Бары конкретных контрактов** — SPEC-0019 ClusterSource (Т-1, согласована 10.12, ветка `claude/spec-0019-contract-bars-24606e`, контракт 1.2.0, не слита). Фьючерс с хранилищами контрактов публикуется в `cluster.bars` **только из хранилищ контрактов**: `ticker` = `instrument` = `secid` = код контракта (`SiH7`), `uid` — UID этого контракта (сохраняется и у истёкших); `Si_CONTINUOUS` в поток больше не попадает, на один `uid` — одна запись ревизии (G-4). Хранилище контракта ведёт бары весь срок, пока контракт среди ближайших, поэтому бары есть у контракта робота и в окне ролла, и у следующего контракта для прогрева. Эмулятор (КБ4) импортирует ключи контрактов, робот спрашивает `GET /api/v1/cluster-bars?instrument_id=<uid контракта>`. Акции — как в SPEC-0018. Дни до 08.08.2026 — вне SPEC-0019.
 - **Источник в истории** — эмулятор, КБ4 (`claude/cluster-bars-import-91b3f4`, `docs/cluster-bars-import-design.md`): `GET /api/v1/cluster-bars?instrument_id=<uid>&interval&classifier_version&from&to&snapshot_generation&limit&cursor` — бары `ClusterBar` без `_links` по возрастанию `open_time`, постранично; `GET /api/v1/cluster-bars/coverage` — `imported` (окна импорта), `first_bar`, `last_bar`, `count`, `final_through`, `preliminary`, `quality_not_ok`, `labels_none`, `trading_days`; `classifier_version` обязателен, версии не смешиваются. `POST /api/v1/market-import/sync` получил объект `cluster_bars` (`enabled`, `synchronized`, пары); недоступный ClusterSource синхронизацию не проваливает.
 - **Образец у робота** — кластерный фильтр (`cluster-filter`): `ClusterEventsConsumer` (группа, сначала свои pending, `XACK` после записи, пересоздание пропавшей группы, растущая пауза до 60 с), `ClusterEventStore` (`cluster-events.sqlite3`, WAL, соединение на вызов, режим только чтения для процесса контура). Читатель Redis — ядро (`LiveCore.start_clusters`), контур открывает файл ядра только на чтение (`FeedMarketServices.cluster_gate`). История сейчас копирует боевое хранилище событий и догружает поток из **живого** Redis — для баров так нельзя (спецификация, разд. 6).
 - **Где контур берёт данные** — порт `MarketServices` (`src/assembly/services.py`): ядро (`LiveCore`), процесс контура (`FeedMarketServices`), история (`HistoricalMarketServices`). Фильтры получают свои поставщики при сборке контура (`HtfFrameProvider` → `install_filters`).
@@ -16,7 +17,7 @@
 - проверка справочником, что ClusterSource строит бары для инструмента и ТФ привязки, — КБ6;
 - показ баров в API робота и UI (ресурс, блок в `GET /api/v1/core`, поле `needs` в справочнике частей) — по решению владелицы (открытый вопрос 2);
 - перевод кластерного фильтра `clusters-v1` в истории на эмулятор — он по-прежнему догружает `cluster.events` из живого Redis (открытый вопрос 4);
-- бары конкретных контрактов в дни ролла (Т-1 ClusterSource).
+- склейка баров нескольких контрактов в один ряд — цепочку строит робот по своим контрактам, бары берутся по `uid` каждого.
 
 ## Decisions
 
@@ -33,9 +34,10 @@
 ```text
 cluster_bar_revisions        — одна строка на ревизию бара, только добавление и чистка по сроку
   event_id            TEXT PRIMARY KEY      ключ идемпотентности (SPEC-0018 G-4)
-  secid               TEXT NOT NULL         тикер биржи дня бара
+  bar_key             TEXT NOT NULL         ключ инструмента у робота: 'uid:<uid>', без uid — 'secid:<secid>'
+  secid               TEXT NOT NULL         тикер биржи дня бара (у фьючерса — код контракта)
   uid                 TEXT NULL             instrument_uid; NULL — ClusterSource его не знает
-  source_ticker       TEXT NOT NULL         ключ хранения ClusterSource (SBER, Si_CONTINUOUS)
+  source_ticker       TEXT NOT NULL         ключ хранения ClusterSource (SBER, SiH7; до SPEC-0019 — Si_CONTINUOUS); только для справки
   timeframe           TEXT NOT NULL
   open_time           TEXT NOT NULL         UTC 'YYYY-MM-DDTHH:MM:SS.ffffffZ'
   classifier_version  TEXT NOT NULL
@@ -46,7 +48,7 @@ cluster_bar_revisions        — одна строка на ревизию ба�
   open, high, low, close, volume, delta, level_step,
   poc_price, poc_body_pos, poc_bar_pos, delta_effect, delta_peak_pos  — колонки ClusterBar
   quality_reasons     TEXT NOT NULL         JSON-массив
-  UNIQUE (secid, timeframe, open_time, classifier_version, revision)
+  UNIQUE (bar_key, timeframe, open_time, classifier_version, revision)
   INDEX (uid, timeframe, open_time), INDEX (secid, timeframe, open_time), INDEX (open_time)
 consumer_state (key, value)  — last_stream_id, last_read_at, last_pruned_at
 ```
@@ -55,7 +57,7 @@ consumer_state (key, value)  — last_stream_id, last_read_at, last_pruned_at
 
 ### 2. Ревизии: обе хранятся, чтение — лучшая известная к моменту
 
-Ключ бара у робота — `(uid, иначе secid) + timeframe + open_time + classifier_version` (контракт AsyncAPI). В базе ключ строки — `secid + … + revision`: `secid` есть у каждой записи (бар без `secid` ClusterSource не публикует), и за срок хранения `secid → uid` однозначен; `uid` — отдельная колонка с индексом для поиска.
+Ключ бара у робота — `(uid, иначе secid) + timeframe + open_time + classifier_version` (контракт AsyncAPI 1.2.0, SPEC-0019 G-4). В базе ключ строки — `bar_key + timeframe + open_time + classifier_version + revision`, где `bar_key` — `uid`, а у бара без `uid` — `secid`. Ключ хранения ClusterSource (`ticker`) в ключ **не входит** и бары по нему не фильтруются: у фьючерса он с SPEC-0019 — код контракта (`SiH7`), раньше был `Si_CONTINUOUS`; запись того же контракта из старого непрерывного ряда и из хранилища контракта (другой `event_id`) — один бар, вторая отбрасывается по уникальности. `uid` и `secid` — колонки с индексами для поиска.
 
 - `preliminary` и `final` одного бара — **две строки**. `final` не перезаписывает `preliminary`: решение, принятое по `preliminary`, остаётся объяснимым — в трассе КБ6 записываются `event_id`, ревизия и метка бара, и строку с этим `event_id` можно прочесть и после прихода `final`.
 - Чтение берёт `final`, если она есть, иначе `preliminary`. С параметром `as_of` — только строки с `received_at ≤ as_of`: «что контур мог видеть в тот момент» (для разбора решений и тестов).
@@ -197,7 +199,7 @@ class ClusterBarsView(Protocol):
 - **Колонки `cluster_*` в кадре** — новая договорённость для стратегий, а не только порт. Плюс — чистая стратегия и снапшоты; минус — бар доступен стратегии только по свечам окна. Для КБ6 хватает (серия и проторговка — внутри окна расчёта); профилю выхода КБ7 нужен свой крючок.
 - **Отложенный расчёт пары до 20 с.** Сигнал по такой привязке появляется на 3–15 с позже закрытия свечи; это заложено спецификацией (`cluster_bar_wait_secs`). Других пар задержка не касается.
 - **Live видит `preliminary`, история — `final`.** Расхождение эмуляции и истории по одним дням ожидаемо и измеряется в КБ9, не устраняется (спецификация, разд. 6).
-- **Ролл фьючерсов (Т-1).** ClusterSource ведёт непрерывный ряд и роллится по объёму, робот — за 2 суток до экспирации; в дни расхождения у контракта робота баров нет: в живом — `missing`, в истории — предупреждение эмулятора, предпроверка видит это только как меньший `count`.
+- **Ролл фьючерсов (Т-1).** Закрывается SPEC-0019: бары идут по контрактам, у контракта робота они есть и в окне ролла, у следующего — для прогрева. Пока SPEC-0019 не слита и не включена, ClusterSource ведёт непрерывный ряд, и в дни расхождения ролла у контракта робота баров нет (`missing` в живом, меньший `count` в предпроверке). Условие SPEC-0019 — опережение ролла робота (`contract_expiry_block_days`) короче цикла контракта (BR/NG ≈ 28 дней); дни до 08.08.2026 — без баров контрактов.
 - **Объём базы ядра** ≈ 110 МБ на 14 суток при 56 инструментах ClusterSource; бары хранятся по всем инструментам потока, а не только нужным привязкам — фильтр по потребностям сломался бы при добавлении привязки на ходу (прошлое из потока уже не вернуть).
 
 ## Migration Plan

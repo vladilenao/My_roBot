@@ -26,8 +26,10 @@
 `revision` (`preliminary` / `final`), `published_at`, `received_at`,
 `quality_reasons` (JSON) и поля `ClusterBar` колонками (`label`, `kind`,
 `direction`, `grade`, `super`, `gap_levels`, `delta`, `poc_*`, OHLCV …);
-уникальность — (`secid`, `timeframe`, `open_time`, `classifier_version`,
-`revision`). `final` не заменяет строку `preliminary`: по `event_id` из трассы
+`bar_key` — `uid:<uid>`, а у бара без `uid` — `secid:<secid>`; уникальность —
+(`bar_key`, `timeframe`, `open_time`, `classifier_version`, `revision`): ключ
+хранения ClusterSource (`source_ticker`: `SiH7` по SPEC-0019, раньше
+`Si_CONTINUOUS`) в ключ не входит. `final` не заменяет строку `preliminary`: по `event_id` из трассы
 решения видно, что знал контур. Таблица `consumer_state` — `last_stream_id`,
 `last_read_at`, `last_pruned_at`. Строки старше `retention_days` (14 суток)
 удаляются раз в час. Процесс контура открывает файл только на чтение;

@@ -37,7 +37,9 @@
 - [x] 5.3 Живой цикл: отложенная пара не держит другую, курсор стоит, `next_wakeup` ≤ срока, после бара расчёт идёт (тестовая стратегия с `needs`).
 - [x] 5.4 История: клиент (страницы, параметры, `SNAPSHOT_MISMATCH`, `CLASSIFIER_MISMATCH`), вид эмулятора (видимость по часам, одна загрузка), предпроверка (нет покрытия, не импортировано, `final_through`, `404`, пары без потребности — без запросов, цепочка), отчёт.
 - [x] 5.5 Регистрация: `needs` у нынешних стратегий пусто, неизвестная потребность — отказ; снапшоты стратегий прежние.
-- [x] 5.6 Полный `pytest` и `ruff check src tests run.py` зелёные (5185 passed, 10.12).
+- [x] 5.6 Полный `pytest` и `ruff check src tests run.py` зелёные (5185 passed, 10.12; после SPEC-0019 — 5187 passed).
+
+- [x] 5.7 SPEC-0019 ClusterSource (контракт 1.2.0, бары фьючерсов по контрактам): ключ хранилища — `uid`, иначе `secid` (`bar_key`), ключ хранения ClusterSource не учитывается; тесты `test_one_row_per_uid_whatever_the_storage_ticker`, `test_contract_bars_by_uid_not_by_ticker`; design, спека `cluster-bars`, `docs/database.md`.
 
 ## 6. Документация
 

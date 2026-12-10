@@ -2,8 +2,11 @@
 
 Строка — ревизия бара: ``preliminary`` и ``final`` одного бара хранятся обе, ``final``
 строку ``preliminary`` не трогает — решение, принятое по ``preliminary``, остаётся
-объяснимым по её ``event_id``. Запись идемпотентна по ``event_id``; чтение отдаёт лучшую
-ревизию (``final``, иначе ``preliminary``), записанную не позже ``as_of``.
+объяснимым по её ``event_id``. Запись идемпотентна по ``event_id`` и по ключу бара
+``(uid, иначе secid) + ТФ + открытие + версия + ревизия`` (контракт AsyncAPI 1.2.0):
+ключ хранения ClusterSource (``ticker``: ``Si_CONTINUOUS`` до SPEC-0019, ``SiH7`` после)
+в ключ не входит. Чтение отдаёт лучшую ревизию (``final``, иначе ``preliminary``),
+записанную не позже ``as_of``.
 Внешние факты, не торговое состояние.
 """
 
@@ -34,7 +37,7 @@ _TYPES = {"open": "REAL NOT NULL", "high": "REAL NOT NULL", "low": "REAL NOT NUL
           "super": "INTEGER NOT NULL", "delta_effect": "TEXT", "delta_peak_pos": "REAL", "quality": "TEXT NOT NULL"}
 if set(_TYPES) != set(BAR_FIELDS):
     raise RuntimeError(f"колонки хранилища баров {sorted(_TYPES)} не совпадают с полями бара {sorted(BAR_FIELDS)}")
-_COLUMNS = ("event_id", "secid", "uid", "source_ticker", "timeframe", "open_time", "classifier_version", "revision",
+_COLUMNS = ("event_id", "bar_key", "secid", "uid", "source_ticker", "timeframe", "open_time", "classifier_version", "revision",
             "published_at", "received_at", "quality_reasons", *BAR_FIELDS)
 
 
@@ -68,6 +71,7 @@ class ClusterBarStore:
                 f"""
                 CREATE TABLE IF NOT EXISTS cluster_bar_revisions (
                     event_id TEXT PRIMARY KEY,
+                    bar_key TEXT NOT NULL,
                     secid TEXT NOT NULL,
                     uid TEXT,
                     source_ticker TEXT NOT NULL,
@@ -79,7 +83,7 @@ class ClusterBarStore:
                     received_at TEXT NOT NULL,
                     quality_reasons TEXT NOT NULL,
                 {columns},
-                    UNIQUE (secid, timeframe, open_time, classifier_version, revision)
+                    UNIQUE (bar_key, timeframe, open_time, classifier_version, revision)
                 );
                 CREATE INDEX IF NOT EXISTS cluster_bars_uid ON cluster_bar_revisions (uid, timeframe, open_time);
                 CREATE INDEX IF NOT EXISTS cluster_bars_secid ON cluster_bar_revisions (secid, timeframe, open_time);
@@ -129,7 +133,7 @@ class ClusterBarStore:
                 skipped += 1
                 continue
             self._note_version(bar.classifier_version)
-            rows.append((bar.event_id, bar.secid, bar.uid, bar.source_ticker, bar.timeframe, utc_text(bar.open_time),
+            rows.append((bar.event_id, bar_key(bar), bar.secid, bar.uid, bar.source_ticker, bar.timeframe, utc_text(bar.open_time),
                          bar.classifier_version, bar.revision, published, received,
                          json.dumps(list(bar.quality_reasons), ensure_ascii=False),
                          *(int(getattr(bar, name)) if name == "super" else getattr(bar, name) for name in BAR_FIELDS)))
@@ -230,6 +234,11 @@ class ClusterBarStore:
                 return int(conn.execute("SELECT COUNT(*) FROM cluster_bar_revisions").fetchone()[0])
         except _Missing:
             return 0
+
+
+def bar_key(bar: ClusterBar) -> str:
+    """Ключ инструмента бара у робота: ``uid``, а без него — ``secid`` (SPEC-0018, SPEC-0019 G-4)."""
+    return f"uid:{bar.uid}" if bar.uid else f"secid:{bar.secid}"
 
 
 def _set(conn, key: str, value: str) -> None:
