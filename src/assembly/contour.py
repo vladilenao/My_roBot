@@ -1055,6 +1055,12 @@ def print_contract_metadata(contracts, names=None) -> None:
 
 
 def _strategy_map():
+    """Конфигурации стратегий, которыми торгуют контуры и история; стратегии без строки здесь бот пропускает.
+
+    Покрывает все стратегии реестра (тест ``test_strategy_map_covers_registry``): справочник принимает привязку
+    любой зарегистрированной стратегии.
+    """
+    from src.strategies.cluster_reversal_strategy import DEFAULT_CONFIG as CLUSTER_REVERSAL
     from src.strategies.macd_rsi_stoch_strategy import DEFAULT_CONFIG as MACD
     from src.strategies.flat_triangle_strategy import DEFAULT_CONFIG as FLAT
     from src.strategies.harmonic_abcd_strategy import DEFAULT_CONFIG as HARMONIC
@@ -1065,6 +1071,7 @@ def _strategy_map():
         "flat_triangle": FLAT,
         "harmonic_abcd": HARMONIC,
         "ma_cloud_rsi_macd": MA_CLOUD,
+        "cluster_reversal": CLUSTER_REVERSAL,
     }
 
 

@@ -60,6 +60,10 @@
 
 - [x] 9.1 `docs/strategies/cluster-reversal.md` (правила, параметры, доказательство), `ARCHITECTURE.md` (стратегии, `market_structure`, параметры стратегий), `docs/trade-management/signal-pipeline.md` (стоп-вход), `docs/json-schemas.md` (`plan_json`: `stop`, `entry_expires_at`), `docs/api/README.md` и `openapi.yaml` (2.28.0), CHANGELOG. Таблиц справочника в `docs/database.md` нет — не добавлялись.
 
+## 9б. Найдено в КБ9
+
+- [x] 9б.1 `_strategy_map()` (`src/assembly/contour.py`) не знал `cluster_reversal`: бот контура и истории молча пропускал привязку (`assignment.strategy in self._strategy_map`), предпроверка фьючерса цепочкой контрактов падала `KeyError` (500). Стратегия добавлена в карту; тест `tests/unit/assembly/test_strategy_map.py` требует, чтобы карта покрывала весь реестр стратегий (11.12.2026, ветка КБ9).
+
 ## 10. Ручные проверки (владелица, тестовый робот 8102)
 
 ПРОМ 8101 не трогать. Нужны КБ3 и КБ4 (ClusterSource с потоком и эмулятор с барами) — по слову владелицы.
