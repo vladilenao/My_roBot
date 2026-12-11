@@ -82,7 +82,7 @@ from src.history.report import (
     MarketDataSync,
 )
 from src.scheduler.clock import HistoricalClock
-from src.data.loader import load_candles
+from src.data.loader import load_candles, resolve_instrument_id
 from src.instruments import Instrument, normalize_instrument
 from src.logging_setup import get_logger, setup_logging
 from src.runtime_lock import RuntimeLockError, acquire_runtime_lock
@@ -1470,8 +1470,18 @@ def _with_cluster_bars(report, instruments, selection, session, client_provider)
     from src.history.cluster_bars_check import check_cluster_bars, cluster_bar_targets
 
     start = report.start or session.start
+
+    def uid_for(instrument):
+        # Акции истории — карточки справочника без UID: адрес у эмулятора по тикеру, как у загрузки свечей (КБ9).
+        try:
+            return resolve_instrument_id(ticker=instrument.ticker, instrument_type=instrument.instrument_type,
+                                         client_provider=client_provider)
+        except Exception as exc:  # noqa: BLE001 — без UID проверка покажет проблему «нет UID»
+            log.warning("UID %s для проверки кластерных баров не найден (%s)", instrument.ticker, type(exc).__name__)
+            return None
+
     targets = cluster_bar_targets(instruments, *_catalog().strategies, start=start, end=session.end,
-                                  selection=selection)
+                                  selection=selection, uid_for=uid_for)
     if not targets:
         return report
     client_context = getattr(client_provider, "client_context", None)

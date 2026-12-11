@@ -294,3 +294,21 @@ def test_history_check_without_needs_is_unchanged(monkeypatch):
     sber = SimpleNamespace(ticker="SBER", instrument_type="share", uid=UID, short_name="SBER")
     assert run._with_cluster_bars(report, [sber], None, SimpleNamespace(start=START, end=END), provider) is report
     assert provider.calls == []
+
+
+def test_targets_resolve_uid_of_share_without_card_uid():
+    """КБ9: у акций истории в карточке нет UID — адрес даёт ``uid_for`` (эмулятор по тикеру)."""
+    probe = Assignment(id="share-sber-probe", strategy="cluster_probe", management="levels_rr", timeframe="15m")
+    sber = SimpleNamespace(ticker="SBER", instrument_type="share", uid=None, short_name=None)
+    resolved = []
+
+    def uid_for(instrument):
+        resolved.append(instrument.ticker)
+        return "uid-sber"
+
+    targets = cluster_bar_targets([sber], {"SBER": [probe]}, {}, start=START, end=END,
+                                  needs=lambda name: {"cluster_bars"}, uid_for=uid_for)
+    assert [(t.name, t.timeframe, t.uid) for t in targets] == [("SBER", "15m", "uid-sber")]
+    assert resolved == ["SBER"]
+    assert cluster_bar_targets([sber], {"SBER": [probe]}, {}, start=START, end=END,
+                               needs=lambda name: {"cluster_bars"})[0].uid is None

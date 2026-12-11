@@ -45,6 +45,10 @@
 
 - [x] 6.1 `docs/architecture/core-contours.md` (база `cluster-bars.sqlite3`, кто читает и пишет), `ARCHITECTURE.md` (модули `clusters`), `docs/historical-mode.md` (бары эмулятора, предпроверка), `docs/database.md` (схема).
 
+## 6б. Найдено в КБ9
+
+- [x] 6б.1 Предпроверка истории отказывала акциям: «у инструмента нет UID — бары эмулятора не найти» (карточка акции из справочника без UID). `cluster_bar_targets` получил `uid_for`, `run._with_cluster_bars` находит UID у эмулятора по тикеру (`resolve_instrument_id`, как загрузка свечей); тест `test_targets_resolve_uid_of_share_without_card_uid` (11.12.2026, ветка КБ9).
+
 ## 7. Ручные проверки (владелица, тестовый робот 8102)
 
 ПРОМ 8101 не трогать. Нужны слитые КБ3 (ClusterSource с `bars.stream.enabled = true`) и КБ4 (эмулятор с импортом баров) — по слову владелицы.

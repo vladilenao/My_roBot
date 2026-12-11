@@ -40,12 +40,22 @@ def _name(instrument) -> str:
 
 
 def cluster_bar_targets(instruments, share_strategies: Mapping, future_strategies: Mapping, *, start, end,
-                        selection=None, needs: Callable[[str], Iterable[str]] | None = None) -> list[ClusterBarTarget]:
-    """Пары с потребностью: фиксированные инструменты — на весь период, контракты цепочки — на свои участки."""
+                        selection=None, needs: Callable[[str], Iterable[str]] | None = None,
+                        uid_for: Callable[[object], str | None] | None = None) -> list[ClusterBarTarget]:
+    """Пары с потребностью: фиксированные инструменты — на весь период, контракты цепочки — на свои участки.
+
+    ``uid_for`` — UID фиксированного инструмента без UID в карточке (акции истории: карточка из справочника без
+    UID, адрес у эмулятора находится по тикеру, КБ9); без него такой инструмент остаётся без UID.
+    """
     kwargs = {} if needs is None else {"needs": needs}
     lower, upper = to_naive(start).to_pydatetime(), to_naive(end).to_pydatetime()
     fixed = selection.fixed if selection is not None and getattr(selection, "families", ()) else instruments
-    targets = [ClusterBarTarget(_name(instrument), timeframe, getattr(instrument, "uid", None), lower, upper)
+
+    def uid(instrument) -> str | None:
+        value = getattr(instrument, "uid", None)
+        return value if value or uid_for is None else uid_for(instrument)
+
+    targets = [ClusterBarTarget(_name(instrument), timeframe, uid(instrument), lower, upper)
                for instrument, timeframe in cluster_bar_pairs(fixed, share_strategies, future_strategies, **kwargs)]
     if selection is not None and getattr(selection, "families", ()):
         for chain in selection.chains:
