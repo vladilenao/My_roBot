@@ -1473,9 +1473,11 @@ def _with_cluster_bars(report, instruments, selection, session, client_provider)
 
     def uid_for(instrument):
         # Акции истории — карточки справочника без UID: адрес у эмулятора по тикеру, как у загрузки свечей (КБ9).
+        # Рабочий инструмент ищется по свечам до конца периода прогона, а не до системного «сейчас».
         try:
             return resolve_instrument_id(ticker=instrument.ticker, instrument_type=instrument.instrument_type,
-                                         client_provider=client_provider)
+                                         client_provider=client_provider,
+                                         clock=lambda: to_naive(session.end).to_pydatetime())
         except Exception as exc:  # noqa: BLE001 — без UID проверка покажет проблему «нет UID»
             log.warning("UID %s для проверки кластерных баров не найден (%s)", instrument.ticker, type(exc).__name__)
             return None
