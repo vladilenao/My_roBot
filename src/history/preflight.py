@@ -309,6 +309,16 @@ def _frame_bounds(frame: pd.DataFrame) -> tuple[datetime, datetime]:
     return to_naive(stamps.min()).to_pydatetime(), to_naive(stamps.max()).to_pydatetime()
 
 
+def _warmup_bars_count(frame: pd.DataFrame, head_from: datetime, start_dt: datetime) -> int:
+    """Бары прогрева: открылись в окне [head_from, start_dt)."""
+    if frame is None or frame.empty:
+        return 0
+    stamps = pd.to_datetime(frame["datetime"])
+    if stamps.dt.tz is not None:
+        stamps = stamps.dt.tz_localize(None)
+    return int(((stamps >= head_from) & (stamps < start_dt)).sum())
+
+
 def run_preflight(
     pairs,
     *,
@@ -636,10 +646,36 @@ def _check_pair(
             f"{pair}: нет бара, открывшегося в {start_dt:%Y-%m-%d %H:%M} — начало диапазона не покрыто{hint}"
         ], ahead
     if first_seen > head_from + period:
-        problems.append(
-            f"{pair}: прогрев не покрыт — данные начинаются с {first_seen:%Y-%m-%d %H:%M}, "
-            f"нужно с {head_from:%Y-%m-%d %H:%M} ({warmup_bars} бар(ов) {pair.timeframe})"
-        )
+        # Разреженная лента (у акций минута без сделок не порождает бар):
+        # позднее начало данных само по себе не отвергает прогон — важно,
+        # чтобы баров от первой свечи до старта хватало на прогрев
+        # (инцидент 12.12.2026: старты акционных прогонов блокировались,
+        # хотя прогрев по сумме баров был покрыт). Окно углубляем до 8×
+        # прогрева и честно считаем бары; данных нет — проблема остаётся.
+        warmup_count = _warmup_bars_count(head, first_seen, start_dt)
+        span = warmup_span * 2
+        while warmup_count < warmup_bars and span <= warmup_span * 8:
+            deep_from = start_dt - span
+            try:
+                deeper, _ = load_candles(
+                    ticker=pair.ticker,
+                    instrument_type=pair.instrument_type,
+                    timeframe=pair.timeframe,
+                    start_date=deep_from,
+                    end_date=start_dt,
+                    instrument_id=pair.instrument_id,
+                    client_provider=client_provider,
+                    clock=clock,
+                )
+            except Exception:  # noqa: BLE001 — дефицит фиксируется проблемой ниже
+                break
+            warmup_count = _warmup_bars_count(deeper, deep_from, start_dt)
+            span *= 2
+        if warmup_count < warmup_bars:
+            problems.append(
+                f"{pair}: прогрев не покрыт — баров {warmup_count} за прогрев, "
+                f"нужно {warmup_bars} ({pair.timeframe})"
+            )
 
     expected_last = CandleScheduler(pair.timeframe).previous_candle_start(end_dt)
     tail_from = max(expected_last-period, start_dt)

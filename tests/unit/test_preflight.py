@@ -225,6 +225,47 @@ class TestCoverageProblems:
         assert report.ok is False
         assert any("прогрев не покрыт" in problem for problem in report.problems)
 
+    def test_warmup_covered_by_bars_with_late_first_candle(self):
+        # Разреженная лента (инцидент 12.12.2026): первая свеча окна прогрева
+        # позже его начала, но баров до старта диапазона хватает — прогон ок.
+        head = _frame("2024-01-01 00:00:00", "2024-01-01 00:00:00")
+        deep = _frame("2023-12-31 23:56:00", "2023-12-31 23:59:00")
+        source = _candles(
+            {
+                HEAD_WINDOW: head,
+                (pd.Timestamp("2023-12-31 23:56"), pd.Timestamp(START)): deep,
+                TAIL_WINDOW: _tail(),
+            }
+        )
+
+        report = _run(load_candles=source)
+
+        assert report.ok is True
+        assert not any("прогрев" in problem for problem in report.problems)
+
+    def test_warmup_extension_stops_when_data_insufficient(self):
+        # Углубление окна не находит достаточно баров — проблема с честными
+        # счётчиками, а не с требованием бара на первой минуте прогрева.
+        head = _frame("2024-01-01 00:00:00", "2024-01-01 00:00:00")
+        one_bar = _frame("2023-12-31 23:56:00", "2023-12-31 23:56:00")
+        source = _candles(
+            {
+                HEAD_WINDOW: head,
+                (pd.Timestamp("2023-12-31 23:56"), pd.Timestamp(START)): one_bar,
+                (pd.Timestamp("2023-12-31 23:52"), pd.Timestamp(START)): one_bar,
+                (pd.Timestamp("2023-12-31 23:44"), pd.Timestamp(START)): one_bar,
+                TAIL_WINDOW: _tail(),
+            }
+        )
+
+        report = _run(load_candles=source)
+
+        assert report.ok is False
+        assert any(
+            "прогрев не покрыт" in problem and "баров 1 за прогрев, нужно 2" in problem
+            for problem in report.problems
+        )
+
     def test_range_not_covered_at_end(self):
         report = _run(load_candles=_full_source(tail=_frame("2024-01-01 23:58", "2024-01-01 23:58")))
 
